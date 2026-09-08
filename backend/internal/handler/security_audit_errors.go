@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
@@ -125,4 +128,22 @@ func securityAuditWSCloseReason(decision *securityaudit.Decision) string {
 		return securityaudit.ErrorCodeUnavailable
 	}
 	return code
+}
+
+func writeSecurityAuditWSError(ctx context.Context, conn *coderws.Conn, decision *securityaudit.Decision) {
+	if conn == nil || decision == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	payload, err := json.Marshal(gin.H{"event_id": "evt_prompt_guard_rejected", "type": "error", "error": gin.H{
+		"type": "invalid_request_error", "code": securityAuditErrorCode(decision), "message": securityAuditMessage(decision),
+	}})
+	if err != nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = conn.Write(writeCtx, coderws.MessageText, payload)
 }

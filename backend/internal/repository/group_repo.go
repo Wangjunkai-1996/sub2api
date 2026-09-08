@@ -30,6 +30,26 @@ type groupRepository struct {
 	sql    sqlExecutor
 }
 
+func (r *groupRepository) beginGroupLifecycleTransaction(ctx context.Context) (context.Context, *dbent.Client, sqlExecutor, *dbent.Tx, bool, error) {
+	client := clientFromContext(ctx, r.client)
+	if client == nil {
+		return nil, nil, nil, nil, false, errors.New("group lifecycle client is unavailable")
+	}
+	if dbent.TxFromContext(ctx) != nil {
+		return ctx, client, client, nil, false, nil
+	}
+	tx, err := client.Tx(ctx)
+	if errors.Is(err, dbent.ErrTxStarted) {
+		return ctx, client, client, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, nil, nil, false, err
+	}
+	txCtx := dbent.NewTxContext(ctx, tx)
+	txClient := tx.Client()
+	return txCtx, txClient, txClient, tx, true, nil
+}
+
 // lockLiveGroups makes account-group inserts participate in the same row-lock
 // protocol as guarded group deletion. FOR SHARE conflicts with the deleter's
 // FOR UPDATE lock, and READ COMMITTED rechecks deleted_at after any wait.
@@ -921,10 +941,8 @@ func (r *groupRepository) DeleteCascadeIfEmpty(ctx context.Context, id int64) ([
 }
 
 func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEmpty bool) ([]int64, error) {
-	// 使用 ent 事务统一包裹：避免手工基于 *sql.Tx 构造 ent client 带来的驱动断言问题，
-	// 同时保证级联删除的原子性。
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+	txCtx, txClient, exec, tx, ownsTx, err := r.beginGroupLifecycleTransaction(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if ownsTx {
@@ -933,7 +951,7 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 
 	// Lock the group row to avoid concurrent writes while we cascade.
 	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	rows, err := exec.QueryContext(txCtx, "SELECT id, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
 	if err != nil {
 		return nil, err
 	}
