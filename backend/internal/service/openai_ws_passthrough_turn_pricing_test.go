@@ -67,6 +67,8 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 
 	upstream := newStagedPassthroughConn()
 	upstream.Send(`{"type":"response.completed","response":{"id":"resp_pricing_1","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	account := passthroughLifecycleAccount()
 
 	var hooksMu sync.Mutex
 	var callbacks []string
@@ -122,7 +124,7 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	gotAfter := afterTurnCalls
 	hooksMu.Unlock()
 
-	require.Equal(t, []string{"before_request", "before_turn"}, gotCallbacks)
+	require.Equal(t, []string{"before_request", "before_turn", "before_turn"}, gotCallbacks)
 	require.Equal(t, 2, gotAfter)
 }
 

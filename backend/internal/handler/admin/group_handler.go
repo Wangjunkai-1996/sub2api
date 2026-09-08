@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
@@ -942,7 +943,9 @@ func (h *GroupHandler) GetUsageSummary(c *gin.Context) {
 	if h.rejectUnsupportedSimpleModeOperation(c, "advanced") {
 		return
 	}
-	todayStart := service.GroupUsageTodayStart(time.Now())
+	userTZ := c.Query("timezone")
+	now := timezone.NowInUserLocation(userTZ)
+	todayStart := timezone.StartOfDayInUserLocation(now, userTZ)
 
 	results, err := h.dashboardService.GetGroupUsageSummary(c.Request.Context(), todayStart)
 	if err != nil {

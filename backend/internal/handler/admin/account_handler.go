@@ -66,7 +66,25 @@ type AccountHandler struct {
 	grokImportProber        grokImportProber
 	upstreamBillingProbe    *service.UpstreamBillingProbeService
 	ollamaCloudUsage        *service.OllamaCloudUsageService
+	openAIWindowWarmup      *service.OpenAIWindowWarmupService
+	settingService          *service.SettingService
+	egressService           *service.EgressService
 	cfg                     *config.Config
+}
+
+const accountEgressMutationFrozenReason = "ACCOUNT_EGRESS_MUTATION_FROZEN"
+
+var errAccountEgressMutationFrozen = infraerrors.New(
+	http.StatusLocked,
+	accountEgressMutationFrozenReason,
+	"account egress mutation is temporarily unavailable",
+)
+
+func (h *AccountHandler) requireAccountEgressMutation() error {
+	if h == nil || h.egressService == nil {
+		return errAccountEgressMutationFrozen
+	}
+	return nil
 }
 
 // SetUpstreamBillingProbeService attaches the optional remote billing probe service.

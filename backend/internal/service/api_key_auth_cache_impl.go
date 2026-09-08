@@ -14,7 +14,12 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 24 // v24: group model_allowlist field (renamed from models_list_config, enforcing semantics)
+const (
+	// V25 combines the official v23 Codex manifest field with KKAI scheduler fields.
+	apiKeyAuthSnapshotVersion = 25
+	// Keep the previous slot's v24 wire version during blue-green rollout.
+	apiKeyAuthSnapshotBridgeWireVersion = 24
+)
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int

@@ -596,9 +596,27 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
 		return nil, err
 	}
-	if err := s.accountRepo.Create(ctx, account); err != nil {
-		return nil, err
-	}
+	if input.EgressPool != nil {
+		pool := *input.EgressPool
+		pool.RouteIDs = append([]int64(nil), input.EgressPool.RouteIDs...)
+		if strings.TrimSpace(pool.Mode) == "" {
+			pool.Mode = EgressModePool
+		}
+		if pool.ExpectedRevision != nil || pool.Mode != EgressModePool {
+			return nil, ErrEgressPoolInvalid
+		}
+		if pool.ConcurrencyPerEgress == nil {
+			concurrency := account.Concurrency
+			pool.ConcurrencyPerEgress = &concurrency
+		} else {
+			account.Concurrency = *pool.ConcurrencyPerEgress
+		}
+		if !validReplaceAccountPoolInput(pool) {
+			return nil, ErrEgressPoolInvalid
+		}
+		account.EgressMode = EgressModePool
+		account.EgressPoolWrite = &pool
+		account.ProxyID = nil
 
 		if s.accountDuplicateRepo == nil {
 			return nil, ErrEgressMutationFrozen

@@ -603,7 +603,8 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 
 		created, createErr := s.createUpstreamLiveCall(ctx, account, request, attestation)
 		if createErr != nil {
-			s.releaseLiveLease(account.ID, identity.UserID, identity.APIKeyID, leaseID)
+			s.releaseLiveConcurrencyLease(provisionalRecord)
+			selection.ReleaseFunc()
 			if !s.shouldFailoverLiveCreateError(account, createErr) {
 				return nil, createErr
 			}

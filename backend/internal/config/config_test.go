@@ -429,7 +429,7 @@ func TestLoadDefaultOpenAIResponseTimeouts(t *testing.T) {
 	require.Equal(t, 120, cfg.Gateway.OpenAIFirstOutputTimeoutSeconds)
 	require.Equal(t, 240, cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds)
 	require.Equal(t, 300, cfg.Gateway.OpenAIRequestBudgetSeconds)
-	require.True(t, cfg.Gateway.OpenAIAtomicStreamFailover)
+	require.False(t, cfg.Gateway.OpenAIAtomicStreamFailover)
 }
 
 func TestLoadOpenAIFirstOutputTimeoutsFromEnv(t *testing.T) {

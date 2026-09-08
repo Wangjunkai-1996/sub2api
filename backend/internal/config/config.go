@@ -2378,7 +2378,9 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 120)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 240)
 	viper.SetDefault("gateway.openai_request_budget_seconds", 300)
-	viper.SetDefault("gateway.openai_atomic_stream_failover", true)
+	// Keep real-time SSE as the default. Strict atomic replay remains opt-in for
+	// operators who prefer late-failure retry over first-token latency.
+	viper.SetDefault("gateway.openai_atomic_stream_failover", false)
 	viper.SetDefault("gateway.log_upstream_error_body", true)
 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
 	viper.SetDefault("gateway.inject_beta_for_apikey", false)
