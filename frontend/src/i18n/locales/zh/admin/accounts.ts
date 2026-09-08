@@ -1077,6 +1077,7 @@ export default {
         inherited: '继承母账号出口池',
         inheritedHint: 'Spark 影子账号由母账号统一管理出口与每出口并发，当前账号不可单独修改。',
         empty: '暂无可分配出口',
+        catalogUnavailable: '出口路由目录暂不可用',
         routeCount: '{count} 个出口',
         noSelection: '请至少选择一个出口；不会隐式使用本服务器 IP。',
         primaryRequired: '请从已选出口中指定认证主出口。',

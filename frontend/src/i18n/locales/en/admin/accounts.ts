@@ -999,6 +999,7 @@ export default {
         inherited: 'Inherited parent egress pool',
         inheritedHint: 'Spark shadow accounts inherit their routes and per-egress concurrency from the parent and cannot override them.',
         empty: 'No assignable egress routes',
+        catalogUnavailable: 'Egress route catalog is unavailable',
         routeCount: '{count} egress routes',
         noSelection: 'Select at least one egress. This server is never used implicitly.',
         primaryRequired: 'Select an authentication egress from the assigned routes.',
