@@ -358,6 +358,12 @@ func provideCleanup(
 				}
 				return nil
 			}},
+			{"OpenAIBPSImageRelay", func() error {
+				if openAIGateway != nil {
+					return openAIGateway.CloseExcelBPSImages()
+				}
+				return nil
+			}},
 			{"OpenAICodexTicketHarvester", func() error {
 				if openAIGateway != nil {
 					openAIGateway.StopOpenAICodexTicketHarvester()

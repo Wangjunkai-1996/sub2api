@@ -1772,6 +1772,62 @@
         </p>
       </div>
 
+      <!-- OpenAI OAuth Excel / Basispoints bridge -->
+      <div
+        v-if="excelBPSAvailable"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.openai.excelBPS') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.excelBPSDesc') }}</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="excelBPSEnabled"
+            data-testid="excel-bps-toggle"
+            @click="excelBPSEnabled = !excelBPSEnabled"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              excelBPSEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition',
+                excelBPSEnabled ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
+        <div v-if="excelBPSEnabled" class="mt-3 space-y-3">
+          <div data-testid="excel-bps-model-selection">
+            <label class="input-label">{{ t('admin.accounts.openai.excelBPSModels') }}</label>
+            <ModelWhitelistSelector
+              v-model="excelBPSModels"
+              platform="openai"
+              :allowed-models="excelBPSMappedModels"
+              :allow-custom="false"
+            />
+            <p class="input-hint">{{ t('admin.accounts.openai.excelBPSModelsHint') }}</p>
+          </div>
+          <label class="flex items-center gap-2">
+            <input v-model="excelBPSAutoDisableOn403" type="checkbox" data-testid="excel-bps-auto-disable-on-403"
+              class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500" />
+            <span class="text-sm">{{ t('admin.accounts.openai.excelBPSAutoDisableOn403') }}</span>
+          </label>
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.excelBPSAutoDisableOn403Desc') }}</p>
+          <label class="flex items-center gap-2">
+            <input v-model="excelBPSCacheCreationAsInput" type="checkbox" data-testid="excel-bps-cache-creation-as-input"
+              class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500" />
+            <span class="text-sm">{{ t('admin.accounts.openai.excelBPSCacheCreationAsInput') }}</span>
+          </label>
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.excelBPSCacheCreationAsInputDesc') }}</p>
+        </div>
+        <p v-if="excelBPSEnabled" class="mt-2 text-xs text-amber-600 dark:text-amber-400">{{ t('admin.accounts.openai.excelBPSNotice') }}</p>
+      </div>
+
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
@@ -3333,6 +3389,21 @@ const selectableGroups = computed(() => {
 
 // Spark shadows inherit the parent's entire egress policy and cannot override it.
 const isSparkShadow = computed(() => props.account?.parent_account_id != null)
+const excelBPSAvailable = computed(() => {
+  const account = props.account
+  if (!account || account.platform !== 'openai' || account.type !== 'oauth' || isSparkShadow.value) return false
+  const credentials = account.credentials as Record<string, unknown> | undefined
+  const authMode = String(credentials?.auth_mode ?? credentials?.openai_auth_mode ?? '').replace(/[^a-z]/gi, '').toLowerCase()
+  return authMode !== 'agentidentity' && authMode !== 'personalaccesstoken'
+})
+const excelBPSMappedModels = computed<string[] | undefined>(() => {
+  const models = [
+    ...allowedModels.value,
+    ...modelMappings.value.map(({ to }) => to),
+  ]
+  if (models.length === 0) return undefined
+  return [...new Set(models.map(model => model.trim()).filter(Boolean))]
+})
 const accountEgressRoutes = computed(() =>
   props.account?.egress_pool?.routes ?? props.account?.egress_summary?.routes ?? []
 )
@@ -3785,6 +3856,24 @@ const customBaseUrlEnabled = ref(false)
 const customBaseUrl = ref('')
 
 // OpenAI 自动透传开关（OAuth/API Key）
+const excelBPSEnabled = ref(false)
+const excelBPSModels = ref<string[]>([])
+const excelBPSCacheCreationAsInput = ref(false)
+const excelBPSAutoDisableOn403 = ref(false)
+
+function normalizeExcelBPSModelList(value: unknown, filterByCurrentMapping = true): string[] {
+  if (!Array.isArray(value)) return []
+  const selected = [...new Set(value
+    .filter((model): model is string => typeof model === 'string')
+    .map(model => model.trim())
+    .filter(Boolean))]
+  const mappedModels = filterByCurrentMapping ? excelBPSMappedModels.value : undefined
+  if (mappedModels === undefined) return selected
+  const allowed = new Set(mappedModels)
+  return selected.filter(model => allowed.has(model))
+}
+
+const normalizedExcelBPSModels = () => normalizeExcelBPSModelList(excelBPSModels.value)
 const openaiPassthroughEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
@@ -4314,6 +4403,10 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     upstreamBillingAutoProbeEnabled.value && extra?.upstream_billing_rate_sync_enabled === true
 
   // Load OpenAI passthrough toggle (OpenAI OAuth/SetupToken/API Key)
+  excelBPSEnabled.value = false
+  excelBPSModels.value = []
+  excelBPSCacheCreationAsInput.value = false
+  excelBPSAutoDisableOn403.value = false
   openaiPassthroughEnabled.value = false
   openaiFlattenNamespacesEnabled.value = false
   openAILongContextBillingEnabled.value = false
@@ -4334,6 +4427,12 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   anthropicMetadataUserIDEnabled.value = false
   webSearchEmulationMode.value = 'default'
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
+    excelBPSEnabled.value = newAccount.type === 'oauth' && extra?.openai_excel_bps === true
+    excelBPSModels.value = Array.isArray(extra?.openai_excel_bps_models)
+      ? normalizeExcelBPSModelList(extra.openai_excel_bps_models, false)
+      : []
+    excelBPSCacheCreationAsInput.value = excelBPSEnabled.value && extra?.openai_excel_bps_cache_creation_as_input === true
+    excelBPSAutoDisableOn403.value = newAccount.type === 'oauth' && extra?.openai_excel_bps_auto_disable_on_403 === true
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
     openaiFlattenNamespacesEnabled.value =
       newAccount.type === 'oauth' && extra?.openai_responses_flatten_namespaces === true
@@ -5295,6 +5394,11 @@ const handleSubmit = async () => {
     appStore.showError(t('admin.accounts.pleaseSelectStatus'))
     return
   }
+
+  if (excelBPSEnabled.value && (!excelBPSAvailable.value || normalizedExcelBPSModels().length === 0)) {
+    appStore.showError(t('admin.accounts.openai.excelBPSModelsRequired'))
+    return
+  }
 	if (autoResetCreditEnabled.value) {
 		const thresholds = [autoResetCredit5hThreshold.value, autoResetCredit7dThreshold.value]
 		if (thresholds.some((value) => !Number.isFinite(value) || value < 0.1 || value > 100)) {
@@ -5851,6 +5955,24 @@ const handleSubmit = async () => {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
+      const selectedBPSModels = normalizedExcelBPSModels()
+      if (props.account.type === 'oauth' && excelBPSAvailable.value && excelBPSEnabled.value && selectedBPSModels.length > 0) {
+        newExtra.openai_excel_bps = true
+        newExtra.openai_excel_bps_models = selectedBPSModels
+      } else {
+        delete newExtra.openai_excel_bps
+        delete newExtra.openai_excel_bps_models
+      }
+      if (newExtra.openai_excel_bps === true && excelBPSCacheCreationAsInput.value) {
+        newExtra.openai_excel_bps_cache_creation_as_input = true
+      } else {
+        delete newExtra.openai_excel_bps_cache_creation_as_input
+      }
+      if (newExtra.openai_excel_bps === true && excelBPSAutoDisableOn403.value) {
+        newExtra.openai_excel_bps_auto_disable_on_403 = true
+      } else {
+        delete newExtra.openai_excel_bps_auto_disable_on_403
+      }
       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
         newExtra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)

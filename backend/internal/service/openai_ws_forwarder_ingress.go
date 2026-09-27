@@ -126,6 +126,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}()
 	}
+	if requestedModel := strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String()); requestedModel != "" && account.IsExcelBPSEnabledForModel(requestedModel) {
+		return NewOpenAIWSClientCloseError(
+			coderws.StatusPolicyViolation,
+			"Excel/Basispoints models require the HTTP/SSE Responses endpoint",
+			nil,
+		)
+	}
 
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	forceHTTPBridge := account.Platform == PlatformGrok ||
@@ -393,6 +400,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		requestModel := originalModel
+		if account.IsExcelBPSEnabledForModel(requestModel) {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(
+				coderws.StatusPolicyViolation,
+				"Excel/Basispoints models require the HTTP/SSE Responses endpoint",
+				nil,
+			)
+		}
 		if hooks != nil && hooks.MapRequestModel != nil {
 			mappedModel, mapErr := hooks.MapRequestModel(turn, originalModel)
 			if mapErr != nil {

@@ -683,6 +683,16 @@ export default {
         oauthPassthrough: 'Auto passthrough (auth only)',
         oauthPassthroughDesc:
           'When enabled, this OpenAI account uses automatic passthrough: the gateway forwards request/response as-is and only swaps auth, while keeping billing/concurrency/audit and necessary safety filtering.',
+        excelBPS: 'Excel / Basispoints protocol',
+        excelBPSDesc: 'Route this OpenAI OAuth account through the Excel/Basispoints Responses gateway using its existing ChatGPT OAuth credentials.',
+        excelBPSNotice: 'This account will use the Excel/Basispoints HTTP protocol instead of the normal Codex route. Disable it to roll back.',
+        excelBPSModels: 'BPS models (mapped upstream names)',
+        excelBPSModelsHint: 'Select at least one mapped upstream model before enabling Excel/Basispoints. Agent identity and personal access token accounts are not supported.',
+        excelBPSModelsRequired: 'Select at least one mapped upstream model before enabling Excel/Basispoints.',
+        excelBPSAutoDisableOn403: 'Disable BPS after an upstream 403',
+        excelBPSAutoDisableOn403Desc: 'Automatically turn off this protocol when the upstream rejects the account with HTTP 403.',
+        excelBPSCacheCreationAsInput: 'Count cache creation as normal input',
+        excelBPSCacheCreationAsInputDesc: 'Adjust downstream usage and billing classification while leaving upstream cache behavior unchanged.',
         flattenNamespaces: 'Flatten Codex namespace tools (compatibility)',
         flattenNamespacesDesc:
           'Disabled by default: Codex namespace tool declarations are forwarded as-is on /responses, which is what the ChatGPT Codex backend expects. Enable only when this OAuth account is routed to a relay that rejects namespace tools — flattening renames them to namespace__tool, which breaks models that address collaboration tools as functions.<namespace>.<tool>. Compaction requests always flatten regardless of this switch.',

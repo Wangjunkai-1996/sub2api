@@ -809,6 +809,16 @@ export default {
         oauthPassthrough: '自动透传（仅替换认证）',
         oauthPassthroughDesc:
           '开启后，该 OpenAI 账号将自动透传请求与响应，仅替换认证并保留计费/并发/审计及必要安全过滤；如遇兼容性问题可随时关闭回滚。',
+        excelBPS: 'Excel / Basispoints 协议',
+        excelBPSDesc: '使用该 OpenAI OAuth 账号现有的 ChatGPT 凭据，将请求路由到 Excel/Basispoints Responses 通道。',
+        excelBPSNotice: '此账号将使用 Excel/Basispoints HTTP 协议，而不是普通 Codex 通道；关闭即可回滚。',
+        excelBPSModels: 'BPS 模型（映射后的上游名称）',
+        excelBPSModelsHint: '开启 Excel/Basispoints 前至少选择一个映射后的上游模型。不支持 Agent Identity 或 Personal Access Token 账号。',
+        excelBPSModelsRequired: '开启 Excel/Basispoints 前请至少选择一个映射后的上游模型。',
+        excelBPSAutoDisableOn403: '上游 403 后自动关闭 BPS',
+        excelBPSAutoDisableOn403Desc: '上游返回 HTTP 403 拒绝账号时，自动关闭此协议。',
+        excelBPSCacheCreationAsInput: '将缓存创建计为普通输入',
+        excelBPSCacheCreationAsInputDesc: '只调整下游用量和计费分类，不改变上游实际缓存行为。',
         flattenNamespaces: '摊平 Codex namespace 工具（兼容）',
         flattenNamespacesDesc:
           '默认关闭：/responses 上的 namespace 工具声明原样转发，这正是 ChatGPT Codex 后端期望的形态。仅当该 OAuth 账号指向不认识 namespace 的兼容上游时才开启——摊平会把工具改名为 namespace__tool，使按 functions.<命名空间>.<工具> 寻址的模型（如 gpt-5.6 多智能体）无法调用。压缩（compact）请求不受该开关影响，始终摊平。',

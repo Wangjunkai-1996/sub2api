@@ -898,7 +898,6 @@ func TestAPIContracts(t *testing.T) {
 					"min_claude_code_version": "",
 					"max_claude_code_version": "",
 					"openai_codex_ticket_enabled": false,
-					"openai_codex_ticket_332_enabled": false,
 					"openai_codex_ticket_harvest_proxy_url": "",
 					"openai_codex_ticket_harvest_proxy_configured": false,
 					"min_codex_version": "",
@@ -1041,7 +1040,12 @@ func TestAPIContracts(t *testing.T) {
 					"wechat_connect_redirect_url": "",
 					"wechat_connect_frontend_redirect_url": "/auth/wechat/callback",
 					"wechat_connect_scopes": "snsapi_login",
-					"allow_user_view_error_requests": false
+					"allow_user_view_error_requests": false,
+					"excel_bps_image_relay_enabled": false,
+					"excel_bps_image_base_url": "",
+					"excel_bps_image_body_limit_mib": 64,
+					"excel_bps_image_budget_mib": 1024,
+					"excel_bps_image_max_requests": 128
 				}
 			}`,
 		},
@@ -1248,7 +1252,6 @@ func TestAPIContracts(t *testing.T) {
 					"enable_client_dateline_normalization": true,
 					"antigravity_user_agent_version": "",
 					"openai_codex_ticket_enabled": false,
-					"openai_codex_ticket_332_enabled": false,
 					"openai_codex_ticket_harvest_proxy_url": "",
 					"openai_codex_ticket_harvest_proxy_configured": false,
 					"min_codex_version": "",
@@ -1413,7 +1416,12 @@ func TestAPIContracts(t *testing.T) {
 					"auth_source_default_dingtalk_grant_on_signup": false,
 					"auth_source_default_dingtalk_grant_on_first_bind": false,
 					"force_email_on_third_party_signup": false,
-					"allow_user_view_error_requests": false
+					"allow_user_view_error_requests": false,
+					"excel_bps_image_relay_enabled": false,
+					"excel_bps_image_base_url": "",
+					"excel_bps_image_body_limit_mib": 64,
+					"excel_bps_image_budget_mib": 1024,
+					"excel_bps_image_max_requests": 128
 				}
 			}`,
 		},

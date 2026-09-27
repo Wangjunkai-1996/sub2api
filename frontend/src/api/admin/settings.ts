@@ -747,6 +747,13 @@ export interface SystemSettings {
   channel_monitor_show_quota?: boolean;
   channel_monitor_hide_user_ranking?: boolean;
 
+  // Excel / Basispoints image relay
+  excel_bps_image_relay_enabled: boolean;
+  excel_bps_image_base_url: string;
+  excel_bps_image_body_limit_mib: number;
+  excel_bps_image_budget_mib: number;
+  excel_bps_image_max_requests: number;
+
   // Available Channels feature switch
   available_channels_enabled: boolean;
 
@@ -1070,6 +1077,13 @@ export interface UpdateSettingsRequest {
   channel_monitor_hide_throughput?: boolean;
   channel_monitor_show_quota?: boolean;
   channel_monitor_hide_user_ranking?: boolean;
+
+  // Excel / Basispoints image relay
+  excel_bps_image_relay_enabled?: boolean;
+  excel_bps_image_base_url?: string;
+  excel_bps_image_body_limit_mib?: number;
+  excel_bps_image_budget_mib?: number;
+  excel_bps_image_max_requests?: number;
 
   // Available Channels feature switch
   available_channels_enabled?: boolean;

@@ -120,7 +120,7 @@
     </div>
 
     <!-- Custom Model Input -->
-    <div class="mb-3">
+    <div v-if="props.allowCustom !== false" class="mb-3">
       <label class="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.customModelName') }}</label>
       <div class="flex gap-2">
         <input
@@ -168,6 +168,10 @@ const props = defineProps<{
     base_url?: string
     api_key: string
   }
+  /** Restrict choices to these exact model names (for mapped upstream names). */
+  allowedModels?: string[]
+  /** Hide the free-form model input when arbitrary names are not valid. */
+  allowCustom?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -224,18 +228,28 @@ const canSyncUpstream = computed(() => {
 })
 
 const availableOptions = computed(() => {
-  if (normalizedPlatforms.value.length === 0) {
-    return allModels
-  }
+  const platformModels = normalizedPlatforms.value.length === 0
+    ? allModels
+    : (() => {
+        const models = new Set<string>()
+        for (const platform of normalizedPlatforms.value) {
+          for (const model of getModelsByPlatform(platform)) {
+            models.add(model)
+          }
+        }
+        return allModels.filter(model => models.has(model.value))
+      })()
 
-  const allowedModels = new Set<string>()
-  for (const platform of normalizedPlatforms.value) {
-    for (const model of getModelsByPlatform(platform)) {
-      allowedModels.add(model)
-    }
-  }
+  if (props.allowedModels === undefined) return platformModels
 
-  return allModels.filter(model => allowedModels.has(model.value))
+  const knownModels = new Map(platformModels.map(model => [model.value, model]))
+  return Array.from(
+    new Set(
+      props.allowedModels
+        .map(model => model.trim())
+        .filter(Boolean)
+    )
+  ).map(value => knownModels.get(value) ?? { value, label: value })
 })
 
 const filteredModels = computed(() => {
@@ -284,11 +298,12 @@ const handleEnter = () => {
 
 const fillRelated = () => {
   const newModels = [...props.modelValue]
-  for (const platform of normalizedPlatforms.value) {
-    for (const model of getModelsByPlatform(platform)) {
-      if (!newModels.includes(model)) {
-        newModels.push(model)
-      }
+  const relatedModels = props.allowedModels !== undefined
+    ? availableOptions.value.map(model => model.value)
+    : normalizedPlatforms.value.flatMap(platform => getModelsByPlatform(platform))
+  for (const model of relatedModels) {
+    if (!newModels.includes(model)) {
+      newModels.push(model)
     }
   }
   emit('update:modelValue', newModels)

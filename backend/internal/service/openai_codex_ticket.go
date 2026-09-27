@@ -281,6 +281,12 @@ func (s *OpenAIGatewayService) applyOpenAICodexTicket(ctx context.Context, accou
 }
 
 func (s *OpenAIGatewayService) applyOpenAICodexTicketWithReceipt(ctx context.Context, account *Account, model string, h http.Header) (*codexTicketReceipt, error) {
+	// Excel/Basispoints requests use their own OAuth protocol and endpoint. They
+	// must never inherit Codex turn-state tickets, even when the same account is
+	// also configured for ticket-managed Codex models.
+	if account != nil && account.isExcelBPSUpstreamModelEnabled(model) {
+		return nil, nil
+	}
 	if s == nil || h == nil || !isOpenAICodexTicketAccount(account) || !s.openAICodexTicketEnabledContext(ctx) {
 		return nil, nil
 	}
@@ -325,6 +331,9 @@ func (s *OpenAIGatewayService) openAICodexTicketOutboundModel(account *Account, 
 	if account == nil || model == "" {
 		return model
 	}
+	if account.IsExcelBPSEnabledForModel(model) {
+		return strings.TrimSpace(account.GetMappedModel(model))
+	}
 	if !account.IsOpenAI() {
 		return canonicalOpenAIAccountSchedulingModel(account, model)
 	}
@@ -344,6 +353,9 @@ func (s *OpenAIGatewayService) openAICodexTicketOutboundModel(account *Account, 
 // outboundModel 必须是真正会发给上游的模型名（openAICodexTicketOutboundModel），
 // 不是客户端原始模型：注入侧读的是出站 body.model，两侧口径必须一致。
 func (s *OpenAIGatewayService) openAICodexTicketBlocksAccount(account *Account, outboundModel string) bool {
+	if account != nil && account.isExcelBPSUpstreamModelEnabled(outboundModel) {
+		return false
+	}
 	if s == nil || !isOpenAICodexTicketAccount(account) || !s.openAICodexTicketEnabled() {
 		return false
 	}

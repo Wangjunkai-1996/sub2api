@@ -105,6 +105,36 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 	return decoded, nil
 }
 
+// ReadRequestBodyWithPreallocLimit is the relay-specific variant with a
+// caller-supplied decoded body cap.
+func ReadRequestBodyWithPreallocLimit(req *http.Request, maxDecodedBytes int64) ([]byte, error) {
+	if req == nil || req.Body == nil {
+		return nil, nil
+	}
+	if preread, ok := req.Body.(*PrereadBody); ok {
+		return preread.Bytes(), nil
+	}
+	raw, err := readRequestBodyChunks(req.Body, requestBodyReadInitCap, req.ContentLength)
+	if err != nil {
+		return nil, err
+	}
+	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
+	if enc == "" || enc == "identity" {
+		if int64(len(raw)) > maxDecodedBytes {
+			return nil, &http.MaxBytesError{Limit: maxDecodedBytes}
+		}
+		return raw, nil
+	}
+	decoded, err := decompressRequestBodyBounded(enc, raw, maxDecodedBytes)
+	if err != nil {
+		return nil, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
+	}
+	req.Header.Del("Content-Encoding")
+	req.Header.Del("Content-Length")
+	req.ContentLength = int64(len(decoded))
+	return decoded, nil
+}
+
 // Read bounded chunks as bytes arrive, then assemble the exact-size result.
 // This avoids doubling large buffers or eagerly allocating an untrusted
 // Content-Length before the corresponding bytes have arrived.
@@ -188,6 +218,44 @@ func decompressRequestBody(encoding string, raw []byte) ([]byte, error) {
 		}
 		defer func() { _ = zr.Close() }()
 		return io.ReadAll(io.LimitReader(zr, maxDecompressedBodySize))
+	default:
+		return nil, errors.New("unsupported Content-Encoding")
+	}
+}
+
+func decompressRequestBodyBounded(encoding string, raw []byte, max int64) ([]byte, error) {
+	read := func(r io.Reader) ([]byte, error) {
+		out, err := io.ReadAll(io.LimitReader(r, max+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(out)) > max {
+			return nil, &http.MaxBytesError{Limit: max}
+		}
+		return out, nil
+	}
+	switch encoding {
+	case "zstd":
+		dec, err := zstd.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer dec.Close()
+		return read(dec)
+	case "gzip", "x-gzip":
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer gr.Close()
+		return read(gr)
+	case "deflate":
+		zr, err := zlib.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		return read(zr)
 	default:
 		return nil, errors.New("unsupported Content-Encoding")
 	}

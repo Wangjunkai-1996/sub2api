@@ -402,7 +402,12 @@ type UpdateSettingsRequest struct {
 	AuthSourceGooglePlatformQuotas   map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_google_platform_quotas"`
 	AuthSourceDingTalkPlatformQuotas map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_dingtalk_platform_quotas"`
 
-	AllowUserViewErrorRequests *bool `json:"allow_user_view_error_requests"`
+	AllowUserViewErrorRequests *bool   `json:"allow_user_view_error_requests"`
+	ExcelBPSImageRelayEnabled  *bool   `json:"excel_bps_image_relay_enabled"`
+	ExcelBPSImageBaseURL       *string `json:"excel_bps_image_base_url"`
+	ExcelBPSImageBodyLimitMiB  *int    `json:"excel_bps_image_body_limit_mib"`
+	ExcelBPSImageBudgetMiB     *int    `json:"excel_bps_image_budget_mib"`
+	ExcelBPSImageMaxRequests   *int    `json:"excel_bps_image_max_requests"`
 }
 
 // UpdateSettings 更新系统设置
@@ -515,6 +520,18 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	if req.OpenAICodexTicket332Enabled != nil {
 		response.BadRequest(c, "Global 332 mode has been replaced by per-account Pro/Team settings; refresh the settings page")
+		return
+	}
+	if req.ExcelBPSImageBodyLimitMiB != nil && (*req.ExcelBPSImageBodyLimitMiB < 1 || *req.ExcelBPSImageBodyLimitMiB > 128) {
+		response.BadRequest(c, "Image request body limit must be 1-128 MiB")
+		return
+	}
+	if req.ExcelBPSImageBudgetMiB != nil && (*req.ExcelBPSImageBudgetMiB < 512 || *req.ExcelBPSImageBudgetMiB > 2048) {
+		response.BadRequest(c, "Image request budget must be 512-2048 MiB")
+		return
+	}
+	if req.ExcelBPSImageMaxRequests != nil && (*req.ExcelBPSImageMaxRequests < 1 || *req.ExcelBPSImageMaxRequests > 512) {
+		response.BadRequest(c, "Image concurrent requests must be 1-512")
 		return
 	}
 	auditReq := settingsAuditRequest(req)
@@ -1684,6 +1701,36 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.AllowUserViewErrorRequests
 		}(),
+		ExcelBPSImageRelayEnabled: func() bool {
+			if req.ExcelBPSImageRelayEnabled != nil {
+				return *req.ExcelBPSImageRelayEnabled
+			}
+			return previousSettings.ExcelBPSImageRelayEnabled
+		}(),
+		ExcelBPSImageBaseURL: func() string {
+			if req.ExcelBPSImageBaseURL != nil {
+				return *req.ExcelBPSImageBaseURL
+			}
+			return previousSettings.ExcelBPSImageBaseURL
+		}(),
+		ExcelBPSImageBodyLimitMiB: func() int {
+			if req.ExcelBPSImageBodyLimitMiB != nil {
+				return *req.ExcelBPSImageBodyLimitMiB
+			}
+			return previousSettings.ExcelBPSImageBodyLimitMiB
+		}(),
+		ExcelBPSImageBudgetMiB: func() int {
+			if req.ExcelBPSImageBudgetMiB != nil {
+				return *req.ExcelBPSImageBudgetMiB
+			}
+			return previousSettings.ExcelBPSImageBudgetMiB
+		}(),
+		ExcelBPSImageMaxRequests: func() int {
+			if req.ExcelBPSImageMaxRequests != nil {
+				return *req.ExcelBPSImageMaxRequests
+			}
+			return previousSettings.ExcelBPSImageMaxRequests
+		}(),
 		OpsMonitoringEnabled: func() bool {
 			if req.OpsMonitoringEnabled != nil {
 				return *req.OpsMonitoringEnabled
@@ -2537,6 +2584,11 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		OpenAICyberAccountCooldownGroupIDs:         updatedSettings.OpenAICyberAccountCooldownGroupIDs,
 		AccountSchedulingThresholds:                updatedSettings.AccountSchedulingThresholds,
 		AllowUserViewErrorRequests:                 updatedSettings.AllowUserViewErrorRequests,
+		ExcelBPSImageRelayEnabled:                  updatedSettings.ExcelBPSImageRelayEnabled,
+		ExcelBPSImageBaseURL:                       updatedSettings.ExcelBPSImageBaseURL,
+		ExcelBPSImageBodyLimitMiB:                  updatedSettings.ExcelBPSImageBodyLimitMiB,
+		ExcelBPSImageBudgetMiB:                     updatedSettings.ExcelBPSImageBudgetMiB,
+		ExcelBPSImageMaxRequests:                   updatedSettings.ExcelBPSImageMaxRequests,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)

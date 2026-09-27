@@ -91,6 +91,9 @@ func codexTicketFixedProxyFingerprintForBinding(account *Account, bindingID stri
 // Called before pool admission. Required affinity prevents selecting a different
 // exit and subsequently sending an opted-in model without its verified ticket.
 func (s *OpenAIGatewayService) openAICodexTicketRequiredBinding(ctx context.Context, account *Account, outboundModel string) (string, error) {
+	if account != nil && account.isExcelBPSUpstreamModelEnabled(outboundModel) {
+		return "", nil
+	}
 	if s == nil || !isOpenAICodexTicketAccount(account) || !s.openAICodexTicketEnabledContext(ctx) {
 		return "", nil
 	}
