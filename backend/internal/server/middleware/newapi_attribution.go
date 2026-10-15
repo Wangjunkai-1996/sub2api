@@ -26,7 +26,7 @@ func (s attributionNonces) Reserve(ctx context.Context, nonce string, expiresAt 
 	return s.client.SetNX(ctx, "newapi:attribution:nonce:"+nonce, "1", ttl).Result()
 }
 
-// NewAPIAttribution verifies relay identities only on Messages requests. Internal
+// NewAPIAttribution verifies relay identities on Cyber-capable relay requests. Internal
 // attribution headers are removed from every request before any upstream relay.
 func NewAPIAttribution(cfg config.NewAPIAttributionConfig, client *redis.Client) (gin.HandlerFunc, error) {
 	if len(cfg.Origins) != 0 || cfg.Secret != "" {
@@ -59,7 +59,9 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 		for _, name := range kkaiattribution.HeaderNames() {
 			present = present || len(c.Request.Header.Values(name)) != 0
 		}
-		if verifier == nil || !present || !strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/v1/messages") {
+		path := strings.TrimRight(c.Request.URL.Path, "/")
+		cyberRoute := strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/responses") || strings.Contains(path, "/responses/") || strings.HasSuffix(path, "/chat/completions")
+		if verifier == nil || !present || !cyberRoute {
 			stripNewAPIAttributionHeaders(c.Request.Header)
 			c.Next()
 			return
@@ -78,6 +80,9 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 				continue
 			}
 			ctx := context.WithValue(c.Request.Context(), ctxkey.NewAPIUserID, int64(claims.UserID))
+			ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, int64(claims.TokenID))
+			ctx = context.WithValue(ctx, ctxkey.NewAPIOrigin, origin.String())
+			ctx = context.WithValue(ctx, ctxkey.NewAPIRequestID, claims.RequestID)
 			c.Request = c.Request.WithContext(ctx)
 			c.Next()
 			return

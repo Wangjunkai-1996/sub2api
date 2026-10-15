@@ -1,9 +1,13 @@
 package handler
 
 import (
+	"context"
+	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -79,6 +83,38 @@ func TestRecordCyberPolicyIfMarked_ForwardSuccessSkipsUsageLog(t *testing.T) {
 	require.True(t, c.GetBool(cyberPolicyRecordedKey))
 }
 
+func TestRecordCyberPolicyIfMarkedOnlyProtectsSharedNewAPIUser(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		verified  bool
+		wantMode  string
+		wantCount int
+	}{
+		{name: "direct Sub2 user keeps violation counting", wantMode: "post_upstream", wantCount: 1},
+		{name: "verified NewAPI user protects shared owner", verified: true, wantMode: service.ContentModerationModeCyberLogOnly},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &contentModerationHandlerTestRepo{}
+			settings := &contentModerationHandlerSettingRepo{values: map[string]string{service.SettingKeyRiskControlEnabled: "true"}}
+			h := &OpenAIGatewayHandler{contentModerationService: service.NewContentModerationService(settings, repo, nil, nil, nil, nil, nil, nil)}
+			c := newTestGinContext()
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			if test.verified {
+				ctx := context.WithValue(c.Request.Context(), ctxkey.NewAPIUserID, int64(42))
+				ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, int64(77))
+				ctx = context.WithValue(ctx, ctxkey.NewAPIOrigin, "https://newapi.internal")
+				c.Request = c.Request.WithContext(ctx)
+			}
+			service.MarkOpsCyberPolicy(c, service.CyberPolicyMark{Code: "cyber_policy", Message: "blocked", UpstreamStatus: http.StatusForbidden})
+			h.recordCyberPolicyIfMarked(c, &service.APIKey{ID: 21, UserID: 1, User: &service.User{ID: 1}}, nil, nil, "gpt-5", false, nil, service.ChannelUsageFields{}, "")
+			require.Eventually(t, func() bool { return len(repo.logSnapshot()) == 1 }, time.Second, time.Millisecond)
+			log := repo.logSnapshot()[0]
+			require.Equal(t, test.wantMode, log.Mode)
+			require.Equal(t, test.wantCount, log.ViolationCount)
+		})
+	}
+}
+
 // TestClearCyberPolicyTurnState verifies F1 at the handler level: after a turn
 // is finalized, both the mark and the recorded guard are reset so the next WS
 // turn detects/records independently.
@@ -127,4 +163,24 @@ func TestBuildCyberPolicyOpsErrorEntry_StatusCode(t *testing.T) {
 			require.Equal(t, "request", entry.ErrorPhase)
 		})
 	}
+}
+
+func TestCyberOpsEntriesKeepBillingAndVerifiedUserDistinct(t *testing.T) {
+	meta := cyberPolicyOpsErrorMeta{
+		RequestID: "sub2-request", UserID: 1, APIKeyID: 21,
+		NewAPIRequestID: "newapi-request", NewAPIOrigin: "https://newapi.internal",
+		NewAPIUserID: 4835, NewAPITokenID: 17265,
+	}
+	for _, entry := range []*service.OpsInsertErrorLogInput{
+		buildCyberPolicyOpsErrorEntry(meta, &service.CyberPolicyMark{Code: "cyber_policy", UpstreamStatus: 403}),
+		buildCyberSessionBlockedOpsEntry(meta),
+	} {
+		require.NotNil(t, entry.UserID)
+		require.Equal(t, int64(1), *entry.UserID)
+		require.Contains(t, entry.ErrorMessage, "verified_newapi_user_id=4835")
+		require.Contains(t, entry.ErrorMessage, "verified_newapi_token_id=17265")
+		require.Contains(t, entry.ErrorMessage, "newapi_request_id=newapi-request")
+	}
+	unsigned := buildCyberPolicyOpsErrorEntry(cyberPolicyOpsErrorMeta{UserID: 1}, &service.CyberPolicyMark{})
+	require.NotContains(t, unsigned.ErrorMessage, "verified_newapi_user_id")
 }

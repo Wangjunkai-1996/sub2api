@@ -65,7 +65,10 @@ const (
 
 	// NewAPIUserID is a positive end-user ID from a verified NewAPI signature.
 	// It never replaces UserID for Sub2API billing or authorization.
-	NewAPIUserID Key = "ctx_newapi_user_id"
+	NewAPIUserID    Key = "ctx_newapi_user_id"
+	NewAPITokenID   Key = "ctx_newapi_token_id"
+	NewAPIOrigin    Key = "ctx_newapi_origin"
+	NewAPIRequestID Key = "ctx_newapi_request_id"
 
 	// IsMaxTokensOneHaikuRequest 标识当前请求是否为 max_tokens=1 + haiku 模型的探测请求
 	// 用于 ClaudeCodeOnly 验证绕过（绕过 system prompt 检查，但仍需验证 User-Agent）

@@ -40,11 +40,15 @@ func (s *newAPIAttributionTestNonces) Reserve(_ context.Context, nonce string, e
 	return true, nil
 }
 
-func newAPIAttributionSignedRequest(t *testing.T, origin, path string, userID int) *http.Request {
+func newAPIAttributionSignedRequest(t *testing.T, origin, path string, userID int, methods ...string) *http.Request {
 	t.Helper()
 	signer, err := kkaiattribution.NewSigner([]string{origin}, newAPIAttributionTestSecret)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, origin+path, nil)
+	method := http.MethodPost
+	if len(methods) > 0 {
+		method = methods[0]
+	}
+	req := httptest.NewRequest(method, origin+path, nil)
 	applied, err := signer.ApplyRequest(req, kkaiattribution.Claims{
 		RequestID: "newapi-request-8871", UserID: userID, TokenID: 12,
 		ChannelID: 23, Model: "claude-sonnet-4-6", Source: "new-api",
@@ -58,9 +62,36 @@ func newAPIAttributionSignedRequest(t *testing.T, origin, path string, userID in
 	return req
 }
 
+func TestNewAPIAttributionVerifiesWebSocketHandshakeAndRejectsTampering(t *testing.T) {
+	verified, err := newAPIAttribution(config.NewAPIAttributionConfig{
+		Origins: []string{newAPIAttributionTestOrigin}, Secret: newAPIAttributionTestSecret,
+	}, &newAPIAttributionTestNonces{reserved: make(map[string]time.Time)})
+	require.NoError(t, err)
+	for _, tampered := range []bool{false, true} {
+		req := newAPIAttributionSignedRequest(t, newAPIAttributionTestOrigin, "/v1/responses", 42, http.MethodGet)
+		if tampered {
+			req.Header.Set(kkaiattribution.TokenIDHeader, "999")
+		}
+		router, observed := newAPIAttributionTestRouter(verified)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		if tampered {
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Nil(t, observed.trustedID)
+			continue
+		}
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, int64(42), observed.trustedID)
+		require.Equal(t, int64(12), observed.tokenID)
+	}
+}
+
 type newAPIAttributionObserved struct {
 	billingID any
 	trustedID any
+	tokenID   any
+	origin    any
+	requestID any
 	headers   http.Header
 	called    bool
 }
@@ -75,6 +106,9 @@ func newAPIAttributionTestRouter(handler gin.HandlerFunc) (*gin.Engine, *newAPIA
 		c.Next()
 		observed.billingID = c.Request.Context().Value(ctxkey.UserID)
 		observed.trustedID = c.Request.Context().Value(ctxkey.NewAPIUserID)
+		observed.tokenID = c.Request.Context().Value(ctxkey.NewAPITokenID)
+		observed.origin = c.Request.Context().Value(ctxkey.NewAPIOrigin)
+		observed.requestID = c.Request.Context().Value(ctxkey.NewAPIRequestID)
 		observed.headers = c.Request.Header.Clone()
 	})
 	router.Use(handler)
@@ -92,8 +126,18 @@ func TestNewAPIAttributionSignedUsersRemainDistinct(t *testing.T) {
 		Origins: []string{newAPIAttributionTestOrigin}, Secret: newAPIAttributionTestSecret,
 	}, nonces)
 	require.NoError(t, err)
-	for _, userID := range []int{8871, 42, 8871} {
-		req := newAPIAttributionSignedRequest(t, newAPIAttributionTestOrigin, "/v1/messages?beta=true", userID)
+	for _, test := range []struct {
+		userID int
+		path   string
+	}{
+		{8871, "/v1/messages?beta=true"},
+		{42, "/v1/responses"},
+		{8871, "/v1/chat/completions"},
+		{42, "/responses"},
+		{8871, "/backend-api/codex/responses"},
+		{42, "/v1/responses/compact"},
+	} {
+		req := newAPIAttributionSignedRequest(t, newAPIAttributionTestOrigin, test.path, test.userID)
 		// Forwarded headers cannot override the configured signed origin.
 		req.Header.Set("X-Forwarded-Host", "attacker.example")
 		req.Header.Set("X-Forwarded-Proto", "http")
@@ -103,13 +147,16 @@ func TestNewAPIAttributionSignedUsersRemainDistinct(t *testing.T) {
 		router.ServeHTTP(recorder, req)
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.True(t, observed.called)
-		require.Equal(t, int64(userID), observed.trustedID)
+		require.Equal(t, int64(test.userID), observed.trustedID)
+		require.Equal(t, int64(12), observed.tokenID)
+		require.Equal(t, newAPIAttributionTestOrigin, observed.origin)
+		require.Equal(t, "newapi-request-8871", observed.requestID)
 		require.Equal(t, int64(1), observed.billingID)
 		for name := range observed.headers {
 			require.False(t, strings.HasPrefix(strings.ToLower(name), "x-newapi-"), name)
 		}
 	}
-	require.Len(t, nonces.reserved, 3)
+	require.Len(t, nonces.reserved, 6)
 }
 
 func TestNewAPIAttributionRejectsInvalidEnvelopes(t *testing.T) {
@@ -205,7 +252,7 @@ func TestNewAPIAttributionDirectAndNonMessagesCompatibility(t *testing.T) {
 		{name: "direct messages", path: "/v1/messages"},
 		{name: "direct messages while disabled", disabled: true, path: "/v1/messages"},
 		{name: "signed messages while disabled", disabled: true, path: "/v1/messages", signed: true},
-		{name: "signed non Messages", path: "/v1/chat/completions", signed: true},
+		{name: "signed unrelated route", path: "/v1/models", signed: true},
 		{name: "signed non Messages while disabled", disabled: true, path: "/v1/responses", signed: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
