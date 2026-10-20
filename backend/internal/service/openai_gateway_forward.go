@@ -439,17 +439,22 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool payload")
 		}
-		if normalizeOpenAIResponsesImageOnlyModel(decoded) {
-			markDecodedModified()
-			if model, ok := decoded["model"].(string); ok {
-				upstreamModel = strings.TrimSpace(model)
+		// Compatible API-key providers may accept image models directly on
+		// /responses. Keep their mapped model instead of selecting a text model
+		// that the provider may not offer.
+		if account.UsesOpenAICodexProtocol() || isOfficialOpenAICodexAccount(account) {
+			if normalizeOpenAIResponsesImageOnlyModel(decoded) {
+				markDecodedModified()
+				if model, ok := decoded["model"].(string); ok {
+					upstreamModel = strings.TrimSpace(model)
+				}
+				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image-only model request inbound_model=%s image_model=%s upstream_model=%s", requestView.Model, billingModel, upstreamModel)
 			}
-			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image-only model request inbound_model=%s image_model=%s upstream_model=%s", requestView.Model, billingModel, upstreamModel)
-		}
-		if err := validateOpenAIResponsesImageModel(decoded, upstreamModel); err != nil {
-			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error(), "param": "model"}})
-			return nil, err
+			if err := validateOpenAIResponsesImageModel(decoded, upstreamModel); err != nil {
+				setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error(), "param": "model"}})
+				return nil, err
+			}
 		}
 		if hasOpenAIImageGenerationTool(decoded) {
 			imageIntent = true
