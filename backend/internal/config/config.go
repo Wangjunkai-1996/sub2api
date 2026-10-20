@@ -991,6 +991,8 @@ type NewAPIAttributionConfig struct {
 
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
+	// NewAPIAttribution verifies end-user identities supplied by a trusted NewAPI relay.
+	NewAPIAttribution NewAPIAttributionConfig `mapstructure:"newapi_attribution"`
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
 	MinOutputTokens int `mapstructure:"min_output_tokens"`

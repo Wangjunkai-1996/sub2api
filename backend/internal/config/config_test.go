@@ -46,6 +46,16 @@ func TestLoadMinOutputTokensFromEnv(t *testing.T) {
 	require.Equal(t, 16, cfg.Gateway.MinOutputTokens)
 }
 
+func TestLoadNewAPIAttributionFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_NEWAPI_ATTRIBUTION_ORIGINS", "https://relay.example.com,https://relay-backup.example.com")
+	t.Setenv("GATEWAY_NEWAPI_ATTRIBUTION_SECRET", strings.Repeat("a", 32))
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []string{"https://relay.example.com", "https://relay-backup.example.com"}, cfg.Gateway.NewAPIAttribution.Origins)
+	require.Equal(t, strings.Repeat("a", 32), cfg.Gateway.NewAPIAttribution.Secret)
+}
+
 func TestValidateMinOutputTokensMinimum(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()
