@@ -810,9 +810,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			return nil, err
 		}
 		usage = nonStreamUsage
-		if nonStreamCount > 0 {
-			imageCount = nonStreamCount
-		}
+		imageCount = nonStreamCount
 		return &OpenAIForwardResult{
 			RequestID:        resp.Header.Get("x-request-id"),
 			UpstreamHeaders:  resp.Header,
@@ -1013,6 +1011,58 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 		return OpenAIUsage{}, 0, nil, err
 	}
 	body = s.backfillOpenAIImagesB64JSON(ctx, account, parsed, body)
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		errorObject := gjson.GetBytes(body, "error")
+		if errorObject.IsObject() && (errorObject.Get("type").Exists() || errorObject.Get("code").Exists() || errorObject.Get("message").Exists()) {
+			upstreamError := openAIImagesUpstreamErrorFromGJSON(errorObject, strings.TrimSpace(resp.Header.Get("x-request-id")))
+			upstreamMessage := sanitizeUpstreamErrorMessage(upstreamError.Message)
+			providerType := sanitizeUpstreamErrorMessage(upstreamError.ErrorType)
+			providerCode := sanitizeUpstreamErrorMessage(upstreamError.Code)
+			providerDetails := make([]string, 0, 2)
+			if providerType != "" {
+				providerDetails = append(providerDetails, "provider_error_type="+providerType)
+			}
+			if providerCode != "" {
+				providerDetails = append(providerDetails, "provider_error_code="+providerCode)
+			}
+			detail := strings.Join(providerDetails, " ")
+			if upstreamMessage == "" {
+				upstreamMessage = "Image provider returned an error"
+			}
+			setOpsUpstreamError(c, resp.StatusCode, upstreamMessage, detail)
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				Platform:           account.Platform,
+				AccountID:          account.ID,
+				AccountName:        account.Name,
+				UpstreamStatusCode: resp.StatusCode,
+				UpstreamRequestID:  strings.TrimSpace(resp.Header.Get("x-request-id")),
+				Kind:               "http_error",
+				Message:            upstreamMessage,
+				Detail:             detail,
+			})
+
+			clientError := &OpenAIImagesUpstreamError{
+				StatusCode:        http.StatusBadGateway,
+				ErrorType:         "upstream_error",
+				Code:              "image_provider_error",
+				Message:           "Image provider returned an error",
+				UpstreamRequestID: strings.TrimSpace(resp.Header.Get("x-request-id")),
+			}
+			responseAlreadyCommitted := c != nil && c.Writer != nil && c.Writer.Written()
+			writeOpenAIImagesUpstreamErrorResponse(c, clientError)
+			if responseAlreadyCommitted {
+				MarkOpsStreamErrorValue(c, OpsStreamError{
+					ErrType:         clientError.ErrorType,
+					Code:            clientError.Code,
+					Message:         clientError.Message,
+					IntendedStatus:  clientError.StatusCode,
+					CountTowardsSLA: true,
+					NonStream:       true,
+				})
+			}
+			return OpenAIUsage{}, 0, nil, clientError
+		}
+	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := "application/json"
 	if s.cfg != nil && !s.cfg.Security.ResponseHeaders.Enabled {
