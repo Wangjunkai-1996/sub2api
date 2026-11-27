@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -52,10 +53,64 @@ func TestOpenAIResponsesMissingCallIDDiagnostic(t *testing.T) {
 		require.Len(t, fields["missing_call_id_items"], 8)
 	})
 
+	t.Run("desktop source and private names", func(t *testing.T) {
+		const desktopID = "fco_019a0123-4567-7abc-8def-0123456789ab"
+		_, fields := testLog(`{"input":[
+			{"type":"function_call_output","namespace":"agent","name":"browser_tabs"},
+			{"type":"function_call_output","namespace":"agent","name":"codex_apps_writing_block_edits_part_2_of_12"},
+			{"type":"function_call_output","namespace":"agent","name":"codex_apps_selected_page_part_1_of_2"},
+			{"type":"function_call_output","namespace":"agent","name":"PRIVATE_TOOL","id":"` + desktopID + `"},
+			{"type":"function_call_output","namespace":"agent","name":{"PRIVATE_FIELD":1},"id":"fco_019a0123-4567-4abc-8def-0123456789ab"},
+			{"type":"function_call_output","namespace":"agent","name":null}]}`)
+		items := fields["missing_call_id_items"].([]service.MissingCallIDItemShape)
+		require.Len(t, items, 6)
+		for i, name := range []string{"browser_tabs", "codex_apps_writing_block_edits_part", "codex_apps_selected_page_part"} {
+			require.Equal(t, name, items[i].Name)
+			require.Empty(t, items[i].NameShape)
+			require.Empty(t, items[i].ItemIDShape)
+		}
+		for i, shape := range []struct{ name, id string }{{"string", "fco_uuidv7"}, {"object", "other"}, {"null", "missing"}} {
+			require.Equal(t, "other", items[i+3].Name)
+			require.Equal(t, shape.name, items[i+3].NameShape)
+			require.Equal(t, shape.id, items[i+3].ItemIDShape)
+		}
+		raw, err := json.Marshal(fields)
+		require.NoError(t, err)
+		for _, private := range []string{"PRIVATE", desktopID, "019a0123", "_2_of_12", "_1_of_2"} {
+			require.NotContains(t, string(raw), private)
+		}
+	})
+
 	t.Run("other validation reasons", func(t *testing.T) {
 		_, fields := testLog(`{"input":[{"type":"function_call_output","call_id":"valid"}]}`)
 		require.NotContains(t, fields, "missing_call_id_items")
 		valid, _ := testLog(`{"previous_response_id":"resp_test","input":[{"type":"function_call_output"}]}`)
 		require.True(t, valid)
 	})
+}
+
+func TestCodexDesktopContextName(t *testing.T) {
+	for _, name := range []string{
+		"browser_tabs", "latex_document", "codex_git_state", "codex_code_review_current_pull_request",
+		"codex_code_review_merge_conflict", "codex_apps_page_task_chat_reference", "codex_apps_artifact_outline",
+		"codex_apps_artifact_platform", "codex_apps_writing_block_edits",
+	} {
+		got, part, total := service.CodexDesktopContextName(name)
+		require.Equal(t, name, got)
+		require.Zero(t, part)
+		require.Zero(t, total)
+	}
+	for _, family := range []string{"codex_apps_selected_page_part", "codex_apps_writing_block_edits_part"} {
+		got, part, total := service.CodexDesktopContextName(family + "_2_of_12")
+		require.Equal(t, family, got)
+		require.Equal(t, 2, part)
+		require.Equal(t, 12, total)
+		for _, suffix := range []string{"", "_0_of_1", "_2_of_1", "_1_of_0", "_1_of_01", "_01_of_2", "_+1_of_2",
+			"_1_of_2\n", "_1_of_2x", "_1_of_9999999999999999999999999"} {
+			got, part, total := service.CodexDesktopContextName(family + suffix)
+			require.Empty(t, got, suffix)
+			require.Zero(t, part)
+			require.Zero(t, total)
+		}
+	}
 }
