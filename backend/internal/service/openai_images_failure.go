@@ -3,12 +3,15 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -25,6 +28,112 @@ var (
 	imageFailureIdentifier    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 	imageFailureMarkup        = regexp.MustCompile(`(?is)^\s*<(?:!doctype|\?xml|/?[a-z][a-z0-9]*(?:\s|>))`)
 )
+
+// Image rejection evidence is scoped to the synchronous Images endpoint. Each
+// actual provider POST remains outstanding until we see an explicit rejection
+// or the transport proves it never sent the request. Account and batch retries
+// share the same counter, even when the parsed request is copied.
+type imageRejectionEvidence struct {
+	outstanding     int
+	lastRateLimited bool
+}
+
+const imageRejectionEvidenceKey = "openai_images_rejection_evidence"
+
+func (r *OpenAIImagesRequest) TrackRateLimitRejections(c *gin.Context) {
+	r.rejectionEvidence = &imageRejectionEvidence{}
+	c.Set(imageRejectionEvidenceKey, r.rejectionEvidence)
+}
+
+func (e *imageRejectionEvidence) dispatch() {
+	if e != nil {
+		e.outstanding++
+		e.lastRateLimited = false
+	}
+}
+
+func (e *imageRejectionEvidence) rejected(rateLimited bool) {
+	if e != nil && e.outstanding > 0 {
+		e.outstanding--
+		e.lastRateLimited = rateLimited
+	}
+}
+
+// An HTTP response must contain exactly one error envelope, without task IDs,
+// partial results or other contradictory top-level fields. In-band JSON
+// errors must identify the same limit explicitly.
+func explicitImageRateLimit(status int, body []byte) bool {
+	if status != http.StatusTooManyRequests && status != http.StatusOK || !utf8.Valid(body) ||
+		!gjson.ValidBytes(body) || !readUniqueImageFailureJSON(json.NewDecoder(bytes.NewReader(body))) {
+		return false
+	}
+	fields := gjson.ParseBytes(body).Map()
+	errObj := fields["error"]
+	if len(fields) != 1 || !errObj.IsObject() {
+		return false
+	}
+	for name, field := range errObj.Map() {
+		switch name {
+		case "type", "code", "message":
+		case "param":
+			if field.Type != gjson.String && field.Type != gjson.Null {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	t, msg, code := errObj.Get("type"), errObj.Get("message"), errObj.Get("code")
+	if t.Type != gjson.String || msg.Type != gjson.String || strings.TrimSpace(msg.Str) == "" {
+		return false
+	}
+	if code.Exists() && code.Type != gjson.Null && code.Type != gjson.String {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(code.Str)) {
+	case "", "rate_limit_exceeded", "rate_limit_error", "rate_limited", "resource_exhausted", "image_rate_limit", "usage_limit_reached":
+	default:
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(t.Str)) {
+	case "rate_limit_error", "rate_limit_exceeded", "rate_limited", "resource_exhausted", "usage_limit_reached":
+		return true
+	case "invalid_request_error", "upstream_error", "api_error":
+		return strings.TrimSpace(code.Str) != ""
+	}
+	return false
+}
+
+// Keep the original bounded diagnostic preview even on read failure, but only
+// certify an OAuth admission rejection after the entire HTTP body was read.
+func (s *OpenAIGatewayService) readImageAdmissionError(resp *http.Response, parsed *OpenAIImagesRequest) []byte {
+	if resp == nil || resp.Body == nil {
+		return nil
+	}
+	limit := openAIUpstreamErrorBodyReadLimitForConfig(s.cfg)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(body)) > limit {
+		return body[:limit]
+	}
+	if err == nil && resp.StatusCode == http.StatusTooManyRequests && explicitImageRateLimit(resp.StatusCode, body) {
+		parsed.rejectionEvidence.rejected(true)
+	}
+	return body
+}
+
+// ImageRateLimitRejectionMetadata only certifies actual rate-limit decisions. A rule
+// remapping a different provider error to HTTP 429 cannot manufacture proof.
+func ImageRateLimitRejectionMetadata(c *gin.Context, status int, errType string) gin.H {
+	if c == nil || status != http.StatusTooManyRequests {
+		return nil
+	}
+	value, _ := c.Get(imageRejectionEvidenceKey)
+	evidence, _ := value.(*imageRejectionEvidence)
+	if evidence == nil || evidence.outstanding != 0 || (errType != "rate_limit_error" && !evidence.lastRateLimited) {
+		return nil
+	}
+	return gin.H{"kkai_image_outcome": "rejected", "kkai_image_reason": "rate_limit"}
+}
 
 // openAIImagesDefinitiveFailure only recognizes a complete, generic provider
 // failure. The caller must separately prove the first body read completed and
@@ -115,6 +224,15 @@ func stripUnprovenImageFailureCode(body []byte) ([]byte, bool) {
 		}
 		body = canonical
 		changed = true
+	}
+	for _, prefix := range []string{"error.metadata.", "response.error.metadata.", "metadata."} {
+		for _, field := range []string{"kkai_image_outcome", "kkai_image_reason"} {
+			path := prefix + field
+			if gjson.GetBytes(body, path).Exists() {
+				body, _ = sjson.DeleteBytes(body, path)
+				changed = true
+			}
+		}
 	}
 	for _, path := range []string{"error.code", "response.error.code", "code"} {
 		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, path).String()), "image_provider_error") {

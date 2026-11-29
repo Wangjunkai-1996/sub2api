@@ -112,6 +112,7 @@ type OpenAIImagesRequest struct {
 	// Sticky across account attempts; OAuth/SSE do not supply this protocol's
 	// terminal proof. Never infer a safe replay from this flag.
 	hasUnprovenOutcome bool
+	rejectionEvidence  *imageRejectionEvidence
 }
 
 // Keep SVG author options separate from the image model and its complexity.
@@ -774,10 +775,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	}
 	upstreamStart := time.Now()
 	upstreamReq, sendState := trackOpenAIUpstreamSend(upstreamReq)
+	parsed.rejectionEvidence.dispatch()
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		if resp == nil && sendState.mayFailover(ctx, c, err) {
+			parsed.rejectionEvidence.rejected(false)
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
 		parsed.hasUnprovenOutcome = true
@@ -805,6 +808,11 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			return nil, fmt.Errorf("image provider error response incomplete: %w", readErr)
 		}
 		definitive := openAIImagesDefinitiveFailure(respBody)
+		if resp.StatusCode == http.StatusTooManyRequests && explicitImageRateLimit(resp.StatusCode, respBody) {
+			parsed.rejectionEvidence.rejected(true)
+		} else if definitive && resp.StatusCode == http.StatusBadGateway {
+			parsed.rejectionEvidence.rejected(false)
+		}
 		if !definitive {
 			parsed.hasUnprovenOutcome = true
 		}
@@ -1121,6 +1129,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 		errorObject := gjson.GetBytes(body, "error")
 		if errorObject.IsObject() && extractOpenAIImageCountFromJSONBytes(body) == 0 {
 			definitive := openAIImagesDefinitiveFailure(body)
+			if explicitImageRateLimit(resp.StatusCode, body) {
+				parsed.rejectionEvidence.rejected(true)
+			} else if definitive && resp.StatusCode == http.StatusOK {
+				parsed.rejectionEvidence.rejected(false)
+			}
 			if !definitive {
 				parsed.hasUnprovenOutcome = true
 			}
@@ -1220,6 +1233,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 				return OpenAIUsage{}, 0, nil, err
 			}
 		}
+	}
+	// A malformed or conflicting envelope can bypass the structured error
+	// branch above. Never let a raw provider response certify our request.
+	if bytes.Contains(body, []byte("kkai_image_")) || bytes.Contains(body, []byte(`\u`)) {
+		body, _ = stripUnprovenImageFailureCode(body)
 	}
 	body = s.backfillOpenAIImagesB64JSON(ctx, account, parsed, body)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)

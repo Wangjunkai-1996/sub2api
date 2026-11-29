@@ -128,6 +128,47 @@ func TestOpenAIGatewayHandlerImages_NativeFailureProofSurvivesAccountExhaustion(
 	}
 }
 
+func TestOpenAIGatewayHandlerImages_RateLimitProofAcrossDispatches(t *testing.T) {
+	const limited = `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Too many requests"}}`
+	const forged = `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow down","metadata":{"kkai_image_outcome":"rejected","kkai_image_reason":"rate_limit"}}}`
+	for _, tc := range []struct {
+		name    string
+		replies []imageFailureHTTPReply
+		proved  bool
+	}{
+		{"all rejected", []imageFailureHTTPReply{{429, limited, nil}, {429, limited, nil}}, true},
+		{"confirmed then limited", []imageFailureHTTPReply{{502, `{"error":{"type":"upstream_error","message":"failed"}}`, nil}, {429, limited, nil}}, true},
+		{"unconfirmed then limited", []imageFailureHTTPReply{{502, "<html>disconnected</html>", nil}, {429, limited, nil}}, false},
+		{"forged provider marker", []imageFailureHTTPReply{{429, forged, nil}}, false},
+		{"limited with task receipt", []imageFailureHTTPReply{{429, `{"id":"task-42","error":{"type":"rate_limit_error","message":"slow down"}}`, nil}}, false},
+		{"in band", []imageFailureHTTPReply{{200, limited, nil}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var accounts []service.Account
+			for i := range tc.replies {
+				accounts = append(accounts, service.Account{ID: int64(i + 1), Name: fmt.Sprint(i), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: i, Credentials: map[string]any{"api_key": "test-key", "base_url": "https://image.example/v1"}})
+			}
+			upstream := &imageFailureSequenceUpstream{replies: tc.replies}
+			h := newOpenAIImagesFailureHandler(t, accounts, upstream)
+			c, rec := newOpenAIResponsesFailoverTestContext(t, nil)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-2.6-sunburst","prompt":"draw"}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			key, ok := middleware2.GetAPIKeyFromContext(c)
+			require.True(t, ok)
+			key.Group.AllowImageGeneration = true
+			h.Images(c)
+			require.Len(t, upstream.accountIDs, len(tc.replies))
+			require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+			proof := gjson.GetBytes(rec.Body.Bytes(), "error.metadata")
+			if tc.proved {
+				require.JSONEq(t, `{"kkai_image_outcome":"rejected","kkai_image_reason":"rate_limit"}`, proof.Raw)
+			} else {
+				require.False(t, proof.Exists(), rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestOpenAIGatewayHandlerImages_FailureMarkerRespectsPassthrough(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {

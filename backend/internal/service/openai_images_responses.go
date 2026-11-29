@@ -1161,6 +1161,9 @@ func writeOpenAIImagesUpstreamErrorResponse(c *gin.Context, err *OpenAIImagesUps
 	if param := strings.TrimSpace(err.Param); param != "" {
 		errorObj["param"] = param
 	}
+	if metadata := ImageRateLimitRejectionMetadata(c, err.clientStatusCode(), err.clientErrorType()); metadata != nil {
+		errorObj["metadata"] = metadata
+	}
 	c.JSON(err.clientStatusCode(), gin.H{
 		"error": errorObj,
 	})
@@ -2030,10 +2033,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthBatch(
 
 		upstreamStart := time.Now()
 		upstreamReq, sendState := trackOpenAIUpstreamSend(upstreamReq)
+		parsed.rejectionEvidence.dispatch()
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		upstreamDuration += time.Since(upstreamStart)
 		if err != nil {
 			if attempt == 0 && resp == nil && sendState.mayFailover(requestCtx, c, err) {
+				parsed.rejectionEvidence.rejected(false)
 				return nil, s.handleOpenAIUpstreamTransportError(requestCtx, c, account, err, false)
 			}
 			parsed.hasUnprovenOutcome = true
@@ -2050,7 +2055,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthBatch(
 		}
 
 		if resp.StatusCode >= http.StatusBadRequest {
-			respBody := s.readUpstreamErrorBody(resp)
+			respBody := s.readImageAdmissionError(resp, parsed)
 			_ = resp.Body.Close()
 			respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
 			if len(results) == 0 && !agentIdentityTaskRecoveryWasTried(upstreamCtx) && s.isAgentIdentityAccount(upstreamCtx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
@@ -2359,10 +2364,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 
 	upstreamStart := time.Now()
 	upstreamReq, sendState := trackOpenAIUpstreamSend(upstreamReq)
+	parsed.rejectionEvidence.dispatch()
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		if resp == nil && sendState.mayFailover(ctx, c, err) {
+			parsed.rejectionEvidence.rejected(false)
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
 		parsed.hasUnprovenOutcome = true
@@ -2370,7 +2377,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	}
 	parsed.hasUnprovenOutcome = true
 	if resp.StatusCode >= 400 {
-		respBody := s.readUpstreamErrorBody(resp)
+		respBody := s.readImageAdmissionError(resp, parsed)
 		_ = resp.Body.Close()
 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
 		if direct && !requiresCodexDirectImages(upstreamModel) && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {

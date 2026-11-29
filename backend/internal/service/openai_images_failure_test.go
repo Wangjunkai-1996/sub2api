@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -263,4 +264,25 @@ func TestForwardOpenAIImagesAPIKey_FailureDiagnosticDoesNotLeakCredential(t *tes
 			}
 		})
 	}
+}
+
+func TestOpenAIImagesKeepaliveForwardsConfirmedRateLimit(t *testing.T) {
+	body := []byte(`{"model":"gpt-image-2","prompt":"draw"}`)
+	c, rec := newOpenAIImagesTestContext(t, body)
+	response := openAIImagesJSONResponse()
+	response.Body = io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"slow down"}}`))
+	svc := newOpenAIImagesTestService(&httpUpstreamRecorder{resp: response})
+	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+	require.NoError(t, err)
+	parsed.TrackRateLimitRejections(c)
+	stop := StartOpenAIImagesJSONKeepalive(c, 5*time.Millisecond)
+	defer stop()
+	waitForOpenAIImagesJSONKeepalive(t, c)
+	_, err = svc.ForwardImages(context.Background(), c, newOpenAIImagesAPIKeyAccount(), body, parsed, "")
+	require.Error(t, err)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, gjson.ValidBytes(rec.Body.Bytes()))
+	require.Equal(t, "rate_limit_exceeded", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+	require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+	require.JSONEq(t, `{"kkai_image_outcome":"rejected","kkai_image_reason":"rate_limit"}`, gjson.GetBytes(rec.Body.Bytes(), "error.metadata").Raw)
 }

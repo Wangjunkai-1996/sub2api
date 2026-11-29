@@ -4186,6 +4186,15 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 		return
 	}
 
+	// Preserve the existing error type/code and JSON framing after an image heartbeat.
+	if metadata := service.ImageRateLimitRejectionMetadata(c, status, errType); metadata != nil {
+		errorObject := gin.H{"type": errType, "message": message, "metadata": metadata}
+		if code != "" {
+			errorObject["code"] = code
+		}
+		c.JSON(status, gin.H{"error": errorObject})
+		return
+	}
 	// Normal case: return JSON response with proper status code
 	if code == "" {
 		h.errorResponse(c, status, errType, message)

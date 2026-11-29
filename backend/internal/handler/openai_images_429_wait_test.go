@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type imagesQueuedRecoveryCache struct {
@@ -61,6 +62,7 @@ func TestOpenAI429ImagesWaitPlanPreservesRecoveryAttempt(t *testing.T) {
 	h.Images(c)
 
 	assert.Equal(t, http.StatusTooManyRequests, recorder.Code, recorder.Body.String())
+	require.Equal(t, "rejected", gjson.GetBytes(recorder.Body.Bytes(), "error.metadata.kkai_image_outcome").String(), recorder.Body.String())
 	assert.Equal(t, 1, upstream.calls)
 	assert.Equal(t, []int64{account.ID}, cache.attempts)
 	assert.Equal(t, []int64{account.ID}, cache.failed, "429 after a WaitPlan must update shared recovery on the admitted account copy")
