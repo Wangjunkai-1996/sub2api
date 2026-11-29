@@ -52,7 +52,10 @@ vi.mock('@/api/admin', () => ({
       previewUpstreamGroup,
       update: updateAccount
     },
-    proxies: { getAllWithCount: getAllProxies },
+    proxies: { getOptions: getAllProxies },
+    egressRoutes: {
+      getAssignableCatalog: async () => ({ items: [], capabilities: { mutation_enabled: false } })
+    },
     groups: { getAll: getAllGroups }
   }
 }))
@@ -225,7 +228,7 @@ describe('admin AccountsView lite account list', () => {
     await wrapper.get('[data-test="open-create"]').trigger('click')
     await flushPromises()
     expect(getAllProxies).toHaveBeenCalledTimes(3)
-    expect(createModal().props('proxies')).toEqual(refreshed)
+    expect(createModal().props('proxies')).toEqual(refreshed.map(option => ({ ...option, selectable: false })))
     wrapper.unmount()
   })
 
@@ -251,7 +254,7 @@ describe('admin AccountsView lite account list', () => {
     await flushPromises()
     mountLoad.resolve([{ id: 1, name: 'Shared proxy', account_count: 3 }])
     await flushPromises()
-    expect(createModal(wrapper).props('proxies')).toEqual([{ id: 1, name: 'Shared proxy', account_count: 3 }])
+    expect(createModal(wrapper).props('proxies')).toEqual([{ id: 1, name: 'Shared proxy', account_count: 3, selectable: false }])
     wrapper.unmount()
 
     // Mount request is slow; the dialog-open request succeeds first with newer counts.
@@ -266,6 +269,21 @@ describe('admin AccountsView lite account list', () => {
     slowMount.resolve([{ id: 1, name: 'Shared proxy', account_count: 3 }])
     await flushPromises()
     expect(createModal(wrapper).props('proxies')).toEqual([{ id: 1, name: 'Shared proxy', account_count: 4 }])
+    wrapper.unmount()
+  })
+
+  it('discards an older proxy list after the current operator loses access', async () => {
+    let resolveOld!: (options: unknown[]) => void
+    getAllProxies.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve }))
+      .mockRejectedValueOnce({ status: 403 })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="open-create"]').trigger('click')
+    await flushPromises()
+    resolveOld([{ id: 1, account_count: 9, selectable: true }])
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'CreateAccountModal' }).props('proxies')).toEqual([])
     wrapper.unmount()
   })
 
