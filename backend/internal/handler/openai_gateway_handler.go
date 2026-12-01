@@ -501,7 +501,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			zap.String("normalization", "call_output_to_user_message"),
 		)
 	}
-	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
+	normalizedBody, changed, automationRejection := normalizeCodexAutomationBootstrapWithOutcome(body)
+	if changed {
 		body = normalizedBody
 		reqLog.Info("openai.codex_automation_bootstrap_normalized",
 			zap.String("normalization", "call_output_to_user_message"),
@@ -611,7 +612,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 
 	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
+	if !h.validateFunctionCallOutputRequest(c, body, reqLog, automationRejection) {
 		return
 	}
 
@@ -1800,7 +1801,7 @@ func (h *OpenAIGatewayHandler) ensureAnthropicErrorResponse(c *gin.Context, stre
 	return true
 }
 
-func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
+func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger, automationRejections ...codexBootstrapRejection) bool {
 	if !gjson.GetBytes(body, `input.#(type=="function_call_output")`).Exists() {
 		return true
 	}
@@ -1817,11 +1818,19 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 
 	if validation.HasFunctionCallOutputMissingCallID {
 		items, truncated := service.MissingCallIDItemShapes(body)
-		reqLog.Warn("openai.request_validation_failed",
+		fields := []zap.Field{
 			zap.String("reason", "function_call_output_missing_call_id"),
 			zap.Any("missing_call_id_items", items),
 			zap.Bool("missing_call_id_items_truncated", truncated),
-		)
+		}
+		if len(automationRejections) > 0 && automationRejections[0].reason != "" {
+			rejection := automationRejections[0]
+			fields = append(fields, zap.String("automation_normalization_reason", rejection.reason))
+			if rejection.index >= 0 {
+				fields = append(fields, zap.Int("automation_normalization_index", rejection.index))
+			}
+		}
+		reqLog.Warn("openai.request_validation_failed", fields...)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
 		return false
 	}
@@ -1843,12 +1852,18 @@ func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
 	// 已有任务通过 send_message_to_thread 唤醒时会携带 previous_response_id；
 	// 完整历史回放还会带有已配对的调用项。delegation 仍是客户端注入的用户输入，
 	// 不属于这些历史调用的结果，因此允许它与可明确配对的历史上下文共存。
-	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true, nil)
+	normalizedBody, changed, _ := normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true, nil)
+	return normalizedBody, changed
 }
 
 func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
+	normalizedBody, changed, _ := normalizeCodexAutomationBootstrapWithOutcome(body)
+	return normalizedBody, changed
+}
+
+func normalizeCodexAutomationBootstrapWithOutcome(body []byte) ([]byte, bool, codexBootstrapRejection) {
 	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
-		return body, false
+		return body, false, codexBootstrapRejection{}
 	}
 	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false, declaresCodexAutomationTool)
 }
@@ -1884,25 +1899,34 @@ func containsCodexCallOutputLiterals(body []byte, toolNames []string) bool {
 	return false
 }
 
-func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool, declaresCandidateTool func(any) bool) ([]byte, bool) {
+// A negative index means the rejection applies to the whole request.
+type codexBootstrapRejection struct {
+	reason string
+	index  int
+}
+
+func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool, declaresCandidateTool func(any) bool) ([]byte, bool, codexBootstrapRejection) {
 	if !hasUniqueJSONMembers(body) {
-		return body, false
+		return body, false, codexBootstrapRejection{reason: "invalid_json", index: -1}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	var request map[string]any
 	if err := decoder.Decode(&request); err != nil {
-		return body, false
+		return body, false, codexBootstrapRejection{reason: "invalid_json", index: -1}
 	}
 	if previousResponseID, exists := request["previous_response_id"]; exists {
 		value, ok := previousResponseID.(string)
 		if !ok || (!allowHistoricalContext && strings.TrimSpace(value) != "") {
-			return body, false
+			return body, false, codexBootstrapRejection{reason: "previous_response_id", index: -1}
 		}
 	}
 	input, ok := request["input"].([]any)
-	if !ok || (declaresCandidateTool != nil && declaresCandidateTool(request["tools"])) {
-		return body, false
+	if !ok {
+		return body, false, codexBootstrapRejection{reason: "invalid_input", index: -1}
+	}
+	if declaresCandidateTool != nil && declaresCandidateTool(request["tools"]) {
+		return body, false, codexBootstrapRejection{reason: "declared_tool", index: -1}
 	}
 
 	// Responses built-ins follow the *_call / *_call_output naming convention,
@@ -1922,7 +1946,7 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 			callIDValue, exists := item["call_id"]
 			callID, isString := callIDValue.(string)
 			if exists && (!isString || strings.TrimSpace(callID) != "") {
-				return body, false
+				return body, false, codexBootstrapRejection{reason: "invalid_call_id", index: i}
 			}
 			input[i] = map[string]any{
 				"type": "message",
@@ -1936,30 +1960,36 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 			continue
 		}
 		if typ == "additional_tools" && declaresCandidateTool != nil && declaresCandidateTool(item["tools"]) {
-			return body, false
+			return body, false, codexBootstrapRejection{reason: "declared_tool", index: i}
 		}
 		if typ == "item_reference" {
 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "id")) != "" {
 				continue
 			}
-			return body, false
+			return body, false, codexBootstrapRejection{reason: "item_reference", index: i}
 		}
 		if strings.HasSuffix(typ, "_call") || isResponsesCallOutputType(typ) {
 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "call_id")) != "" {
 				continue
 			}
-			return body, false
+			if declaresCandidateTool != nil && isCodexAutomationOutput(item) {
+				return body, false, codexBootstrapRejection{reason: "invalid_envelope", index: i}
+			}
+			if typ == "tool_search_output" && declaresCandidateTool != nil && declaresCandidateTool(item["tools"]) {
+				return body, false, codexBootstrapRejection{reason: "declared_tool", index: i}
+			}
+			return body, false, codexBootstrapRejection{reason: "unexpected_tool_item", index: i}
 		}
 	}
 
 	if !changed {
-		return body, false
+		return body, false, codexBootstrapRejection{}
 	}
 	normalized, err := json.Marshal(request)
 	if err != nil {
-		return body, false
+		return body, false, codexBootstrapRejection{reason: "encode_failure", index: -1}
 	}
-	return normalized, true
+	return normalized, true, codexBootstrapRejection{}
 }
 
 func hasUniqueJSONMembers(body []byte) bool {
@@ -2029,10 +2059,14 @@ func isCodexDelegationCandidate(item map[string]any) bool {
 	return ok && validCodexDelegationEnvelope(output)
 }
 
+func isCodexAutomationOutput(item map[string]any) bool {
+	return stringField(item, "type") == "function_call_output" &&
+		stringField(item, "namespace") == "codex_app" &&
+		stringField(item, "name") == "automation_update"
+}
+
 func isCodexAutomationCandidate(item map[string]any) bool {
-	if stringField(item, "type") != "function_call_output" ||
-		stringField(item, "namespace") != "codex_app" ||
-		stringField(item, "name") != "automation_update" {
+	if !isCodexAutomationOutput(item) {
 		return false
 	}
 	output, ok := item["output"].(string)

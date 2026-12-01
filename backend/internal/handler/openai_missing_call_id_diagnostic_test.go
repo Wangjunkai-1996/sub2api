@@ -53,6 +53,40 @@ func TestOpenAIResponsesMissingCallIDDiagnostic(t *testing.T) {
 		require.Len(t, fields["missing_call_id_items"], 8)
 	})
 
+	t.Run("automation blocker beyond the sample limit", func(t *testing.T) {
+		const heartbeat = `{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":"<heartbeat><automation_id>task</automation_id></heartbeat>"}`
+		for _, tc := range []struct {
+			name, extra, sibling, reason string
+			index                        int
+		}{
+			{name: "unknown output", sibling: `,{"type":"function_call_output","namespace":"PRIVATE_NAMESPACE","name":"PRIVATE_TOOL","output":"PRIVATE_PROMPT"}`, reason: "unexpected_tool_item", index: 8},
+			{name: "bad envelope", sibling: `,{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":"PRIVATE_PROMPT"}`, reason: "invalid_envelope", index: 8},
+			{name: "historical reference", sibling: `,{"type":"item_reference","id":"PRIVATE_ID"}`, reason: "item_reference", index: 8},
+			{name: "declared tool", extra: `,"tools":[{"type":"namespace","name":"codex_app","tools":[{"type":"function","name":"automation_update","description":"PRIVATE_DESCRIPTION"}]}]`, reason: "declared_tool", index: -1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := []byte(`{"input":[` + strings.Repeat(heartbeat+",", 7) + heartbeat + tc.sibling + `]` + tc.extra + `}`)
+				out, changed, rejection := normalizeCodexAutomationBootstrapWithOutcome(body)
+				require.False(t, changed)
+				require.Equal(t, body, out)
+				log, entries := newObservedLogger(t)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				require.False(t, (&OpenAIGatewayHandler{}).validateFunctionCallOutputRequest(c, out, log, rejection))
+				require.Equal(t, 1, entries.Len())
+				fields := entries.All()[0].ContextMap()
+				require.Equal(t, tc.reason, fields["automation_normalization_reason"])
+				if tc.index < 0 {
+					require.NotContains(t, fields, "automation_normalization_index")
+				} else {
+					require.EqualValues(t, tc.index, fields["automation_normalization_index"])
+				}
+				encoded, err := json.Marshal(fields)
+				require.NoError(t, err)
+				require.NotContains(t, string(encoded), "PRIVATE_")
+			})
+		}
+	})
+
 	t.Run("desktop source and private names", func(t *testing.T) {
 		const desktopID = "fco_019a0123-4567-7abc-8def-0123456789ab"
 		_, fields := testLog(`{"input":[
