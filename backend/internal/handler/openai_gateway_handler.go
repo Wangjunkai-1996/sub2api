@@ -1843,14 +1843,14 @@ func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
 	// 已有任务通过 send_message_to_thread 唤醒时会携带 previous_response_id；
 	// 完整历史回放还会带有已配对的调用项。delegation 仍是客户端注入的用户输入，
 	// 不属于这些历史调用的结果，因此允许它与可明确配对的历史上下文共存。
-	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
+	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true, nil)
 }
 
 func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
 	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
 		return body, false
 	}
-	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false, declaresCodexAutomationTool)
 }
 
 // mayContainCodexCallOutputCandidate is a necessary condition for a bootstrap
@@ -1884,7 +1884,7 @@ func containsCodexCallOutputLiterals(body []byte, toolNames []string) bool {
 	return false
 }
 
-func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool) ([]byte, bool) {
+func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool, declaresCandidateTool func(any) bool) ([]byte, bool) {
 	if !hasUniqueJSONMembers(body) {
 		return body, false
 	}
@@ -1901,7 +1901,7 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 		}
 	}
 	input, ok := request["input"].([]any)
-	if !ok {
+	if !ok || (declaresCandidateTool != nil && declaresCandidateTool(request["tools"])) {
 		return body, false
 	}
 
@@ -1909,7 +1909,10 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 	// so classify by the wire type shape instead of maintaining an incomplete
 	// allowlist. Delegation may coexist with historical anchors only when their
 	// IDs make them unambiguous; automation retains the bootstrap-only boundary.
-	for _, raw := range input {
+	// Work on the decoded copy so later validation failures return the original
+	// bytes without re-parsing candidate envelopes or applying partial changes.
+	changed := false
+	for i, raw := range input {
 		item, ok := raw.(map[string]any)
 		if !ok {
 			continue
@@ -1921,7 +1924,19 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 			if exists && (!isString || strings.TrimSpace(callID) != "") {
 				return body, false
 			}
+			input[i] = map[string]any{
+				"type": "message",
+				"role": "user",
+				"content": []any{map[string]any{
+					"type": "input_text",
+					"text": item["output"],
+				}},
+			}
+			changed = true
 			continue
+		}
+		if typ == "additional_tools" && declaresCandidateTool != nil && declaresCandidateTool(item["tools"]) {
+			return body, false
 		}
 		if typ == "item_reference" {
 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "id")) != "" {
@@ -1937,26 +1952,6 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 		}
 	}
 
-	changed := false
-	for i, raw := range input {
-		item, ok := raw.(map[string]any)
-		if !ok || !isCandidate(item) {
-			continue
-		}
-		output, ok := item["output"].(string)
-		if !ok {
-			continue
-		}
-		input[i] = map[string]any{
-			"type": "message",
-			"role": "user",
-			"content": []any{map[string]any{
-				"type": "input_text",
-				"text": output,
-			}},
-		}
-		changed = true
-	}
 	if !changed {
 		return body, false
 	}
@@ -2041,7 +2036,33 @@ func isCodexAutomationCandidate(item map[string]any) bool {
 		return false
 	}
 	output, ok := item["output"].(string)
-	return ok && (validCodexAutomationBootstrap(output) || validCodexAutomationHeartbeat(output))
+	if !ok {
+		return false
+	}
+	if strings.HasPrefix(output, "Automation: ") {
+		return validCodexAutomationBootstrap(output)
+	}
+	return validCodexAutomationHeartbeat(output)
+}
+
+func declaresCodexAutomationTool(raw any) bool {
+	tools, _ := raw.([]any)
+	for _, rawTool := range tools {
+		tool, _ := rawTool.(map[string]any)
+		if stringField(tool, "type") != "namespace" || stringField(tool, "name") != "codex_app" {
+			continue
+		}
+		for _, key := range []string{"tools", "children"} {
+			children, _ := tool[key].([]any)
+			for _, rawChild := range children {
+				child, _ := rawChild.(map[string]any)
+				if stringField(child, "name") == "automation_update" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func stringField(item map[string]any, key string) string {
@@ -2120,6 +2141,9 @@ func validCodexAutomationLastRun(value string) bool {
 }
 
 func validCodexAutomationHeartbeat(value string) bool {
+	if validCodexDesktopHeartbeat(value) {
+		return true
+	}
 	decoder := xml.NewDecoder(strings.NewReader(value))
 	var rootSeen, automationIDSeen bool
 	var childName string
@@ -2191,6 +2215,29 @@ func validCodexAutomationHeartbeat(value string) bool {
 			return false
 		}
 	}
+}
+
+func validCodexDesktopHeartbeat(value string) bool {
+	// Desktop interpolates the prompt verbatim. Only the surrounding lines
+	// follow a fixed format, so the instructions can include raw XML characters.
+	const timeLayout = "2006-01-02T15:04:05.000Z"
+	remainder, ok := strings.CutPrefix(value, "<heartbeat>\n  <automation_id>")
+	if !ok {
+		return false
+	}
+	id, remainder, ok := strings.Cut(remainder, "</automation_id>\n  <current_time_iso>")
+	if !ok || !validCodexAutomationID(id) {
+		return false
+	}
+	timestamp, remainder, ok := strings.Cut(remainder, "</current_time_iso>\n  <instructions>\n")
+	if !ok || len(timestamp) != len(timeLayout) || timestamp[19] != '.' {
+		return false
+	}
+	if _, err := time.Parse(timeLayout, timestamp); err != nil {
+		return false
+	}
+	instructions, tail, ok := strings.Cut(remainder, "\n  </instructions>\n")
+	return ok && tail == "</heartbeat>\n" && strings.TrimSpace(instructions) != ""
 }
 
 func validCodexDelegationEnvelope(value string) bool {

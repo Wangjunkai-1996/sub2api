@@ -108,12 +108,7 @@ func TestOpenAIResponses_DesktopContextInHistory(t *testing.T) {
 			}
 			request, err := json.Marshal(body)
 			require.NoError(t, err)
-			upstream := newAstraProCapturedUpstream(astra200())
-			handler := newOpenAIFailoverTestHandlerWithAccounts(t, upstream, []service.Account{{
-				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true,
-				Credentials: map[string]any{"api_key": "test", "base_url": "https://api.example.test"},
-				Extra:       map[string]any{"openai_responses_supported": true, "openai_passthrough": true},
-			}})
+			handler, upstream := newDesktopContextTestGateway(t)
 			c, rec := newAstraProFailoverContext(t, string(request))
 			handler.Responses(c)
 			urls, _, bodies := upstream.snapshot()
@@ -133,6 +128,49 @@ func TestOpenAIResponses_DesktopContextInHistory(t *testing.T) {
 			require.JSONEq(t, string(want), gjson.GetBytes(bodies[0], "input").Raw)
 		})
 	}
+}
+
+func newDesktopContextTestGateway(t *testing.T) (*OpenAIGatewayHandler, *astraProCapturedUpstream) {
+	t.Helper()
+	upstream := newAstraProCapturedUpstream(astra200())
+	handler := newOpenAIFailoverTestHandlerWithAccounts(t, upstream, []service.Account{{
+		ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true,
+		Credentials: map[string]any{"api_key": "test", "base_url": "https://api.example.test"},
+		Extra:       map[string]any{"openai_responses_supported": true, "openai_passthrough": true},
+	}})
+	return handler, upstream
+}
+
+func TestOpenAIResponses_DesktopRawHeartbeatHistory(t *testing.T) {
+	type item = map[string]any
+	var input, want []item
+	for i := 0; i < 24; i++ {
+		message := item{"type": "message", "role": "user", "content": fmt.Sprintf("history %d", i)}
+		input = append(input, message)
+		want = append(want, message)
+	}
+	for i := 0; i < 9; i++ {
+		output := fmt.Sprintf("<heartbeat><automation_id>task-%d</automation_id></heartbeat>", i)
+		if i == 8 {
+			output = desktopRawHeartbeat
+		}
+		input = append(input, item{
+			"type": "function_call_output", "namespace": "codex_app", "name": "automation_update",
+			"id": fmt.Sprintf("fco_01988765-4321-7000-8000-%012x", i), "output": output,
+		})
+		want = append(want, item{"type": "message", "role": "user", "content": []item{{"type": "input_text", "text": output}}})
+	}
+	request, err := json.Marshal(item{"model": "gpt-5.1", "stream": false, "input": input})
+	require.NoError(t, err)
+	handler, upstream := newDesktopContextTestGateway(t)
+	c, rec := newAstraProFailoverContext(t, string(request))
+	handler.Responses(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	urls, _, bodies := upstream.snapshot()
+	require.Equal(t, []string{"https://api.example.test/v1/responses"}, urls)
+	wantJSON, err := json.Marshal(want)
+	require.NoError(t, err)
+	require.JSONEq(t, string(wantJSON), gjson.GetBytes(bodies[0], "input").Raw)
 }
 
 func TestNormalizeCodexDesktopContextRenderers(t *testing.T) {
