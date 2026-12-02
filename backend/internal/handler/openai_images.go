@@ -265,7 +265,17 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		}
 		account = selection.Account
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
-		if !effectiveStream && !jsonKeepaliveStarted {
+		if service.IsChatGPTWebImageAccount(account) {
+			// An uncertain response needs its retry-exhausted header before the
+			// wire status is committed. A previous account may have sent a beat.
+			if service.StopOpenAIImagesJSONKeepaliveCommitted(c) {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+				return
+			}
+		} else if !effectiveStream && !jsonKeepaliveStarted {
 			stopJSONKeepalive = service.StartOpenAIImagesJSONKeepalive(c, h.openAIImagesJSONKeepaliveInterval())
 			jsonKeepaliveStarted = true
 		}
@@ -335,6 +345,15 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 							zap.Int64("account_id", account.ID),
 							zap.Int("upstream_status", failoverErr.StatusCode),
 						)
+						return
+					}
+					if !failoverErr.ShouldRetryNextAccount() {
+						if failoverErr.Reason == service.ChatGPTWebImageUncertainOutcome {
+							c.Header("X-Sub2-Retry-Status", "exhausted")
+							h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", failoverErr.ImageFailureMessage, streamStarted)
+							return
+						}
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
 					if failoverErr.RetryableOnSameAccount {

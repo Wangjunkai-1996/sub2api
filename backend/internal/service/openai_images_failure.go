@@ -18,6 +18,8 @@ import (
 
 const openAIImagesFailureMessageMaxBytes = 2048
 
+const ChatGPTWebImageUncertainOutcome GatewayFailureReason = "chatgpt_web_image_uncertain_outcome"
+
 var (
 	imageFailureAuthorization = regexp.MustCompile(`(?i)\bauthorization\s*["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^,;}\r\n]+)`)
 	imageFailureAuthScheme    = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[^\s"',;}]+`)
@@ -102,6 +104,57 @@ func explicitImageRateLimit(status int, body []byte) bool {
 		return strings.TrimSpace(code.Str) != ""
 	}
 	return false
+}
+
+// Only the image service's pre-dispatch errors prove that generation did not start.
+func webImageAdmissionRejection(status int, body []byte) bool {
+	var expectedCode string
+	switch status {
+	case http.StatusBadRequest:
+		expectedCode = "invalid_request"
+	case http.StatusRequestEntityTooLarge:
+		expectedCode = "image_upload_too_large"
+	case http.StatusTooManyRequests:
+		expectedCode = "server_busy"
+	default:
+		return false
+	}
+	if !utf8.Valid(body) || !gjson.ValidBytes(body) || !readUniqueImageFailureJSON(json.NewDecoder(bytes.NewReader(body))) {
+		return false
+	}
+	fields := gjson.ParseBytes(body).Map()
+	errObj := fields["error"]
+	if len(fields) != 1 || !errObj.IsObject() {
+		return false
+	}
+	for name, field := range errObj.Map() {
+		switch name {
+		case "type", "code", "message":
+			if field.Type != gjson.String {
+				return false
+			}
+		case "param":
+			if field.Type != gjson.Null && (status != http.StatusBadRequest || field.Type != gjson.String) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return errObj.Get("type").Str == "invalid_request_error" && errObj.Get("code").Str == expectedCode &&
+		strings.TrimSpace(errObj.Get("message").Str) != ""
+}
+
+// The private image service only emits these documented validation fields.
+// Unknown provider field values must not be copied into the public error.
+func webImageValidationParam(body []byte) string {
+	switch param := gjson.GetBytes(body, "error.param").Str; param {
+	case "model", "prompt", "n", "size", "quality", "response_format", "stream", "output_format", "upscale",
+		"frame_count", "frame_duration_ms", "user", "image", "image[]", "reference_images", "background",
+		"moderation", "input_fidelity", "mask", "markup", "output_compression", "partial_images", "style":
+		return param
+	}
+	return ""
 }
 
 // Keep the original bounded diagnostic preview even on read failure, but only
