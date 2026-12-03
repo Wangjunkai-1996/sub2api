@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -18,7 +20,34 @@ import (
 
 const openAIImagesFailureMessageMaxBytes = 2048
 
-const ChatGPTWebImageUncertainOutcome GatewayFailureReason = "chatgpt_web_image_uncertain_outcome"
+const (
+	ChatGPTWebImageUncertainOutcome GatewayFailureReason = "chatgpt_web_image_uncertain_outcome"
+	ChatGPTWebImageAdmissionBusy    GatewayFailureReason = "chatgpt_web_image_admission_busy"
+)
+
+// WebImageRetryAfter validates the private image service's single admission hint.
+// A longer valid hint is still useful to the caller.
+func WebImageRetryAfter(headers http.Header, now time.Time) (string, time.Duration) {
+	values := headers.Values("Retry-After")
+	if len(values) != 1 || len(values[0]) > 128 {
+		return "", 0
+	}
+	raw := strings.Trim(values[0], " \t")
+	const maxDelay = 7 * 24 * time.Hour
+	if seconds, err := strconv.ParseUint(raw, 10, 32); err == nil {
+		delay := time.Duration(seconds) * time.Second
+		if delay <= maxDelay {
+			return strconv.FormatUint(seconds, 10), delay
+		}
+		return "", 0
+	}
+	at, err := http.ParseTime(raw)
+	delay := at.Sub(now)
+	if err != nil || delay <= 0 || delay > maxDelay {
+		return "", 0
+	}
+	return at.UTC().Format(http.TimeFormat), delay
+}
 
 var (
 	imageFailureAuthorization = regexp.MustCompile(`(?i)\bauthorization\s*["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^,;}\r\n]+)`)

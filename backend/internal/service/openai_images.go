@@ -904,8 +904,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 				ImageOutcomeDefinitive: definitive && !parsed.hasUnprovenOutcome,
 				ImageFailureMessage:    upstreamMsg,
 			}
-			if webImage {
-				failover.ResponseHeaders = resp.Header
+			if webImage && rateRejected {
+				failover.Reason = ChatGPTWebImageAdmissionBusy
+				hint, delay := WebImageRetryAfter(resp.Header, time.Now())
+				if hint != "" {
+					failover.ResponseHeaders = http.Header{"Retry-After": {hint}}
+				}
+				failover.SameAccountRetryMax = 1
+				failover.SameAccountRetryDelay = delay
+				failover.RetryableOnSameAccount = retryableOnSameAccount && hint != "" && delay <= 10*time.Second
 			}
 			return nil, failover
 		}

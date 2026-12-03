@@ -59,7 +59,7 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
 	if failoverErr == nil {
 		return sameAccountRetryDelay
 	}
-	if failoverErr.SameAccountRetryDelay > 0 {
+	if failoverErr.SameAccountRetryDelay > 0 || failoverErr.Reason == service.ChatGPTWebImageAdmissionBusy {
 		return failoverErr.SameAccountRetryDelay
 	}
 	if !failoverErr.RequestScopedTransient || retryCount <= 1 {

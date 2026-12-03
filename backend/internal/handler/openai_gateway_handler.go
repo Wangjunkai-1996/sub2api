@@ -3951,7 +3951,9 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	if failoverErr.ShouldRetryNextAccount() {
 		markOpenAIRequestRetryExhausted(c)
 	}
-	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+	if failoverErr.Reason != service.ChatGPTWebImageAdmissionBusy {
+		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+	}
 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
 		// An operator-configured passthrough rule wins over the built-in body
 		// limit mapping below. Failover on 413 exists because different
@@ -4059,6 +4061,7 @@ func (h *OpenAIGatewayHandler) handleOpenAIImagesFailover(c *gin.Context, failov
 		code = "image_provider_error"
 	}
 
+	matchedRule := false
 	if h.errorPassthroughService != nil && len(failoverErr.ResponseBody) > 0 {
 		if rule := h.errorPassthroughService.MatchRule("openai", failoverErr.StatusCode, failoverErr.ResponseBody); rule != nil {
 			if !rule.PassthroughCode && rule.ResponseCode != nil {
@@ -4073,15 +4076,23 @@ func (h *OpenAIGatewayHandler) handleOpenAIImagesFailover(c *gin.Context, failov
 			if rule.SkipMonitoring {
 				c.Set(service.OpsSkipPassthroughKey, true)
 			}
-			service.SetOpsUpstreamError(c, failoverErr.StatusCode, message, "")
-			h.handleStreamingAwareErrorWithCode(c, status, "upstream_error", code, message, streamStarted, false)
-			service.MarkOpsUpstreamFinalOutcome(c, nil, status, "error_passthrough")
-			return true
+			matchedRule = true
 		}
 	}
 
+	if failoverErr.Reason == service.ChatGPTWebImageAdmissionBusy && !streamStarted && !c.Writer.Written() {
+		c.Header("X-Sub2-Retry-Status", "exhausted")
+		if status == http.StatusTooManyRequests {
+			if hint, _ := service.WebImageRetryAfter(failoverErr.ResponseHeaders, time.Now()); hint != "" {
+				c.Header("Retry-After", hint)
+			}
+		}
+	}
 	service.SetOpsUpstreamError(c, failoverErr.StatusCode, message, "")
 	h.handleStreamingAwareErrorWithCode(c, status, "upstream_error", code, message, streamStarted, false)
+	if matchedRule {
+		service.MarkOpsUpstreamFinalOutcome(c, nil, status, "error_passthrough")
+	}
 	return true
 }
 

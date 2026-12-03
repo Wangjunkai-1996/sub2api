@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
@@ -36,6 +38,7 @@ type imageFailureHTTPReply struct {
 type imageFailureSequenceUpstream struct {
 	service.HTTPUpstream
 	replies    []imageFailureHTTPReply
+	retryAfter [][]string
 	accountIDs []int64
 	requests   []*http.Request
 }
@@ -51,9 +54,13 @@ func (u *imageFailureSequenceUpstream) Do(req *http.Request, _ string, accountID
 	if reply.err != nil {
 		return nil, reply.err
 	}
+	header := http.Header{"Content-Type": {"application/json"}}
+	if index < len(u.retryAfter) {
+		header["Retry-After"] = u.retryAfter[index]
+	}
 	return &http.Response{
 		StatusCode: reply.status,
-		Header:     http.Header{"Content-Type": {"application/json"}},
+		Header:     header,
 		Body:       io.NopCloser(strings.NewReader(reply.body)),
 	}, nil
 }
@@ -85,6 +92,7 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 		{"valid partial result is delivered", []string{privateBase, otherBase}, []imageFailureHTTPReply{{200, `{"data":[{"b64_json":"AA=="}],"error":{"message":"Partial output."}}`, nil}}, 200, []int64{1}, false, false, false, ""},
 		{"lost response may have executed", []string{privateBase, otherBase}, []imageFailureHTTPReply{{err: io.ErrUnexpectedEOF}}, 502, []int64{1}, true, false, false, ""},
 		{"explicit capacity permits failover", []string{privateBase, otherBase}, []imageFailureHTTPReply{{429, busy, nil}, {200, success, nil}}, 200, []int64{1, 2}, false, true, false, ""},
+		{"busy then independent uncertain failure", []string{privateBase, otherBase}, []imageFailureHTTPReply{{429, busy, nil}, {502, "upstream unavailable", nil}}, 502, []int64{1, 2}, true, false, false, ""},
 		{"explicit capacity permits same-account retry", []string{privateBase, otherBase}, []imageFailureHTTPReply{{429, busy, nil}, {200, success, nil}}, 200, []int64{1, 1}, false, true, false, ""},
 		{"unsent transport permits failover", []string{privateBase, otherBase}, []imageFailureHTTPReply{{err: &service.PluginTransportError{RequestSent: false, Message: "not sent"}}, {200, success, nil}}, 200, []int64{1, 2}, false, false, false, ""},
 		{"earlier unconfirmed account cannot replay into private service", []string{otherBase, privateBase}, []imageFailureHTTPReply{{502, "<html>unavailable</html>", nil}}, 502, []int64{1}, true, false, false, ""},
@@ -108,6 +116,12 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 				accounts = append(accounts, service.Account{ID: int64(i + 1), Name: fmt.Sprint(i), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: i, Credentials: credentials})
 			}
 			upstream := &imageFailureSequenceUpstream{replies: tc.replies}
+			if tc.name == "busy then independent uncertain failure" {
+				upstream.retryAfter = [][]string{{"13"}}
+			}
+			if tc.name == "explicit capacity permits same-account retry" {
+				upstream.retryAfter = [][]string{{"0"}}
+			}
 			h := newOpenAIImagesFailureHandler(t, accounts, upstream)
 			ctx := context.WithValue(t.Context(), ctxkey.RequestID, requestID)
 			c, rec := newOpenAIResponsesFailoverTestContext(t, ctx)
@@ -134,6 +148,10 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 				require.Empty(t, gjson.GetBytes(rec.Body.Bytes(), "error.code").Str)
 			} else {
 				require.Empty(t, rec.Result().Header.Get("X-Sub2-Retry-Status"))
+			}
+			if tc.name == "busy then independent uncertain failure" {
+				assert.False(t, gjson.GetBytes(rec.Body.Bytes(), "error.metadata.kkai_image_outcome").Exists())
+				assert.Empty(t, rec.Result().Header.Get("Retry-After"))
 			}
 			if tc.status == http.StatusBadRequest {
 				require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").Str)
@@ -172,6 +190,147 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenAIGatewayHandlerImages_WebImageAdmissionRetry(t *testing.T) {
+	const busy = `{"error":{"param":null,"type":"invalid_request_error","code":"server_busy","message":"Image workers or eligible accounts are busy."}}`
+	const success = `{"data":[{"b64_json":"AA=="}]}`
+	for _, tc := range []struct {
+		name                  string
+		hint                  []string
+		retries               int
+		deadline              time.Duration
+		edit, cancel, recover bool
+		wantCalls             []int64
+		wantStatus            int
+		wantHint              string
+		wantElapsed           time.Duration
+	}{
+		{name: "generation recovers after 10s", hint: []string{"10"}, retries: 3, recover: true, wantCalls: []int64{1, 1}, wantStatus: 200, wantElapsed: 10 * time.Second},
+		{name: "multipart edit recovers immediately", hint: []string{"0"}, retries: 3, edit: true, recover: true, wantCalls: []int64{1, 1}, wantStatus: 200},
+		{name: "aliases share one follow-up", hint: []string{"0"}, retries: 3, wantCalls: []int64{1, 1}, wantStatus: 429, wantHint: "13"},
+		{name: "HTTP date recovery", hint: []string{"Sat, 01 Jan 2000 00:00:07 GMT"}, retries: 3, recover: true, wantCalls: []int64{1, 1}, wantStatus: 200, wantElapsed: 7 * time.Second},
+		{name: "combined values", hint: []string{"0, 1"}, retries: 3, wantCalls: []int64{1}, wantStatus: 429},
+		{name: "configured zero", hint: []string{"10"}, wantCalls: []int64{1}, wantStatus: 429, wantHint: "10"},
+		{name: "missing", retries: 3, wantCalls: []int64{1}, wantStatus: 429},
+		{name: "repeated", hint: []string{"0", "1"}, retries: 3, wantCalls: []int64{1}, wantStatus: 429},
+		{name: "invalid", hint: []string{"-1"}, retries: 3, wantCalls: []int64{1}, wantStatus: 429},
+		{name: "past HTTP date", hint: []string{"Fri, 01 Jan 1999 00:00:00 GMT"}, retries: 3, wantCalls: []int64{1}, wantStatus: 429},
+		{name: "client hint exceeds 7 days", hint: []string{"604801"}, retries: 3, wantCalls: []int64{1}, wantStatus: 429},
+		{name: "exceeds automatic wait", hint: []string{"11"}, retries: 3, wantCalls: []int64{1}, wantStatus: 429, wantHint: "11"},
+		{name: "deadline leaves no retry time", hint: []string{"5"}, retries: 3, deadline: 5 * time.Second, wantCalls: []int64{1}, wantStatus: 429, wantHint: "5"},
+		{name: "canceled while waiting", hint: []string{"10"}, retries: 3, cancel: true, wantCalls: []int64{1}, wantStatus: 499, wantElapsed: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := make([]service.Account, 2)
+			for i := range accounts {
+				accounts[i] = service.Account{
+					ID: int64(i + 1), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, Priority: i,
+					Credentials: map[string]any{"api_key": "test-key", "base_url": "http://kkai-chatgpt-web-image:8080/v1", "pool_mode": true, "pool_mode_retry_count": tc.retries},
+				}
+			}
+			upstream := &imageFailureSequenceUpstream{
+				replies:    []imageFailureHTTPReply{{429, busy, nil}, {429, busy, nil}},
+				retryAfter: [][]string{tc.hint, {"13"}},
+			}
+			if tc.recover {
+				upstream.replies[1] = imageFailureHTTPReply{200, success, nil}
+				upstream.retryAfter = upstream.retryAfter[:1]
+			}
+			h := newOpenAIImagesFailureHandler(t, accounts, upstream)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.deadline > 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tc.deadline)
+					defer stop()
+				}
+				if tc.cancel {
+					time.AfterFunc(time.Second, cancel)
+				}
+				c, rec := newOpenAIResponsesFailoverTestContext(t, ctx)
+				path := "/v1/images/generations"
+				if tc.edit {
+					path = "/v1/images/edits"
+				}
+				c.Request = nativeImageRequest(t, path, false).WithContext(ctx)
+				apiKey, ok := middleware2.GetAPIKeyFromContext(c)
+				require.True(t, ok)
+				apiKey.Group.AllowImageGeneration = true
+
+				start := time.Now()
+				h.Images(c)
+				assert.Equal(t, tc.wantElapsed, time.Since(start))
+				assert.Equal(t, tc.wantCalls, upstream.accountIDs)
+				if tc.cancel {
+					assert.Equal(t, tc.wantStatus, c.Writer.Status())
+					return
+				}
+				assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+				assert.Equal(t, tc.wantHint, rec.Result().Header.Get("Retry-After"))
+				if tc.wantStatus == 429 {
+					assert.Equal(t, "exhausted", rec.Result().Header.Get("X-Sub2-Retry-Status"))
+					assert.Equal(t, "rejected", gjson.GetBytes(rec.Body.Bytes(), "error.metadata.kkai_image_outcome").String())
+				} else {
+					assert.Empty(t, rec.Result().Header.Get("X-Sub2-Retry-Status"))
+					assert.Equal(t, "AA==", gjson.GetBytes(rec.Body.Bytes(), "data.0.b64_json").String())
+				}
+			})
+		})
+	}
+}
+
+func TestOpenAIGatewayHandlerImages_WebImageAdmissionRetrySlotExhausted(t *testing.T) {
+	cache := &imagesQueuedRecoveryCache{inputTokensAdmissionCache: &inputTokensAdmissionCache{
+		helperConcurrencyCacheStub: &helperConcurrencyCacheStub{
+			accountSeq: []bool{true}, userSeq: []bool{true}, accountWaitDenied: true,
+		},
+	}}
+	account := service.Account{
+		ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "test-key", "base_url": "http://kkai-chatgpt-web-image:8080/v1", "pool_mode": true},
+	}
+	upstream := &imageFailureSequenceUpstream{
+		replies:    []imageFailureHTTPReply{{429, `{"error":{"type":"invalid_request_error","code":"server_busy","message":"Image service busy"}}`, nil}},
+		retryAfter: [][]string{{"0"}},
+	}
+	h := newRecoveryAdmissionTestHandler(t, cache, []service.Account{account}, upstream)
+	h.cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	c, rec := newOpenAIResponsesFailoverTestContext(t, t.Context())
+	c.Request = nativeImageRequest(t, "/v1/images/generations", false).WithContext(t.Context())
+	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
+	require.True(t, ok)
+	apiKey.Group.AllowImageGeneration = true
+	h.Images(c)
+	require.Equal(t, []int64{1}, upstream.accountIDs)
+	require.Equal(t, 1, cache.accountWaitCalls)
+	assert.Equal(t, 429, rec.Code)
+	assert.Equal(t, "exhausted", rec.Result().Header.Get("X-Sub2-Retry-Status"))
+	assert.Equal(t, "0", rec.Result().Header.Get("Retry-After"))
+	assert.Equal(t, "Image service busy", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+	assert.Equal(t, "rejected", gjson.GetBytes(rec.Body.Bytes(), "error.metadata.kkai_image_outcome").String())
+}
+
+func TestOpenAIGatewayHandlerImages_WebImageAdmissionAfterKeepalive(t *testing.T) {
+	c, rec := newOpenAIResponsesFailoverTestContext(t, t.Context())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+	c.Writer.Header().Set("Content-Type", "application/json")
+	_, err := c.Writer.WriteString(" \n")
+	require.NoError(t, err)
+	c.Writer.Flush()
+
+	h := &OpenAIGatewayHandler{}
+	h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
+		Reason: service.ChatGPTWebImageAdmissionBusy, StatusCode: http.StatusTooManyRequests,
+		ResponseHeaders: http.Header{"Retry-After": {"10"}}, ImageFailureMessage: "Image service busy",
+	}, false)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Result().Header.Get("X-Sub2-Retry-Status"))
+	assert.Empty(t, rec.Result().Header.Get("Retry-After"))
+	assert.JSONEq(t, `{"error":{"type":"upstream_error","message":"Image service busy"}}`, rec.Body.String())
 }
 
 func newOpenAIImagesFailureHandler(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
