@@ -244,6 +244,9 @@ func (s *OpenAIGatewayService) handleCodexDirectImagesNonStreamingResponse(resp 
 		}
 		return OpenAIUsage{}, 0, nil, err
 	}
+	if explicitImageRateLimit(resp.StatusCode, body) {
+		parsed.rejectionEvidence.rejected(true)
+	}
 	results, err := parseCodexDirectImagesResponse(body)
 	if err != nil {
 		return OpenAIUsage{}, 0, nil, err

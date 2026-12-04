@@ -370,6 +370,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					if !cls.ModelNotFound {
 						message = "No available accounts: " + err.Error()
 					}
+					cls.applyRetryAfter(c)
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
 					return
 				}
@@ -709,6 +710,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					if !cls.ModelNotFound {
 						message = "No available accounts: " + err.Error()
 					}
+					cls.applyRetryAfter(c)
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
 					return
 				}
@@ -2282,6 +2284,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		if !cls.ModelNotFound {
 			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 		}
+		cls.applyRetryAfter(c)
 		h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
 		return
 	}

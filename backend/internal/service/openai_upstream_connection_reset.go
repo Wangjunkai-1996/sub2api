@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // Issue #8933: a CDN in front of the upstream can reset one HTTP/2 TCP
@@ -131,4 +132,22 @@ func openAIUpstreamResetRetryAllowed(
 		return false
 	}
 	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
+}
+
+// Only client-executed functions are safe to repeat before any output. Hosted
+// tools may already have executed even if their result never reached the client.
+func openAIResetReplaySafeTools(body []byte) bool {
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.Exists() {
+		return true
+	}
+	if !tools.IsArray() {
+		return false
+	}
+	safe := true
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		safe = tool.Get("type").String() == "function"
+		return safe
+	})
+	return safe
 }
