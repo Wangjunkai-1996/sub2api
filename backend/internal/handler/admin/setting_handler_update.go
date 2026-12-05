@@ -335,6 +335,7 @@ type UpdateSettingsRequest struct {
 	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
 	// Channel Monitor feature switch
+	OpenAIOAuthCodexUpstreamEnabled      bool    `json:"openai_oauth_codex_upstream_enabled"`
 	ChannelMonitorEnabled                *bool   `json:"channel_monitor_enabled"`
 	ChannelMonitorMode                   *string `json:"channel_monitor_mode"`
 	ChannelMonitorDefaultIntervalSeconds *int    `json:"channel_monitor_default_interval_seconds"`
@@ -507,6 +508,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			return
 		}
 	}
+	if raw, present := sentFields[service.SettingKeyOpenAIOAuthCodexUpstreamEnabled]; present && string(raw) != "true" && string(raw) != "false" {
+		response.BadRequest(c, "openai_oauth_codex_upstream_enabled must be a boolean")
+		return
+	}
 	var req UpdateSettingsRequest
 	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -520,6 +525,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if _, sent := sentFields[service.SettingKeyOpenAIOAuthCodexUpstreamEnabled]; !sent {
+		req.OpenAIOAuthCodexUpstreamEnabled = previousSettings.OpenAIOAuthCodexUpstreamEnabled
 	}
 	previousAuthSourceDefaults, err := h.settingService.GetAuthSourceDefaultSettings(c.Request.Context())
 	if err != nil {
@@ -1932,6 +1940,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.AccountQuotaNotifyEmails
 		}(),
+		OpenAIOAuthCodexUpstreamEnabled: req.OpenAIOAuthCodexUpstreamEnabled,
 		ChannelMonitorEnabled: func() bool {
 			if req.ChannelMonitorEnabled != nil {
 				return *req.ChannelMonitorEnabled
@@ -2466,6 +2475,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentAlipayForceQRCode:                               updatedPaymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
 
+		OpenAIOAuthCodexUpstreamEnabled:      updatedSettings.OpenAIOAuthCodexUpstreamEnabled,
 		ChannelMonitorEnabled:                updatedSettings.ChannelMonitorEnabled,
 		ChannelMonitorMode:                   updatedSettings.ChannelMonitorMode,
 		ChannelMonitorDefaultIntervalSeconds: updatedSettings.ChannelMonitorDefaultIntervalSeconds,

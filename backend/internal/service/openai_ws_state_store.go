@@ -298,10 +298,13 @@ func (s *defaultOpenAIWSStateStore) GetHTTPResponseOwner(ctx context.Context, gr
 	cacheCtx, cancel := withOpenAIWSStateStoreRedisTimeout(ctx)
 	defer cancel()
 	userID, err := s.cache.GetSessionAccountID(cacheCtx, groupID, openAIHTTPResponseOwnerCacheKey(openAIHTTPResponseOwnerUserPrefix, id))
-	if err != nil || userID <= 0 {
+	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
 		return 0, 0, false, err
 	}
 	apiKeyID, err := s.cache.GetSessionAccountID(cacheCtx, groupID, openAIHTTPResponseOwnerCacheKey(openAIHTTPResponseOwnerKeyPrefix, id))
+	if errors.Is(err, ErrStickySessionNotFound) {
+		return 0, 0, false, nil
+	}
 	if err != nil || apiKeyID <= 0 {
 		return 0, 0, false, err
 	}

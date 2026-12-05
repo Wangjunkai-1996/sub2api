@@ -490,7 +490,8 @@ const (
 
 	// SettingKeyChannelMonitorEnabled is a DB-backed soft switch for the channel monitor feature.
 	// When false: runner skips scheduling and user-facing endpoints return an empty list.
-	SettingKeyChannelMonitorEnabled = "channel_monitor_enabled"
+	SettingKeyOpenAIOAuthCodexUpstreamEnabled = "openai_oauth_codex_upstream_enabled"
+	SettingKeyChannelMonitorEnabled           = "channel_monitor_enabled"
 
 	// SettingKeyChannelMonitorMode selects exclusive implementation:
 	// "v1" active probes, "v2" passive aggregation. Default "v1" (opt-in to v2).

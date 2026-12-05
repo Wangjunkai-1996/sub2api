@@ -230,6 +230,20 @@ security:
 # 网关配置
 # =============================================================================
 gateway:
+  # Register shared NewAPI channels for authenticated cross-request continuation.
+  # Each relay uses a dedicated Sub2 user. List both key record IDs during rotation.
+  newapi_attribution:
+    origins: []
+    secret: ""
+    shared_relays: []
+    # Example after configuring origins and the shared signing secret:
+    # shared_relays:
+    #   - namespace: newapi-main
+    #     origin: https://sub2.example.com
+    #     user_id: 1001
+    #     api_key_ids: [1002, 1003]
+    # List only groups dedicated to direct Sub2 users.
+    direct_group_ids: []
   # Minimum max_output_tokens when converting Chat Completions or Anthropic requests to Responses (minimum 16, default 128)
   # Chat Completions 或 Anthropic 请求转换为 Responses 时的最小 max_output_tokens（最小 16，默认 128）
   min_output_tokens: 128

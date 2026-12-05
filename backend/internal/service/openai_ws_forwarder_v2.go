@@ -35,10 +35,27 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	attempt int,
 	lastFailureReason string,
 	agentTaskRecoveryTried *bool,
-) (*OpenAIForwardResult, error) {
+) (result *OpenAIForwardResult, returnErr error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
 	}
+	codexTurn := decision.Reason == codexOAuthTransportReason
+	native := GetOpenAIClientTransport(c) == OpenAIClientTransportWS
+	generate, hasGenerate := reqBody["generate"].(bool)
+	explicitPrewarm := codexTurn && native && hasGenerate && !generate
+	confirmedPrewarm := false
+	sharedRelay := currentCodexTurn(c).signedSharedRelay()
+	businessSent := false
+	resolved := false
+	var partialResult func() *OpenAIForwardResult
+	defer func() {
+		if codexTurn && businessSent && !resolved && returnErr != nil {
+			if result == nil && partialResult != nil {
+				result = partialResult()
+			}
+			returnErr = fmt.Errorf("%w: %v", ErrCodexUpstreamExecutionUncertain, returnErr)
+		}
+	}()
 	clientLifecycleCtx := ctx
 	ctx = ContextWithSelectedAccountEgress(ctx, account)
 	ctx, releaseProbe := openAI429ProbeContext(ctx, account)
@@ -75,12 +92,30 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	)
 
 	payload := s.buildOpenAIWSCreatePayload(reqBody, account)
-	payloadStrategy, removedKeys := applyOpenAIWSRetryPayloadStrategy(payload, attempt)
+	payloadAttempt := attempt
+	if codexTurn {
+		payloadAttempt = 1
+	}
+	payloadStrategy, removedKeys := applyOpenAIWSRetryPayloadStrategy(payload, payloadAttempt)
 	turnState := ""
 	turnMetadata := ""
 	if c != nil && c.Request != nil {
 		turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
+	}
+	if codexTurn {
+		turnState = s.authorizedCodexEcho(ctx, c, account)
+		if t := currentCodexTurn(c); t != nil {
+			t.acceptedEcho = turnState
+			// Forward receives the current create body. Its frame-local metadata
+			// has already been projected through the account identity policy.
+			if t.socket != nil {
+				turnMetadata = ""
+				if meta, ok := payload["client_metadata"].(map[string]any); ok {
+					turnMetadata, _ = meta[openAIWSTurnMetadataHeader].(string)
+				}
+			}
+		}
 	}
 	setOpenAIWSTurnMetadata(payload, turnMetadata)
 	applyStagedCodexFingerprintClientMetadata(c, account, payload)
@@ -93,7 +128,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		promptCacheKey = openAIWSPayloadString(payload, "prompt_cache_key")
 	}
 	_, hasTools := payload["tools"]
-	debugEnabled := isOpenAIWSModeDebugEnabled()
+	debugEnabled := !codexTurn && isOpenAIWSModeDebugEnabled()
 	payloadBytes := -1
 	resolvePayloadBytes := func() int {
 		if payloadBytes >= 0 {
@@ -110,7 +145,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if payloadEventType == "" {
 		payloadEventType = "response.create"
 	}
-	if s.shouldEmitOpenAIWSPayloadSchema(attempt) {
+	if !codexTurn && s.shouldEmitOpenAIWSPayloadSchema(attempt) {
 		logOpenAIWSModeInfo(
 			"[debug] payload_schema account_id=%d attempt=%d event=%s payload_keys=%s payload_bytes=%d payload_key_sizes=%s input_summary=%s stream=%s payload_strategy=%s removed_keys=%s has_previous_response_id=%v has_prompt_cache_key=%v has_tools=%v",
 			account.ID,
@@ -143,14 +178,17 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if executionScope = strings.TrimSpace(executionScope); executionScope != "" {
 		sessionHash = executionScope
 	}
-	if turnState == "" && stateStore != nil && sessionHash != "" {
+	if codexTurn {
+		sessionHash = codexOAuthSessionScope(c, executionScope)
+	}
+	if !codexTurn && turnState == "" && stateStore != nil && sessionHash != "" {
 		if savedTurnState, ok := stateStore.GetSessionTurnState(groupID, sessionHash); ok {
 			turnState = savedTurnState
 		}
 	}
 	preferredConnID := ""
 	if stateStore != nil && previousResponseID != "" {
-		if connID, ok := stateStore.GetResponseConn(previousResponseID); ok {
+		if connID, ok := stateStore.GetResponseConn(CodexOAuthRoutingParent(c, previousResponseID)); ok {
 			preferredConnID = connID
 		}
 	}
@@ -163,6 +201,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	storeDisabledConnMode := s.openAIWSStoreDisabledConnMode()
 	forceNewConnByPolicy := shouldForceNewConnOnStoreDisabled(storeDisabledConnMode, lastFailureReason)
 	forceNewConn := forceNewConnByPolicy && storeDisabled && previousResponseID == "" && sessionHash != "" && preferredConnID == ""
+	if codexTurn {
+		forceNewConn = preferredConnID == ""
+	}
 	wsHeaders, sessionResolution, buildHdrErr := s.buildOpenAIWSHeaders(
 		ctx,
 		c,
@@ -179,42 +220,50 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if buildHdrErr != nil {
 		return nil, fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	logOpenAIWSModeDebug(
-		"acquire_start account_id=%d account_type=%s transport=%s preferred_conn_id=%s has_previous_response_id=%v session_hash=%s has_turn_state=%v turn_state_len=%d has_turn_metadata=%v turn_metadata_len=%d store_disabled=%v store_disabled_conn_mode=%s retry_last_reason=%s force_new_conn=%v header_user_agent=%s header_openai_beta=%s header_originator=%s header_accept_language=%s header_session_id=%s header_conversation_id=%s session_id_source=%s conversation_id_source=%s has_prompt_cache_key=%v has_chatgpt_account_id=%v has_authorization=%v has_session_id=%v has_conversation_id=%v proxy_enabled=%v",
-		account.ID,
-		account.Type,
-		normalizeOpenAIWSLogValue(string(decision.Transport)),
-		truncateOpenAIWSLogValue(preferredConnID, openAIWSIDValueMaxLen),
-		previousResponseID != "",
-		truncateOpenAIWSLogValue(sessionHash, 12),
-		turnState != "",
-		len(turnState),
-		turnMetadata != "",
-		len(turnMetadata),
-		storeDisabled,
-		normalizeOpenAIWSLogValue(storeDisabledConnMode),
-		truncateOpenAIWSLogValue(lastFailureReason, openAIWSLogValueMaxLen),
-		forceNewConn,
-		openAIWSHeaderValueForLog(wsHeaders, "user-agent"),
-		openAIWSHeaderValueForLog(wsHeaders, "openai-beta"),
-		openAIWSHeaderValueForLog(wsHeaders, "originator"),
-		openAIWSHeaderValueForLog(wsHeaders, "accept-language"),
-		openAIWSHeaderValueForLog(wsHeaders, "session_id"),
-		openAIWSHeaderValueForLog(wsHeaders, "conversation_id"),
-		normalizeOpenAIWSLogValue(sessionResolution.SessionSource),
-		normalizeOpenAIWSLogValue(sessionResolution.ConversationSource),
-		promptCacheKey != "",
-		hasOpenAIWSHeader(wsHeaders, "chatgpt-account-id"),
-		hasOpenAIWSHeader(wsHeaders, "authorization"),
-		hasOpenAIWSHeader(wsHeaders, "session_id"),
-		hasOpenAIWSHeader(wsHeaders, "conversation_id"),
-		account.ProxyID != nil && account.Proxy != nil,
-	)
+	if !codexTurn {
+		logOpenAIWSModeDebug(
+			"acquire_start account_id=%d account_type=%s transport=%s preferred_conn_id=%s has_previous_response_id=%v session_hash=%s has_turn_state=%v turn_state_len=%d has_turn_metadata=%v turn_metadata_len=%d store_disabled=%v store_disabled_conn_mode=%s retry_last_reason=%s force_new_conn=%v header_user_agent=%s header_openai_beta=%s header_originator=%s header_accept_language=%s header_session_id=%s header_conversation_id=%s session_id_source=%s conversation_id_source=%s has_prompt_cache_key=%v has_chatgpt_account_id=%v has_authorization=%v has_session_id=%v has_conversation_id=%v proxy_enabled=%v",
+			account.ID,
+			account.Type,
+			normalizeOpenAIWSLogValue(string(decision.Transport)),
+			truncateOpenAIWSLogValue(preferredConnID, openAIWSIDValueMaxLen),
+			previousResponseID != "",
+			truncateOpenAIWSLogValue(sessionHash, 12),
+			turnState != "",
+			len(turnState),
+			turnMetadata != "",
+			len(turnMetadata),
+			storeDisabled,
+			normalizeOpenAIWSLogValue(storeDisabledConnMode),
+			truncateOpenAIWSLogValue(lastFailureReason, openAIWSLogValueMaxLen),
+			forceNewConn,
+			openAIWSHeaderValueForLog(wsHeaders, "user-agent"),
+			openAIWSHeaderValueForLog(wsHeaders, "openai-beta"),
+			openAIWSHeaderValueForLog(wsHeaders, "originator"),
+			openAIWSHeaderValueForLog(wsHeaders, "accept-language"),
+			openAIWSHeaderValueForLog(wsHeaders, "session_id"),
+			openAIWSHeaderValueForLog(wsHeaders, "conversation_id"),
+			normalizeOpenAIWSLogValue(sessionResolution.SessionSource),
+			normalizeOpenAIWSLogValue(sessionResolution.ConversationSource),
+			promptCacheKey != "",
+			hasOpenAIWSHeader(wsHeaders, "chatgpt-account-id"),
+			hasOpenAIWSHeader(wsHeaders, "authorization"),
+			hasOpenAIWSHeader(wsHeaders, "session_id"),
+			hasOpenAIWSHeader(wsHeaders, "conversation_id"),
+			account.ProxyID != nil && account.Proxy != nil,
+		)
+	}
 
 	acquireCtx, acquireCancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
 	defer acquireCancel()
+	observation := codexObservationFrom(ctx)
+	acquireStarted := time.Now()
+	if observation != nil {
+		observation.transport = OpenAIUpstreamTransportResponsesWebsocketV2
+		observation.acquires++
+	}
 
-	lease, err := s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
+	acquireReq := openAIWSAcquireRequest{
 		Account: account,
 		WSURL:   wsURL,
 		Headers: wsHeaders,
@@ -227,16 +276,32 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 		},
-		PreferredConnID: preferredConnID,
-		ForceNewConn:    forceNewConn,
+		PreferredConnID:    preferredConnID,
+		ForcePreferredConn: codexTurn && preferredConnID != "",
+		ForceNewConn:       forceNewConn,
 		ProxyURL: func() string {
 			if account.ProxyID != nil && account.Proxy != nil {
 				return account.Proxy.URL()
 			}
 			return ""
 		}(),
-	})
+	}
+	lease, err := s.getOpenAIWSConnPool().Acquire(acquireCtx, acquireReq)
+	// Stale affinity may move only to a fresh socket. Preparation must still
+	// prove independently executable history on any replacement connection.
+	if codexTurn && acquireReq.ForcePreferredConn && errors.Is(err, errOpenAIWSPreferredConnUnavailable) && ctx.Err() == nil {
+		acquireReq.PreferredConnID = ""
+		acquireReq.ForcePreferredConn = false
+		acquireReq.ForceNewConn = true
+		if observation != nil {
+			observation.acquires++
+		}
+		lease, err = s.getOpenAIWSConnPool().Acquire(acquireCtx, acquireReq)
+	}
 	if err != nil {
+		if observation != nil {
+			observation.acquireTime += time.Since(acquireStarted)
+		}
 		var agentDialErr *openAIWSDialError
 		if s.isAgentIdentityAccount(ctx, account) && errors.As(err, &agentDialErr) && isAgentIdentityTaskInvalidWSDialError(agentDialErr) && agentTaskRecoveryTried != nil && !*agentTaskRecoveryTried {
 			*agentTaskRecoveryTried = true
@@ -269,10 +334,22 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			account.ProxyID != nil && account.Proxy != nil,
 		)
 		var dialErr *openAIWSDialError
+		if codexTurn && errors.As(err, &dialErr) && dialErr.StatusCode == http.StatusUnauthorized {
+			return nil, newOpenAIAccountCredentialFailover(c, account, errors.New("Codex WebSocket credential rejected"))
+		}
 		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
 			s.persistOpenAIWSRateLimitSignal(ctx, account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), mappedModel)
 		}
-		return nil, wrapOpenAIWSFallback(classifyOpenAIWSAcquireError(err), err)
+		if codexTurn && errors.As(err, &dialErr) && dialErr.StatusCode == http.StatusTooManyRequests {
+			return nil, s.newOpenAIWSRateLimitFailoverError(account, dialErr.ResponseHeaders, nil, "OpenAI rate limit exceeded")
+		}
+		failure := wrapOpenAIWSFallback(classifyOpenAIWSAcquireError(err), err)
+		if codexTurn {
+			if _, retryable := classifyOpenAIWSReconnectReason(failure); retryable {
+				return nil, &codexOAuthBeforeDispatchError{failure}
+			}
+		}
+		return nil, failure
 	}
 	// cleanExit 标记正常终端事件退出，此时上游不会再发送帧，连接可安全归还复用。
 	// 所有异常路径（读写错误、error 事件等）已在各自分支中提前调用 MarkBroken，
@@ -285,6 +362,17 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		lease.Release()
 	}()
 	connID := strings.TrimSpace(lease.ConnID())
+	if observation != nil {
+		observation.reused = lease.Reused()
+		observation.acquireTime += time.Since(acquireStarted)
+	}
+	responseHeaders := lease.HandshakeHeaders()
+	if codexTurn && lease.Reused() {
+		responseHeaders = nil
+	}
+	if codexTurn && !lease.Reused() && lease.conn != nil {
+		s.observeCodexOAuthRateLimitHeaders(ctx, account, lease.HandshakeHeaders(), lease.conn.createdAt())
+	}
 	logOpenAIWSModeDebug(
 		"connected account_id=%d account_type=%s transport=%s conn_id=%s conn_reused=%v conn_idle_ms=%d conn_age_ms=%d upstream_pings=%d conn_pick_ms=%d queue_wait_ms=%d has_previous_response_id=%v",
 		account.ID,
@@ -299,7 +387,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		lease.QueueWaitDuration().Milliseconds(),
 		previousResponseID != "",
 	)
-	if previousResponseID != "" {
+	if !codexTurn && previousResponseID != "" {
 		logOpenAIWSModeInfo(
 			"continuation_probe account_id=%d account_type=%s conn_id=%s previous_response_id=%s previous_response_id_kind=%s preferred_conn_id=%s conn_reused=%v store_disabled=%v session_hash=%s header_session_id=%s header_conversation_id=%s session_id_source=%s conversation_id_source=%s has_turn_state=%v turn_state_len=%d has_prompt_cache_key=%v",
 			account.ID,
@@ -337,8 +425,12 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		handshakeTurnState != "",
 		len(handshakeTurnState),
 	)
-	if handshakeTurnState != "" {
-		if stateStore != nil && sessionHash != "" {
+	if codexTurn && !lease.Reused() {
+		handshakeTurnState = singleCodexState(lease.HandshakeHeaders())
+		s.observeCodexEcho(ctx, c, account, handshakeTurnState)
+	}
+	if handshakeTurnState != "" && (!codexTurn || !lease.Reused()) {
+		if !codexTurn && stateStore != nil && sessionHash != "" {
 			bindOpenAIWSTurnStateForAccount(stateStore, groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL(), account.ID)
 		}
 		if c != nil {
@@ -346,24 +438,53 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 
-	if err := s.performOpenAIWSGeneratePrewarm(
-		ctx,
-		lease,
-		decision,
-		payload,
-		previousResponseID,
-		reqBody,
-		account,
-		stateStore,
-		groupID,
-	); err != nil {
-		return nil, err
+	if codexTurn {
+		if t := currentCodexTurn(c); t != nil {
+			t.physical = lease.conn
+		}
+		prepared, err := s.prepareCodexOAuthTurn(ctx, c, account, payloadAsJSONBytes(payload), connID)
+		if err != nil {
+			return nil, err
+		}
+		payload = nil
+		if err := decodeOpenAIJSONUseNumber(prepared, &payload); err != nil {
+			return nil, err
+		}
+		previousResponseID = openAIWSPayloadString(payload, "previous_response_id")
 	}
-
-	if err := takeOpenAIModelDispatch(ctx, account.ID); err != nil {
+	if !explicitPrewarm {
+		var options []*string
+		var warmID string
+		if codexTurn {
+			options = append(options, &warmID)
+		}
+		if err := s.performOpenAIWSGeneratePrewarm(ctx, lease, decision, payload, previousResponseID, reqBody, account, stateStore, groupID, options...); err != nil {
+			if codexTurn {
+				if _, retry := classifyOpenAIWSReconnectReason(err); retry {
+					return nil, &codexOAuthBeforeDispatchError{err}
+				}
+			}
+			return nil, err
+		}
+		if warmID != "" && codexOAuthWarmAnchorReusable(payload) {
+			payload["previous_response_id"], payload["input"] = warmID, []any{}
+		}
+		if err := takeOpenAIModelDispatch(ctx, account.ID); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	firstOutputStartedAt := time.Now()
+	businessSent = !explicitPrewarm
+	if observation != nil {
+		if explicitPrewarm {
+			observation.prewarms++
+		} else {
+			observation.creates++
+		}
+	}
 	if err := lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
 		logOpenAIWSModeInfo(
@@ -392,7 +513,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	responseID := ""
 	responseRoutingBound := false
 	bindResponseRouting := func() {
-		if responseRoutingBound || strings.TrimSpace(responseID) == "" {
+		if codexTurn || responseRoutingBound || strings.TrimSpace(responseID) == "" {
 			return
 		}
 		responseRoutingBound = true
@@ -465,7 +586,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 	resultWithUsage := func() *OpenAIForwardResult {
-		return &OpenAIForwardResult{
+		result := &OpenAIForwardResult{
 			RequestID:                     responseID,
 			ResponseID:                    responseID,
 			Usage:                         *usage,
@@ -483,13 +604,27 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			UpstreamTerminalStatusCode:    upstreamTerminalStatusCode,
-			ResponseHeaders:               lease.HandshakeHeaders(),
+			ResponseHeaders:               responseHeaders,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
 			ClientDisconnect:              clientDisconnected,
 		}
+		if codexTurn {
+			result.CodexOAuthTurn = true
+			result.CodexPrewarm = confirmedPrewarm
+			result.ActualUpstreamTransport = OpenAIUpstreamTransportResponsesWebsocketV2
+			result.OpenAIWSMode = native
+			if lease.Reused() {
+				result.ResponseHeaders = nil
+			}
+		}
+		return result
 	}
-
+	partialResult = resultWithUsage
+	var output codexOAuthOutput
+	defer output.close()
+	var preambleBudget ResponsesWSBridgeHistory
+	defer func() { preambleBudget.Release(preambleBudget.bytes) }()
 	var flusher http.Flusher
 	if reqStream {
 		if s.responseHeaderFilter != nil {
@@ -536,6 +671,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		frame = append(frame, "data: "...)
 		frame = append(frame, message...)
 		frame = append(frame, '\n', '\n')
+		if codexTurn {
+			frame = codexOAuthSSEFrame(message)
+		}
 		_, wErr := c.Writer.Write(frame)
 		if wErr == nil {
 			wroteDownstream = true
@@ -553,6 +691,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		flushed := len(bufferedStreamEvents)
 		for _, buffered := range bufferedStreamEvents {
 			emitStreamMessage(buffered, false)
+		}
+		if preambleBudget.bytes != 0 {
+			clear(bufferedStreamEvents)
+			preambleBudget.Release(preambleBudget.bytes)
 		}
 		bufferedStreamEvents = bufferedStreamEvents[:0]
 		flushStreamWriter(true)
@@ -575,7 +717,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		failoverErr := s.newOpenAIFirstOutputTimeoutError(
 			ctx, c, account, proxyID, proxyName, firstOutputStartedAt,
 			originalModel, reasoningEffort,
-			firstOutputTimeout, "websocket_first_usable_output", lease.HandshakeHeaders(),
+			firstOutputTimeout, "websocket_first_usable_output", responseHeaders,
 		)
 		if !wroteDownstream {
 			return nil, failoverErr
@@ -701,6 +843,12 @@ readLoop:
 		}
 
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
+		if codexTurn {
+			eventResponseID = responseField.Get("id").String()
+		}
+		if codexTurn && eventType == "codex.rate_limits" {
+			s.observeCodexQuotaEvent(ctx, account, message)
+		}
 		observeOpenAI429RecoveryOutput(ctx, account, message, eventType)
 		if eventType == "" {
 			continue
@@ -714,8 +862,14 @@ readLoop:
 		isUsableOutput := openAIStreamDataStartsVisibleOutput(string(message), eventType)
 		if !firstUsableOutputObserved && isUsableOutput {
 			firstUsableOutputObserved = true
+			if observation != nil {
+				observation.firstOutput = time.Since(observation.started)
+			}
 		}
 
+		if codexTurn && responseID != "" && eventResponseID != "" && responseID != eventResponseID {
+			return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+		}
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
 		}
@@ -746,6 +900,39 @@ readLoop:
 			)
 		}
 
+		if codexTurn {
+			if openAIWSMessageShouldParseUsage(eventType, message) {
+				parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
+			}
+			if err := output.observe(message, eventType); err != nil {
+				return resultWithUsage(), err
+			}
+			if isTerminalEvent {
+				terminal := openAIWSTerminalTypeWithStatus(message, eventType)
+				upstreamTerminalEvent = terminal
+				upstreamTerminalStatusCode = openAIWSTerminalHealthStatus(message)
+				if terminal == "response.completed" || terminal == "response.done" {
+					if responseID == "" || eventResponseID == "" {
+						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+					}
+					if explicitPrewarm && (firstUsableOutputObserved || len(output.items) > 0 || len(gjson.GetBytes(message, "response.output").Array()) != 0 || usage.OutputTokens != 0) {
+						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+					}
+					if output.historyIncomplete(message) {
+						markCodexOAuthHistoryIncomplete(c)
+					}
+					if err := s.completeCodexOAuthTurn(ctx, c, account, responseID, connID, output.done); err != nil {
+						// A completed model call is never safe to repeat after a failed receipt write.
+						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+					}
+					confirmedPrewarm = explicitPrewarm
+				}
+				resolved = true
+				message = output.restoreTerminal(message)
+			}
+			message = codexOAuthEventForClient(message, confirmedPrewarm && isTerminalEvent && sharedRelay)
+		}
+
 		if !clientDisconnected {
 			if needModelReplace && len(mappedModelBytes) > 0 && openAIWSEventMayContainModel(eventType) && bytes.Contains(message, mappedModelBytes) {
 				message = replaceOpenAIWSMessageModel(message, mappedModel, originalModel)
@@ -757,7 +944,7 @@ readLoop:
 			}
 			message = restoreCodexToolNamesFromContext(c, message)
 		}
-		if openAIWSMessageShouldParseUsage(eventType, message) {
+		if !codexTurn && openAIWSMessageShouldParseUsage(eventType, message) {
 			parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
 		}
 		imageCounter.AddSSEData(message)
@@ -767,9 +954,9 @@ readLoop:
 		}
 
 		if eventType == "error" {
-			s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), message)
+			s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, responseHeaders, message)
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
-			s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
+			s.persistOpenAIWSRateLimitSignal(ctx, account, responseHeaders, message, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
 			errMsg := strings.TrimSpace(errMsgRaw)
 			if errMsg == "" {
 				errMsg = "Upstream websocket error"
@@ -787,7 +974,7 @@ readLoop:
 				errType,
 				errMessage,
 			)
-			if fallbackReason == "previous_response_not_found" {
+			if !codexTurn && fallbackReason == "previous_response_not_found" {
 				logOpenAIWSModeInfo(
 					"previous_response_not_found_diag account_id=%d account_type=%s conn_id=%s previous_response_id=%s previous_response_id_kind=%s response_id=%s event_idx=%d req_stream=%v store_disabled=%v conn_reused=%v session_hash=%s header_session_id=%s header_conversation_id=%s session_id_source=%s conversation_id_source=%s has_turn_state=%v turn_state_len=%d has_prompt_cache_key=%v err_code=%s err_type=%s err_message=%s",
 					account.ID,
@@ -815,7 +1002,25 @@ readLoop:
 			}
 			// error 事件后连接不再可复用，避免回池后污染下一请求。
 			lease.MarkBroken()
-			if !wroteDownstream && canFallback {
+			if codexTurn {
+				status := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
+				sizeRejected := codexOAuthSizeRejection(errCodeRaw)
+				if sizeRejected || (status >= 400 && status < 500) {
+					// A buffered response.created already acknowledges the create,
+					// even when the client has received no output.
+					if eventCount != 1 || responseID != "" || gjson.GetBytes(message, "response_id").String() != "" || wroteDownstream {
+						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+					}
+					resolved = true
+					if sizeRejected {
+						return nil, errCodexOAuthMessageTooLarge
+					}
+					if status == http.StatusTooManyRequests {
+						return nil, s.newOpenAIWSRateLimitFailoverError(account, responseHeaders, message, errMsg)
+					}
+				}
+			}
+			if !codexTurn && !wroteDownstream && canFallback {
 				return nil, wrapOpenAIWSFallback(fallbackReason, errors.New(errMsg))
 			}
 			statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
@@ -838,7 +1043,10 @@ readLoop:
 		if reqStream {
 			// Keep replayable preamble private until the first committed output.
 			shouldBuffer := !openAIStreamDataStartsClientOutput(string(message), eventType) && !isTerminalEvent
-			if shouldBuffer {
+			if shouldBuffer && (!codexTurn || !wroteDownstream) {
+				if codexTurn && !preambleBudget.TryReserve(len(message)+responsesWSBridgeHistoryItemOverhead) {
+					return resultWithUsage(), NewResponsesWSBridgeHistoryCloseError()
+				}
 				buffered := make([]byte, len(message))
 				copy(buffered, message)
 				bufferedStreamEvents = append(bufferedStreamEvents, buffered)
@@ -860,6 +1068,9 @@ readLoop:
 			}
 		} else {
 			if responseField.Exists() && responseField.Type == gjson.JSON {
+				if codexTurn {
+					responseField = gjson.GetBytes(message, "response")
+				}
 				finalResponse = []byte(responseField.Raw)
 			}
 		}
@@ -868,7 +1079,7 @@ readLoop:
 			if !clientDisconnected {
 				markOpenAIWSClientVisibleFailure(c, eventType, message)
 			}
-			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), message)
+			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, responseHeaders, message)
 			upstreamTerminalStatusCode = openAIWSTerminalHealthStatus(message)
 			// A terminal event must be the final JSON document in its WS message.
 			// Ignore any tail for the completed client turn, but never reuse the
@@ -927,24 +1138,26 @@ readLoop:
 	if firstTokenMs != nil {
 		firstTokenMsValue = *firstTokenMs
 	}
-	logOpenAIWSModeDebug(
-		"completed account_id=%d conn_id=%s response_id=%s stream=%v duration_ms=%d events=%d token_events=%d terminal_events=%d buffered_events=%d buffered_flushed=%d first_event=%s last_event=%s first_token_ms=%d wrote_downstream=%v client_disconnected=%v",
-		account.ID,
-		connID,
-		truncateOpenAIWSLogValue(strings.TrimSpace(responseID), openAIWSIDValueMaxLen),
-		reqStream,
-		time.Since(startTime).Milliseconds(),
-		eventCount,
-		tokenEventCount,
-		terminalEventCount,
-		bufferedEventCount,
-		flushedBufferedEventCount,
-		truncateOpenAIWSLogValue(firstEventType, openAIWSLogValueMaxLen),
-		truncateOpenAIWSLogValue(lastEventType, openAIWSLogValueMaxLen),
-		firstTokenMsValue,
-		wroteDownstream,
-		clientDisconnected,
-	)
+	if !codexTurn {
+		logOpenAIWSModeDebug(
+			"completed account_id=%d conn_id=%s response_id=%s stream=%v duration_ms=%d events=%d token_events=%d terminal_events=%d buffered_events=%d buffered_flushed=%d first_event=%s last_event=%s first_token_ms=%d wrote_downstream=%v client_disconnected=%v",
+			account.ID,
+			connID,
+			truncateOpenAIWSLogValue(strings.TrimSpace(responseID), openAIWSIDValueMaxLen),
+			reqStream,
+			time.Since(startTime).Milliseconds(),
+			eventCount,
+			tokenEventCount,
+			terminalEventCount,
+			bufferedEventCount,
+			flushedBufferedEventCount,
+			truncateOpenAIWSLogValue(firstEventType, openAIWSLogValueMaxLen),
+			truncateOpenAIWSLogValue(lastEventType, openAIWSLogValueMaxLen),
+			firstTokenMsValue,
+			wroteDownstream,
+			clientDisconnected,
+		)
+	}
 
 	return resultWithUsage(), nil
 }
