@@ -26,6 +26,16 @@ func (s *OpenAIGatewayService) bindOpenAIResponseRouting(
 	if responseID == "" {
 		return
 	}
+	if t := currentCodexTurn(c); t != nil && account.IsOpenAIOAuth() {
+		if t.receipt != nil {
+			if t.owner == "" {
+				return
+			}
+			responseID = t.routingID(responseID)
+		} else if t.registered || !t.direct {
+			return
+		}
+	}
 	store := s.getOpenAIWSStateStore()
 	if store == nil {
 		return

@@ -68,9 +68,10 @@ func (e *openAIWSDialError) Unwrap() error {
 }
 
 type openAIWSAcquireRequest struct {
-	Account *Account
-	WSURL   string
-	Headers http.Header
+	protectCodexTurnState bool
+	Account               *Account
+	WSURL                 string
+	Headers               http.Header
 	// HeadersFactory is evaluated inside dialConn. It exists so credentials
 	// whose authorization is per-dial (Agent Identity) are never cached in
 	// lastAcquire or delayed prewarm state.
@@ -88,13 +89,15 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
-	betaFeatures        string
-	codexInstallationID string
-	sessionIDHyphen     string
-	sessionIDUnderscore string
-	threadID            string
-	clientRequestID     string
-	codexWindowID       string
+	protectCodexTurnState bool
+	sentCodexStateDigest  string
+	betaFeatures          string
+	codexInstallationID   string
+	sessionIDHyphen       string
+	sessionIDUnderscore   string
+	threadID              string
+	clientRequestID       string
+	codexWindowID         string
 	// reportedIdentity 是握手头中由请求头覆写变量（{{user_id}} 等）生成的部分。
 	// 握手头建连后不可变，上报身份不同的请求绝不能共用连接，否则用户会被张冠李戴。
 	reportedIdentity string
@@ -312,6 +315,8 @@ func (l *openAIWSConnLease) Release() {
 }
 
 type openAIWSConn struct {
+	// Cleared before every physical write, including legacy traffic and prewarming.
+	codexHead atomic.Pointer[string]
 	id        string
 	ws        openAIWSClientConn
 	bindingID string
@@ -657,6 +662,7 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	if writeCtx == nil {
 		writeCtx = context.Background()
 	}
+	c.codexHead.Store(nil)
 	if err := c.ws.WriteJSON(writeCtx, value); err != nil {
 		return err
 	}
@@ -832,7 +838,27 @@ func (c *openAIWSConn) handshakeHeader(name string) string {
 }
 
 func (c *openAIWSConn) matchesHandshakeCompatibility(compatibility openAIWSHandshakeCompatibilityKey) bool {
-	return c != nil && c.handshakeCompatibility == compatibility
+	if c == nil {
+		return false
+	}
+	opened := c.handshakeCompatibility
+	// A reused socket cannot remove an opaque header sent at upgrade. An
+	// initially bare socket can accept an authorized echo of the value the
+	// server minted during that handshake without redialling.
+	if opened.protectCodexTurnState || compatibility.protectCodexTurnState {
+		if opened.sentCodexStateDigest != "" && opened.sentCodexStateDigest != compatibility.sentCodexStateDigest {
+			return false
+		}
+		if compatibility.sentCodexStateDigest != "" && opened.sentCodexStateDigest == "" {
+			state := singleCodexState(c.handshakeHeaders)
+			if state == "" || codexDigest(state) != compatibility.sentCodexStateDigest {
+				return false
+			}
+		}
+	}
+	opened.protectCodexTurnState, compatibility.protectCodexTurnState = false, false
+	opened.sentCodexStateDigest, compatibility.sentCodexStateDigest = "", ""
+	return opened == compatibility
 }
 
 func (c *openAIWSConn) matchesRoutingAffinity(routingAffinity string) bool {
@@ -1264,7 +1290,7 @@ retryAcquire:
 	}
 	accountID := req.Account.ID
 	bindingID := openAIWSRequestBindingID(req)
-	compatibility := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	compatibility := req.handshakeCompatibility()
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
@@ -2532,7 +2558,7 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	accountID := req.Account.ID
 	evict := func() { p.evictConnForBinding(accountID, bindingID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
-	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	pooledConn.handshakeCompatibility = req.handshakeCompatibility()
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	return pooledConn, nil
 }
@@ -2715,7 +2741,7 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
 		openAIWSRequestBindingID(a) == openAIWSRequestBindingID(b) &&
-		normalizeOpenAIWSHandshakeCompatibility(a.Account, a.Headers) == normalizeOpenAIWSHandshakeCompatibility(b.Account, b.Headers)
+		a.handshakeCompatibility() == b.handshakeCompatibility()
 }
 
 func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
@@ -2741,6 +2767,15 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 	}
 	sort.Strings(normalized)
 	return strings.Join(normalized, ",")
+}
+
+func (r openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
+	key := normalizeOpenAIWSHandshakeCompatibility(r.Account, r.Headers)
+	key.protectCodexTurnState = r.protectCodexTurnState
+	if state := singleCodexState(r.Headers); state != "" {
+		key.sentCodexStateDigest = codexDigest(state)
+	}
+	return key
 }
 
 func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {

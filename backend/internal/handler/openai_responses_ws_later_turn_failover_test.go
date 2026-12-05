@@ -186,7 +186,7 @@ func runOpenAIWSCtxPoolLaterTurnFailoverHandler(t *testing.T, hasPreviousRespons
 	require.Equal(t, "response.completed", gjson.GetBytes(firstCompleted, "type").String())
 	require.Equal(t, "resp_a_first", gjson.GetBytes(firstCompleted, "response.id").String())
 	if hasPreviousResponseID {
-		write(`{"type":"response.create","model":"gpt-5.1","store":true,"previous_response_id":"opaque","input":[{"role":"user","content":"second"}]}`)
+		write(`{"type":"response.create","model":"gpt-5.1","store":true,"previous_response_id":"resp_a_first","input":[{"role":"user","content":"second"},{"type":"item_reference","id":"msg_previous"}]}`)
 	} else {
 		write(`{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`)
 	}

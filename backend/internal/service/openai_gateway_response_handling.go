@@ -414,6 +414,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 		}
 		if completedUsableEvent {
+			if !firstUsableOutputObserved {
+				if observation := codexObservationFrom(ctx); observation != nil {
+					observation.firstOutput = time.Since(observation.started)
+				}
+			}
 			firstUsableOutputObserved = true
 			stopFirstOutputTimer()
 		}
@@ -701,6 +706,25 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			if state := codexOAuthHTTPOutputFrom(c); state != nil && gjson.ValidBytes(dataBytes) {
+				if err := s.observeCodexOAuthHTTPEvent(ctx, c, account, state, dataBytes, eventType); err != nil {
+					// The provider completed and metered this turn before the
+					// local receipt write. Retain its identity and billed usage.
+					if state.receiptErr != nil {
+						s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+						responseID = extractOpenAIResponseIDFromJSONBytes(dataBytes)
+						imageCounter.AddSSEData(dataBytes)
+					}
+					streamEarlyErr = err
+					return
+				}
+				if isOpenAIWSTerminalEvent(eventType) {
+					dataBytes = state.output.restoreTerminal(dataBytes)
+				}
+				dataBytes = codexOAuthEventForClient(dataBytes, false)
+				data = string(dataBytes)
+				line = "data: " + data
+			}
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
 				eventInProgress = true
@@ -1819,6 +1843,9 @@ func (s *OpenAIGatewayService) BindOpenAIHTTPResponseOwner(
 }
 
 func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *gin.Context, account *Account, responseID string) {
+	if codexOAuthHTTPOutputFrom(c) != nil {
+		return
+	}
 	if s == nil || account == nil || account.ID <= 0 {
 		return
 	}
@@ -1847,6 +1874,11 @@ func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *g
 		bindingID = strings.TrimSpace(account.SelectedEgress.BindingID)
 	}
 	s.bindOpenAIResponseRouting(bindCtx, c, account, responseID, bindingID, "")
+	// Shared-channel users have separate ownership even when their Sub2 key is identical.
+	// Older processes must never receive a broader legacy owner for this response.
+	if turn := currentCodexTurn(c); turn != nil && account.IsOpenAIOAuth() && (turn.receipt != nil || turn.registered || !turn.direct) {
+		return
+	}
 	if rawOwner, ok := c.Get(openAIHTTPResponseOwnerContextKey); ok {
 		if owner, ok := rawOwner.(openAIHTTPResponseOwner); ok && owner.userID > 0 && owner.apiKeyID > 0 {
 			if err := s.BindOpenAIHTTPResponseOwner(bindCtx, groupID, responseID, owner.userID, owner.apiKeyID); err != nil {
@@ -2070,6 +2102,18 @@ func (s *OpenAIGatewayService) handleNonStreamingResponseWithGuard(ctx context.C
 			contentType = upstreamType
 		}
 	}
+	if state := codexOAuthHTTPOutputFrom(c); state != nil {
+		status := gjson.GetBytes(body, "status").String()
+		if status == "" {
+			return nil, ErrCodexUpstreamExecutionUncertain
+		}
+		kind := "response." + status
+		event, _ := sjson.SetRawBytes([]byte("{}"), "response", body)
+		if err := s.observeCodexOAuthHTTPEvent(ctx, c, account, state, event, kind); err != nil {
+			return codexOAuthTerminalUsage(body, usage), err
+		}
+		body = codexOAuthEventForClient(body, false)
+	}
 	responseID := strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(body))
 	s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
@@ -2108,8 +2152,39 @@ func bodyHasSSEFraming(body []byte) bool {
 	return false
 }
 
+func codexOAuthTerminalUsage(response []byte, usage *OpenAIUsage) *openaiNonStreamingResult {
+	return &openaiNonStreamingResult{
+		OpenAIUsage:      usage,
+		usage:            usage,
+		responseID:       extractOpenAIResponseIDFromJSONBytes(response),
+		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(response),
+		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(response),
+	}
+}
+
 func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
 	bodyText := string(body)
+	state := codexOAuthHTTPOutputFrom(c)
+	if state != nil {
+		var observeErr error
+		var settlement *openaiNonStreamingResult
+		forEachOpenAISSEFrame(bodyText, func(kind string, data []byte) {
+			if observeErr == nil {
+				observeErr = s.observeCodexOAuthHTTPEvent(c.Request.Context(), c, account, state, data, kind)
+				if state.receiptErr != nil {
+					response := []byte(gjson.GetBytes(data, "response").Raw)
+					usage, _ := extractOpenAIUsageFromJSONBytes(response)
+					settlement = codexOAuthTerminalUsage(response, &usage)
+				}
+			}
+		})
+		if observeErr != nil {
+			return settlement, observeErr
+		}
+		if state.terminal == "" {
+			return nil, ErrCodexUpstreamExecutionUncertain
+		}
+	}
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
 		msg := extractOpenAISSEErrorMessage(terminalPayload)
@@ -2131,6 +2206,12 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 
 	usage := s.parseSSEUsageFromBody(bodyText)
 	if ok {
+		if state != nil && terminalOK {
+			restored := state.output.restoreTerminal(terminalPayload)
+			if terminal := gjson.GetBytes(restored, "response"); terminal.IsObject() {
+				finalResponse = []byte(terminal.Raw)
+			}
+		}
 		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse); parsed {
 			*usage = parsedUsage
 		}

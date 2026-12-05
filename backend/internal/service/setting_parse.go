@@ -186,6 +186,7 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyOpsMetricsIntervalSeconds:    "60",
 
 		// Channel monitor defaults (enabled, 60s)
+		SettingKeyOpenAIOAuthCodexUpstreamEnabled:      "true",
 		SettingKeyChannelMonitorEnabled:                "true",
 		SettingKeyChannelMonitorMode:                   ChannelMonitorModeV1,
 		SettingKeyChannelMonitorDefaultIntervalSeconds: "60",
@@ -807,6 +808,11 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	}
 
 	// Channel monitor feature (default: enabled, 60s)
+	value, stored := settings[SettingKeyOpenAIOAuthCodexUpstreamEnabled]
+	result.OpenAIOAuthCodexUpstreamEnabled = !stored || value == "true"
+	if stored && value != "true" && value != "false" {
+		slog.Warn("openai.codex_upstream.setting_unavailable", "reason", "invalid_value")
+	}
 	result.ChannelMonitorEnabled = !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled])
 	result.ChannelMonitorMode = normalizeChannelMonitorMode(settings[SettingKeyChannelMonitorMode])
 	result.ChannelMonitorDefaultIntervalSeconds = parseChannelMonitorInterval(

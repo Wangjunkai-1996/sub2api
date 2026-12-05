@@ -19,7 +19,7 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (finalResult *OpenAIForwardResult, finalErr error) {
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
@@ -111,8 +111,24 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	// 仅允许 WS 入站请求走 WS 上游，避免出现 HTTP -> WS 协议混用。
+	// Legacy routing follows the ingress protocol. Eligible OAuth turns select their own transport.
 	wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
+	codexTurn := s.codexOAuthSelectedForTransport(ctx, account, GetOpenAIClientTransport(c))
+	var observation *codexObservation
+	if codexTurn {
+		observation = &codexObservation{started: startTime, inbound: GetOpenAIClientTransport(c), stream: gjson.GetBytes(body, "stream").Bool()}
+		ctx = context.WithValue(ctx, codexObservationKey{}, observation)
+		defer func() { observation.finish(ctx, finalResult, finalErr) }()
+		fallback, err := s.codexOAuthHTTPFallback(ctx, c, account)
+		if err != nil {
+			return nil, err
+		}
+		wsDecision = OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2, Reason: codexOAuthTransportReason}
+		if fallback {
+			observation.fallback = "session"
+			wsDecision.Transport = OpenAIUpstreamTransportHTTPSSE
+		}
+	}
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled()
 	compactPath := isOpenAIResponsesCompactPath(c)
 	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
@@ -574,7 +590,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// Account namespace is orthogonal to fingerprint convergence: preserve
 		// each client's identity cardinality, but never reuse it across OAuth
 		// credentials after scheduler failover.
-		if !isCompactRequest && applyCodexAccountIdentityClientMetadataMap(decoded, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c)) {
+		if !isCompactRequest && applyCodexAccountIdentityClientMetadataMap(decoded, codexAccountIdentitySource(c, account), codexIdentityAPIKeyID(c), codexClientSessionID(c)) {
 			markDecodedModified()
 		}
 		stageCodexFingerprintIDs(c, nil)
@@ -668,7 +684,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if clampedCap, ok := ollamaCloudResponsesMaxOutputTokensClamp(account, upstreamModel, body); ok {
 		markPatchSet("max_output_tokens", clampedCap)
 	}
-	if wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 &&
+	if !codexTurn && wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 &&
 		!account.IsOpenAIApiKey() && gjson.GetBytes(body, "previous_response_id").Exists() {
 		markPatchDelete("previous_response_id")
 	}
@@ -938,6 +954,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if wsErr == nil {
 				break
 			}
+			if codexTurn {
+				var unsent *codexOAuthBeforeDispatchError
+				if !errors.As(wsErr, &unsent) || ctx.Err() != nil || OpenAIRetryBudgetExpired(ctx) {
+					break
+				}
+			}
 			if IsOpenAIModelDispatchStop(wsErr) {
 				return nil, wsErr
 			}
@@ -1029,15 +1051,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if wsResult != nil {
 				requestID = strings.TrimSpace(wsResult.RequestID)
 			}
-			logOpenAIWSModeDebug(
-				"forward_succeeded account_id=%d request_id=%s stream=%v has_first_token_ms=%v first_token_ms=%d ws_attempts=%d",
-				account.ID,
-				requestID,
-				reqStream,
-				hasFirstTokenMs,
-				firstTokenMs,
-				wsAttempts,
-			)
+			if !codexTurn {
+				logOpenAIWSModeDebug(
+					"forward_succeeded account_id=%d request_id=%s stream=%v has_first_token_ms=%v first_token_ms=%d ws_attempts=%d",
+					account.ID,
+					requestID,
+					reqStream,
+					hasFirstTokenMs,
+					firstTokenMs,
+					wsAttempts,
+				)
+			}
 			wsResult.UpstreamModel = upstreamModel
 			if wsResult.BillingModel == "" {
 				wsResult.BillingModel = billingModel
@@ -1049,8 +1073,36 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return wsResult, nil
 		}
-		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
-		return wsResult, wsErr
+		if !codexTurn {
+			s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
+			return wsResult, wsErr
+		}
+		if !codexOAuthRequiresHTTP(wsErr) || ctx.Err() != nil {
+			return wsResult, wsErr
+		}
+		if err := s.markCodexOAuthHTTPFallback(ctx, c, account); err != nil {
+			return nil, err
+		}
+		observation.fallback = "upgrade_required"
+		if errors.Is(wsErr, errCodexOAuthMessageTooLarge) {
+			observation.fallback = "message_too_large"
+			if gjson.GetBytes(body, "generate").Type == gjson.False {
+				return nil, errCodexOAuthMessageTooLarge
+			}
+		}
+	}
+
+	if codexTurn {
+		if gjson.GetBytes(body, "generate").Type == gjson.False {
+			return nil, errCodexOAuthPrewarmRequiresWebsocket
+		}
+		state := &codexOAuthHTTPOutput{}
+		c.Set(codexOAuthHTTPOutputKey, state)
+		defer func() { c.Set(codexOAuthHTTPOutputKey, nil); state.output.close() }()
+		body, err = s.prepareCodexOAuthTurn(ctx, c, account, body, "")
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
@@ -1132,7 +1184,23 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// retry below can prove this attempt wrote nothing (keepalive comments are
 		// excluded, matching the first-output failover accounting).
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+		if codexTurn {
+			if err := ctx.Err(); err != nil {
+				releaseAttemptContext()
+				return nil, err
+			}
+			// A model POST that can be replayed by net/http would bypass the turn budget.
+			upstreamReq.GetBody = nil
+			observation.transport = OpenAIUpstreamTransportHTTPSSE
+			observation.creates++
+		}
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		if codexTurn && resp != nil && err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			s.observeCodexEcho(ctx, c, account, singleCodexState(resp.Header))
+		}
+		if codexTurn && resp != nil {
+			s.observeCodexOAuthRateLimitHeaders(ctx, account, resp.Header, time.Now())
+		}
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if IsOpenAIModelDispatchStop(err) {
 			if headerGuard != nil {
@@ -1140,12 +1208,25 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return nil, err
 		}
+		if codexTurn && (err != nil || resp == nil || resp.StatusCode >= 500) {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if headerGuard != nil {
+				headerGuard.close()
+			}
+			releaseAttemptContext()
+			return nil, ErrCodexUpstreamExecutionUncertain
+		}
 		if textGuard != nil {
 			if resp != nil {
 				textGuard.setBody(resp.Body)
 			}
 			if textGuard.timedOut() {
 				releaseAttemptContext()
+				if codexTurn {
+					return nil, ErrCodexUpstreamExecutionUncertain
+				}
 				return nil, s.newOpenAIFirstOutputTimeoutError(
 					ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 					startTime, originalModel, reasoningEffortValue,
@@ -1158,6 +1239,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				_ = resp.Body.Close()
 			}
 			headerGuard.close()
+			if codexTurn {
+				return nil, ErrCodexUpstreamExecutionUncertain
+			}
 			return nil, s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 				startTime, originalModel, reasoningEffortValue,
@@ -1175,7 +1259,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			// request before the first client byte. The same account is still healthy
 			// (the shared connection died), so replay once on a fresh connection
 			// instead of turning the incident into an account failure / 502.
-			if !connectionResetRetryUsed && !explicitImageIntent && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
+			if !codexTurn && !connectionResetRetryUsed && !explicitImageIntent && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
 				c, upstreamReq, ctx, attemptOutputSizeBefore, isOpenAIUpstreamConnectionResetError(err),
 			) && openAIResetReplaySafeTools(canonicalImageIntentBody) && openAIResetReplaySafeTools(body) {
 				connectionResetRetryUsed = true
@@ -1200,6 +1284,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if textGuard != nil && textGuard.timedOut() {
 				_ = resp.Body.Close()
 				releaseAttemptContext()
+				if codexTurn {
+					return nil, ErrCodexUpstreamExecutionUncertain
+				}
 				return nil, s.newOpenAIFirstOutputTimeoutError(
 					ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 					startTime, originalModel, reasoningEffortValue,
@@ -1347,7 +1434,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				// the same account; the reset is a transport incident, not an account
 				// failure, so no failover/health bookkeeping is involved.
 				var resetFailoverErr *UpstreamFailoverError
-				if !connectionResetRetryUsed && !explicitImageIntent && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
+				if !codexTurn && !connectionResetRetryUsed && !explicitImageIntent && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
 					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
 				) && openAIResetReplaySafeTools(canonicalImageIntentBody) && openAIResetReplaySafeTools(body) {
 					connectionResetRetryUsed = true
@@ -1399,6 +1486,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					return s.handleErrorResponse(ctx, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				}
 				var failoverErr *UpstreamFailoverError
+				if codexTurn && streamResult == nil {
+					return nil, ErrCodexUpstreamExecutionUncertain
+				}
+				if codexTurn {
+					if state := codexOAuthHTTPOutputFrom(c); state.receiptErr != nil {
+						err = state.receiptErr
+					} else {
+						err = ErrCodexUpstreamExecutionUncertain
+					}
+				}
 				if streamResult == nil || errors.As(err, &failoverErr) {
 					return nil, err
 				}
@@ -1414,7 +1511,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			searchCount = streamResult.searchCount
 		} else {
 			nonStreamResult, err := s.handleNonStreamingResponseWithGuard(ctx, resp, c, account, originalModel, upstreamModel, textGuard)
+			if err != nil && codexTurn && nonStreamResult != nil {
+				forwardErr = codexOAuthHTTPOutputFrom(c).receiptErr
+				if forwardErr == nil {
+					forwardErr = ErrCodexUpstreamExecutionUncertain
+				}
+				err = nil // preserve confirmed usage in the shared result below
+			}
 			if err != nil {
+				if codexTurn {
+					return nil, ErrCodexUpstreamExecutionUncertain
+				}
 				if textGuard != nil && textGuard.timedOut() {
 					if c.Writer.Written() {
 						return nil, err
@@ -1452,7 +1559,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
-		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
+		if !codexTurn && account.UsesOpenAICodexProtocol() && !account.IsShadow() {
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 			}
@@ -1481,6 +1588,19 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			OpenAIWSMode:                  false,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
+		}
+		if codexTurn {
+			forwardResult.CodexOAuthTurn = true
+			state := codexOAuthHTTPOutputFrom(c)
+			forwardResult.UpstreamTerminalEvent = state.terminal
+			if state.terminal == "" && forwardErr == nil {
+				forwardErr = ErrCodexUpstreamExecutionUncertain
+			}
+			forwardResult.ActualUpstreamTransport = OpenAIUpstreamTransportHTTPSSE
+			forwardResult.OpenAIWSMode = GetOpenAIClientTransport(c) == OpenAIClientTransportWS
+			if forwardResult.OpenAIWSMode && responseID != "" {
+				forwardResult.RequestID = responseID
+			}
 		}
 		if imageCount > 0 {
 			forwardResult.ImageCount = imageCount
@@ -1616,19 +1736,18 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 			stripOpenAILegacyResponsesBeta(req.Header)
 			req.Header.Set("originator", resolveOpenAIUpstreamOriginator(c, isCodexCLI))
 		}
-		apiKeyID := getAPIKeyIDFromContext(c)
 		if isOpenAIResponsesCompactPath(c) {
 			req.Header.Set("accept", "application/json")
 			if req.Header.Get("version") == "" {
 				req.Header.Set("version", CodexCanonicalClientVersion())
 			}
 			compactSession := resolveOpenAICompactSessionID(c)
-			req.Header.Set("session_id", isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), compactSession))
+			req.Header.Set("session_id", isolateOpenAIUpstreamSessionID(codexIdentityAPIKeyID(c), codexAccountIdentitySource(c, account), compactSession))
 		} else {
 			req.Header.Set("accept", "text/event-stream")
 		}
 		if promptCacheKey != "" {
-			isolated := isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
+			isolated := isolateOpenAIUpstreamSessionID(codexIdentityAPIKeyID(c), codexAccountIdentitySource(c, account), promptCacheKey)
 			req.Header.Set("session_id", isolated)
 			if !compatMessagesBridge || clientConversationID != "" {
 				req.Header.Set("conversation_id", isolated)
@@ -1654,7 +1773,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 	// 账号 namespace 不改变客户端身份基数，但确保 scheduler failover 后不会把
 	// 同一组 Codex IDs 发送给另一份 OAuth 凭据。可选指纹收敛随后仍可覆盖这些值。
-	applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
+	applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), codexIdentityAPIKeyID(c))
 
 	// 指纹收敛：使用 Forward() 中预计算的收敛 ID 改写出站头，与请求体使用同一份 IDs。
 	applyStagedCodexFingerprintHeaders(c, account, req.Header)
@@ -1685,6 +1804,22 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err
+	}
+	if t := currentCodexTurn(c); t != nil && t.receipt != nil && account.IsOpenAIOAuth() {
+		if t.socket != nil {
+			// A later native create has already had its own metadata projected
+			// into the HTTP body. The Upgrade header describes the first create.
+			req.Header.Del(openAIWSTurnMetadataHeader)
+			if projected := gjson.GetBytes(body, "client_metadata."+openAIWSTurnMetadataHeader); projected.Type == gjson.String && projected.Str != "" {
+				req.Header.Set(openAIWSTurnMetadataHeader, projected.Str)
+			}
+		}
+		echo := s.authorizedCodexEcho(ctx, c, account)
+		t.acceptedEcho = echo
+		req.Header.Del(openAIWSTurnStateHeader)
+		if echo != "" {
+			req.Header.Set(openAIWSTurnStateHeader, echo)
+		}
 	}
 	return req, nil
 }

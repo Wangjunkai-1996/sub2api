@@ -129,11 +129,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
+	codexOAuthUpstream := s.codexOAuthSelectedForTransport(ctx, account, OpenAIClientTransportWS)
+	if codexOAuthUpstream {
+		wsDecision = OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2, Reason: "codex_oauth_upstream"}
+	}
 	forceHTTPBridge := account.Platform == PlatformGrok ||
 		(s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account))
 	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
 	ingressMode := OpenAIWSIngressModeCtxPool
-	if modeRouterV2Enabled && !forceHTTPBridge {
+	if modeRouterV2Enabled && !forceHTTPBridge && !codexOAuthUpstream {
 		ingressMode = account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
 		if ingressMode == OpenAIWSIngressModeOff {
 			return NewOpenAIWSClientCloseError(
@@ -331,7 +335,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				nil,
 			)
 		}
-		if turnMetadata := strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader)); turnMetadata != "" {
+		if turnMetadata := strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader)); turnMetadata != "" && (!codexOAuthUpstream || (turn == 1 && !gjson.GetBytes(trimmed, "client_metadata."+openAIWSTurnMetadataHeader).Exists() && codexLogicalTurnID(c, trimmed, true) == "")) {
 			next, setErr := applyPayloadMutation(normalized, "client_metadata."+openAIWSTurnMetadataHeader, turnMetadata)
 			if setErr != nil {
 				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", setErr)
@@ -339,7 +343,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		accountIdentitySourceRaw := append([]byte(nil), normalized...)
-		accountScopedPayload, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(normalized, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
+		accountScopedPayload, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(normalized, codexAccountIdentitySource(c, account), codexIdentityAPIKeyID(c), codexClientSessionID(c))
 		if scopeErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", scopeErr)
 		}
@@ -514,13 +518,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 	readClientMessage := func() ([]byte, error) {
 		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
-		msgType, payload, readErr := ReadOpenAIWSClientMessage(
-			ctx,
-			clientConn,
-			idleTimeout,
-			coderws.StatusNormalClosure,
-			"websocket idle timeout",
-		)
+		var msgType coderws.MessageType
+		var payload []byte
+		var readErr error
+		if reader := codexOAuthReaderFrom(c); reader != nil {
+			msgType, payload, readErr = reader.read(ctx, idleTimeout, nil, nil)
+		} else {
+			msgType, payload, readErr = ReadOpenAIWSClientMessage(ctx, clientConn, idleTimeout, coderws.StatusNormalClosure, "websocket idle timeout")
+		}
 		if readErr != nil {
 			var closeErr *OpenAIWSClientCloseError
 			if errors.As(readErr, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure {
@@ -541,6 +546,94 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	firstPayload, err := parseClientPayload(1, firstClientMessage)
 	if err != nil {
 		return err
+	}
+
+	if codexOAuthUpstream {
+		reader := startCodexOAuthIngressReader(c, clientConn, hooks)
+		sessionCtx, cancelSession := context.WithCancel(ctx)
+		stopWatching := context.AfterFunc(reader.lifetime, cancelSession)
+		defer func() { stopWatching(); cancelSession() }()
+		current := firstPayload
+		for turn := 1; ; turn++ {
+			if turn > 1 && hooks != nil && hooks.BeforeRequest != nil {
+				if err := hooks.BeforeRequest(turn, current.rawForHash, current.originalModel); err != nil {
+					return err
+				}
+			}
+			if hooks != nil && hooks.BeforeTurn != nil {
+				if err := hooks.BeforeTurn(turn); err != nil {
+					return err
+				}
+			}
+			if err := reader.lifetime.Err(); err != nil {
+				return context.Cause(reader.lifetime)
+			}
+			turnCtx := WithOpenAIModelDispatchBudget(sessionCtx)
+			if turn > 1 {
+				turnCtx = context.WithValue(sessionCtx, openAIModelDispatchBudgetKey{}, &openAIModelDispatchBudget{entryCtx: sessionCtx})
+			}
+			body, err := sjson.SetBytes(current.payloadRaw, "stream", true)
+			if err != nil {
+				return err
+			}
+			// A shared relay can name its downstream stream. Codex handles one
+			// turn per leased socket and does not need this routing field.
+			var relayStreamID string
+			if currentCodexTurn(c).signedSharedRelay() {
+				if id := gjson.GetBytes(body, "stream_id"); id.Type == gjson.String && id.Str != "" {
+					relayStreamID = id.Str
+					body, err = sjson.DeleteBytes(body, "stream_id")
+					if err != nil {
+						return err
+					}
+				}
+			}
+			// Keep audit, policy and attribution on the original authenticated context.
+			sink := newCodexOAuthWSWriter(c.Writer, writeClientMessage, relayStreamID)
+			result, err := func() (*OpenAIForwardResult, error) {
+				writer := c.Writer
+				c.Writer = sink
+				defer func() { c.Writer = writer }()
+				out, forwardErr := s.Forward(turnCtx, c, account, body)
+				if forwardErr == nil {
+					forwardErr = sink.err
+				}
+				return out, forwardErr
+			}()
+			if result != nil {
+				result.Model = current.originalModel
+				result.RequestedReasoningEffort = current.requestedReasoningEffort
+			}
+			if hooks != nil && hooks.AfterTurn != nil {
+				hooks.AfterTurn(turn, result, err)
+			}
+			if err != nil {
+				var failover *UpstreamFailoverError
+				if turn > 1 && errors.As(err, &failover) {
+					if failover.StatusCode == http.StatusTooManyRequests {
+						_ = sink.writeFrame([]byte(`{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Upstream rate limit exceeded, please retry later"}}`))
+					}
+					// The outer account loop only retains the connection's first
+					// create. A later failure must never restart that turn.
+					return newOpenAIWSCurrentTurnFailoverError(err, nil)
+				}
+				return err
+			}
+			next, err := readClientMessage()
+			if err != nil {
+				if isOpenAIWSClientDisconnectError(err) {
+					return nil
+				}
+				return err
+			}
+			if hooks != nil && hooks.TurnStarted != nil {
+				hooks.TurnStarted(turn+1, time.Now())
+			}
+			current, err = parseClientPayload(turn+1, next)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	useHTTPBridge := forceHTTPBridge || s.shouldBridgeOpenAIWSHTTP(account, firstPayload.payloadBytes, firstPayload.previousResponseID)
@@ -1469,6 +1562,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				imageCount := imageCounter.Count()
 				result := &OpenAIForwardResult{
 					RequestID:                     responseID,
+					ResponseID:                    strings.TrimSpace(gjson.GetBytes(upstreamMessage, "response.id").String()),
 					Usage:                         usage,
 					Model:                         originalModel,
 					UpstreamModel:                 mappedModel,

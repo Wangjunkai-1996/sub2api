@@ -697,6 +697,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	responseID := ""
+	terminalResponseID := ""
 	responseRoutingBound := false
 	bindResponseRouting := func() {
 		if responseRoutingBound || strings.TrimSpace(responseID) == "" {
@@ -749,6 +750,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		imageCount := imageCounter.Count()
 		result := &OpenAIForwardResult{
 			RequestID:                     responseID,
+			ResponseID:                    terminalResponseID,
 			Usage:                         usage,
 			Model:                         originalModel,
 			UpstreamModel:                 mappedModel,
@@ -1057,6 +1059,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return resultWithUsage(), upstreamEventErr
 		}
 		if isOpenAIWSTerminalEvent(eventType) && !bareErrorPending {
+			terminalResponseID = strings.TrimSpace(gjson.GetBytes(upstreamMessage, "response.id").String())
 			if eventType == "response.failed" {
 				upstreamTerminalEvent = "response.failed"
 			} else {

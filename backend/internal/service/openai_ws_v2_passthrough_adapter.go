@@ -21,6 +21,7 @@ import (
 )
 
 type openAIWSClientFrameConn struct {
+	codexReader          *codexOAuthIngressReader
 	conn                 *coderws.Conn
 	controlCtx           context.Context
 	interTurnIdleTimeout time.Duration
@@ -611,6 +612,9 @@ func (c *openAIWSClientFrameConn) ReadFrame(ctx context.Context) (coderws.Messag
 	if c.controlCtx != nil {
 		controlCtx = c.controlCtx
 	}
+	if c.codexReader != nil {
+		return c.codexReader.read(controlCtx, c.interTurnIdleTimeout, c.interTurnStarted, c.waitingForNextTurn.Load)
+	}
 	msgType, payload, err := readOpenAIWSClientMessageWithTimeoutStart(
 		controlCtx,
 		c.conn,
@@ -973,6 +977,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	var acceptedTurnStartedAt atomic.Pointer[time.Time]
 	clientFrameConn := &openAIWSClientFrameConn{
+		codexReader:          codexOAuthReaderFrom(c),
 		conn:                 clientConn,
 		controlCtx:           ctx,
 		interTurnIdleTimeout: s.openAIWSIngressInterTurnIdleTimeout(),
@@ -1260,7 +1265,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				turnRequestModel, turnUpstreamModel := usageMeta.turnModels(turn.RequestModel)
 				turnResult := &OpenAIForwardResult{
-					RequestID: turn.RequestID,
+					RequestID:  turn.RequestID,
+					ResponseID: strings.TrimSpace(gjson.GetBytes(turn.TerminalPayload, "response.id").String()),
 					Usage: OpenAIUsage{
 						InputTokens:                 turn.Usage.InputTokens,
 						ImageInputTokens:            turn.Usage.ImageInputTokens,
@@ -1406,7 +1412,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 
 	resultRequestModel, resultUpstreamModel := usageMeta.turnModels(relayResult.RequestModel)
 	result := &OpenAIForwardResult{
-		RequestID: relayResult.RequestID,
+		RequestID:  relayResult.RequestID,
+		ResponseID: strings.TrimSpace(gjson.GetBytes(relayResult.TerminalPayload, "response.id").String()),
 		Usage: OpenAIUsage{
 			InputTokens:                 relayResult.Usage.InputTokens,
 			ImageInputTokens:            relayResult.Usage.ImageInputTokens,

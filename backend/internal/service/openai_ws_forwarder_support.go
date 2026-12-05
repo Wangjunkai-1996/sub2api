@@ -31,6 +31,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	account *Account,
 	stateStore OpenAIWSStateStore,
 	groupID int64,
+	codexPrewarm ...*string,
 ) error {
 	if s == nil {
 		return nil
@@ -40,7 +41,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		return nil
 	}
 	connID := strings.TrimSpace(lease.ConnID())
-	if !s.isOpenAIWSGeneratePrewarmEnabled() {
+	if len(codexPrewarm) == 0 && !s.isOpenAIWSGeneratePrewarmEnabled() {
 		return nil
 	}
 	if decision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
@@ -53,6 +54,9 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		return nil
 	}
 	if strings.TrimSpace(previousResponseID) != "" {
+		if len(codexPrewarm) > 0 {
+			return nil
+		}
 		logOpenAIWSModeInfo(
 			"prewarm_skip account_id=%d conn_id=%s reason=has_previous_response_id previous_response_id=%s",
 			account.ID,
@@ -61,7 +65,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		)
 		return nil
 	}
-	if lease.IsPrewarmed() {
+	if lease.IsPrewarmed() || (len(codexPrewarm) > 0 && lease.Reused()) {
 		logOpenAIWSModeInfo("prewarm_skip account_id=%d conn_id=%s reason=already_prewarmed", account.ID, connID)
 		return nil
 	}
@@ -78,6 +82,9 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	}
 	prewarmPayload["generate"] = false
 	prewarmPayloadJSON := payloadAsJSONBytes(prewarmPayload)
+	if observation := codexObservationFrom(ctx); observation != nil {
+		observation.prewarms++
+	}
 
 	if err := lease.WriteJSONWithContextTimeout(ctx, prewarmPayload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
@@ -108,14 +115,27 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 				truncateOpenAIWSLogValue(readErr.Error(), openAIWSLogValueMaxLen),
 				prewarmEventCount,
 			)
+			if len(codexPrewarm) > 0 && classifyOpenAIWSReadFallbackReason(readErr) == "message_too_big" {
+				return errCodexOAuthMessageTooLarge
+			}
 			return wrapOpenAIWSFallback("prewarm_"+classifyOpenAIWSReadFallbackReason(readErr), readErr)
 		}
 
-		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(message)
+		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
+		if len(codexPrewarm) > 0 {
+			eventResponseID = responseField.Get("id").String()
+		}
+		if len(codexPrewarm) > 0 && eventType == "codex.rate_limits" {
+			s.observeCodexQuotaEvent(ctx, account, message)
+		}
 		if eventType == "" {
 			continue
 		}
 		prewarmEventCount++
+		if len(codexPrewarm) > 0 && prewarmResponseID != "" && eventResponseID != "" && eventResponseID != prewarmResponseID {
+			lease.MarkBroken()
+			return errors.New("inconsistent Codex prewarm response ID")
+		}
 		if prewarmResponseID == "" && eventResponseID != "" {
 			prewarmResponseID = eventResponseID
 		}
@@ -130,6 +150,11 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			)
 		}
 
+		if len(codexPrewarm) > 0 && (eventType == "response.output_item.added" || eventType == "response.output_item.done" || openAIStreamDataStartsVisibleOutput(string(message), eventType) ||
+			len(gjson.GetBytes(message, "response.output").Array()) != 0 || gjson.GetBytes(message, "response.usage.output_tokens").Int() != 0) {
+			lease.MarkBroken()
+			return ErrCodexUpstreamExecutionUncertain
+		}
 		if eventType == "error" {
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
 			prewarmModel, _ := reqBody["model"].(string)
@@ -152,6 +177,9 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 				errMessage,
 			)
 			lease.MarkBroken()
+			if len(codexPrewarm) > 0 && codexOAuthSizeRejection(errCodeRaw) {
+				return errCodexOAuthMessageTooLarge
+			}
 			if canFallback {
 				return wrapOpenAIWSFallback("prewarm_"+fallbackReason, errors.New(errMsg))
 			}
@@ -160,6 +188,9 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 
 		if isOpenAIWSTerminalEvent(eventType) {
 			prewarmTerminalCount++
+			if len(codexPrewarm) > 0 {
+				prewarmResponseID = eventResponseID
+			}
 			// Only a completed/done response proves that generate=false was
 			// accepted and the connection is safe to reuse. Failed, incomplete,
 			// cancelled, and contradictory nested statuses must stay on the
@@ -178,6 +209,10 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	}
 
 	lease.MarkPrewarmed()
+	if len(codexPrewarm) != 0 {
+		*codexPrewarm[0] = prewarmResponseID
+		return nil
+	}
 	if prewarmResponseID != "" && stateStore != nil {
 		ttl := s.openAIWSResponseStickyTTL()
 		bindingID := strings.TrimSpace(lease.BindingID())

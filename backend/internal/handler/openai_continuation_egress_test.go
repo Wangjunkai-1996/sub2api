@@ -45,6 +45,20 @@ func (u *continuationTestUpstream) Do(req *http.Request, _ string, accountID int
 
 func continuationTestGateway(t *testing.T, account service.Account, upstream *continuationTestUpstream, cache *redis.Client) (*OpenAIGatewayHandler, *gin.Engine) {
 	t.Helper()
+	settings := &contentModerationHandlerSettingRepo{values: map[string]string{
+		service.SettingKeyOpenAIOAuthCodexUpstreamEnabled: "false",
+		service.SettingKeyAccountEgressPoolRolloutMode:    string(service.AccountEgressPoolRolloutEnforce),
+	}}
+	return continuationTestGatewayWithSettings(t, account, upstream, cache, settings)
+}
+
+func continuationTestGatewayWithSettings(t *testing.T, account service.Account, upstream service.HTTPUpstream, cache *redis.Client, settingRepo service.SettingRepository) (*OpenAIGatewayHandler, *gin.Engine) {
+	t.Helper()
+	return continuationTestGatewayWithAccounts(t, &openAIWSUsageHandlerAccountRepoStub{account: account}, upstream, cache, settingRepo)
+}
+
+func continuationTestGatewayWithAccounts(t *testing.T, repo service.AccountRepository, upstream service.HTTPUpstream, cache *redis.Client, settingRepo service.SettingRepository, configure ...func(*config.Config, *gin.Engine)) (*OpenAIGatewayHandler, *gin.Engine) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
@@ -54,19 +68,20 @@ func continuationTestGateway(t *testing.T, account service.Account, upstream *co
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
-	settings := service.NewSettingService(&contentModerationHandlerSettingRepo{values: map[string]string{
-		service.SettingKeyAccountEgressPoolRolloutMode: string(service.AccountEgressPoolRolloutEnforce),
-	}}, cfg)
+	router := gin.New()
+	for _, setup := range configure {
+		setup(cfg, router)
+	}
+	settings := service.NewSettingService(settingRepo, cfg)
 	concurrency := service.NewConcurrencyService(repository.NewConcurrencyCache(cache, 15, 120))
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
-	repo := &openAIWSUsageHandlerAccountRepoStub{account: account}
-	logs := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 4)}
+	logs := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 32)}
 	gateway := service.NewOpenAIGatewayService(repo, logs, nil, nil, nil, nil, repository.NewGatewayCache(cache),
 		cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{},
 		nil, nil, nil, nil, nil, settings, nil)
+	t.Cleanup(gateway.CloseOpenAIWSPool)
 	handler := NewOpenAIGatewayHandler(gateway, concurrency, billing, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
-	router := gin.New()
 	group := int64(42)
 	key := &service.APIKey{ID: 101, UserID: 1, GroupID: &group, Group: &service.Group{ID: group, Status: service.StatusActive, Platform: service.PlatformOpenAI}, User: &service.User{ID: 1, Status: service.StatusActive}}
 	router.Use(func(c *gin.Context) {

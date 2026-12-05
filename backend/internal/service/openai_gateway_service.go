@@ -237,6 +237,10 @@ type OpenAIUsage struct {
 	cacheCreationInputTokensPresent bool
 }
 
+// ErrCodexUpstreamExecutionUncertain means a model request may have been accepted.
+// Retrying it can execute tools twice, even if the client has seen no output.
+var ErrCodexUpstreamExecutionUncertain = errors.New("Codex upstream execution is uncertain")
+
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
 	RequestID  string
@@ -275,7 +279,10 @@ type OpenAIForwardResult struct {
 	// Empty/nil means it should fall back to ReasoningEffort at persistence.
 	RequestedReasoningEffort *string
 	Stream                   bool
-	OpenAIWSMode             bool
+	OpenAIWSMode             bool // Client-facing WS mode for request classification and per-turn billing.
+	ActualUpstreamTransport  OpenAIUpstreamTransport
+	CodexOAuthTurn           bool
+	CodexPrewarm             bool // A confirmed generate=false control turn, with no inference.
 	// UpstreamTerminalEvent is the normalized terminal event observed on an
 	// upstream Responses WebSocket turn. Empty preserves legacy/non-WS success.
 	UpstreamTerminalEvent string
@@ -313,11 +320,37 @@ type OpenAIForwardResult struct {
 	wsAccountFailoverReplayInput []json.RawMessage
 }
 
+// HasPartialCodexUsage checks reported counters, never estimates output from delivered bytes.
+func (r *OpenAIForwardResult) HasPartialCodexUsage() bool {
+	if r == nil || !r.CodexOAuthTurn || r.CodexPrewarm {
+		return false
+	}
+	u := r.Usage
+	return u.InputTokens > 0 || u.OutputTokens > 0 || u.ImageInputTokens > 0 ||
+		u.ImageOutputTokens > 0 || u.ImageCacheReadTokens > 0 || u.CacheReadInputTokens > 0 ||
+		u.CacheCreationInputTokens > 0 || u.CacheCreation5mTokens > 0 || u.CacheCreation1hTokens > 0 ||
+		u.CacheCreation30mInputTokens > 0 || u.CacheCreation12hInputTokens > 0
+}
+
+func (r *OpenAIForwardResult) usedUpstreamWS() bool {
+	if r.ActualUpstreamTransport == OpenAIUpstreamTransportAny {
+		return r.OpenAIWSMode
+	}
+	return r.ActualUpstreamTransport == OpenAIUpstreamTransportResponsesWebsocketV2 ||
+		r.ActualUpstreamTransport == OpenAIUpstreamTransportResponsesWebsocket
+}
+
 // SucceededForScheduling reports whether this result is an upstream success
 // that may clear model-scoped transient state. The zero value remains a success
 // for existing non-WS callers.
 func (r *OpenAIForwardResult) SucceededForScheduling() bool {
-	if r == nil || !r.OpenAIWSMode || r.UpstreamTerminalEvent == "" {
+	if r == nil {
+		return true
+	}
+	if r.CodexOAuthTurn && r.UpstreamTerminalEvent == "" {
+		return false
+	}
+	if (!r.CodexOAuthTurn && !r.OpenAIWSMode) || r.UpstreamTerminalEvent == "" {
 		return true
 	}
 	switch r.UpstreamTerminalEvent {
