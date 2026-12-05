@@ -48,15 +48,16 @@ func rejectCodexContinuation(ctx context.Context, cause *CodexSessionError, reas
 }
 
 type codexReceipt struct {
-	TurnStateProof string      `json:"turn_state_proof,omitempty"`
-	Owner          string      `json:"owner"`
-	Session        string      `json:"session,omitempty"`
-	Parent         string      `json:"parent,omitempty"`
-	Account        int64       `json:"account"`
-	Route          string      `json:"route"`
-	Transport      string      `json:"transport"`
-	Options        string      `json:"options"`
-	History        codexPrefix `json:"history"`
+	TurnStateProof string              `json:"turn_state_proof,omitempty"`
+	Owner          string              `json:"owner"`
+	Session        string              `json:"session,omitempty"`
+	Parent         string              `json:"parent,omitempty"`
+	Account        int64               `json:"account"`
+	Route          string              `json:"route"`
+	Transport      string              `json:"transport"`
+	Options        string              `json:"options"`
+	History        codexPrefix         `json:"history"`
+	ClientHistory  *codexHistoryDigest `json:"client_history,omitempty"`
 }
 
 // Only the authenticated downstream socket can see its anonymous receipt.
@@ -87,6 +88,7 @@ func (s *codexClientSocket) publish(id string, receipt *codexReceipt, ttl time.D
 }
 
 type codexTurn struct {
+	inputBody                                              []byte
 	turnID, observedRoute, observedState, acceptedEcho     string
 	group                                                  int64
 	owner                                                  string
@@ -194,7 +196,7 @@ func (s *OpenAIGatewayService) BeginCodexOAuthTurn(ctx context.Context, c *gin.C
 	if c == nil || key == nil {
 		return errCodexHidden
 	}
-	t := &codexTurn{}
+	t := &codexTurn{inputBody: body}
 	if key.GroupID != nil {
 		t.group = *key.GroupID
 	}

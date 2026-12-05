@@ -1687,6 +1687,19 @@ func normalizeCodexAdditionalToolsIDsBody(body []byte) ([]byte, bool, error) {
 	return replaceOpenAIRawInput(body, input, items), true, nil
 }
 
+func codexReasoningReplayItem(item map[string]any) map[string]any {
+	replay := make(map[string]any, len(item))
+	for key, value := range item {
+		if key != "id" && key != "call_id" {
+			replay[key] = value
+		}
+	}
+	if replay["summary"] == nil {
+		replay["summary"] = []any{}
+	}
+	return replay
+}
+
 func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []any {
 	filtered := make([]any, 0, len(input))
 	referenceIDMappings := codexItemReferenceIDMappings(input, opts.PreserveCallIDs)
@@ -1723,19 +1736,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		// below (id stripped when !PreserveReferences, encrypted_content
 		// preserved either way), which is safe and needs no special-casing.
 		if typ == "reasoning" {
-			newItem := make(map[string]any, len(m))
-			for key, value := range m {
-				if key == "id" || key == "call_id" {
-					// rs_* id replayed under store=false 404s; strip it.
-					continue
-				}
-				newItem[key] = value
-			}
-			if summary, ok := newItem["summary"]; !ok || summary == nil {
-				// Upstream requires a summary field; an empty array satisfies it.
-				newItem["summary"] = []any{}
-			}
-			filtered = append(filtered, newItem)
+			filtered = append(filtered, codexReasoningReplayItem(m))
 			continue
 		}
 

@@ -45,12 +45,41 @@ func codexHasRecordedToolCalls(meta gjson.Result) bool {
 // A chaining digest allows a child to extend a verified prefix without storing
 // prompt text, upstream output, tool arguments, or one digest per input item.
 type codexPrefix struct {
-	Count      int             `json:"count"`
-	Digest     string          `json:"digest"`
+	codexHistoryDigest
 	Calls      map[string]bool `json:"calls,omitempty"`
 	Items      map[string]bool `json:"items,omitempty"`
 	Incomplete bool            `json:"incomplete,omitempty"`
 	Overflow   bool            `json:"overflow,omitempty"`
+}
+
+// The ingress and the upstream can use different representations of the same
+// history (for example store=false reasoning IDs). Keep their proofs separate.
+type codexHistoryDigest struct {
+	Count  int    `json:"count"`
+	Digest string `json:"digest"`
+}
+
+func (p *codexHistoryDigest) append(item json.RawMessage) error {
+	digest, err := codexExtendDigest(p.Digest, item)
+	if err != nil {
+		return err
+	}
+	p.Count++
+	p.Digest = digest
+	return nil
+}
+
+func (p codexHistoryDigest) matches(items []json.RawMessage) bool {
+	if p.Count <= 0 || p.Count > len(items) {
+		return false
+	}
+	var candidate codexHistoryDigest
+	for _, item := range items[:p.Count] {
+		if candidate.append(item) != nil {
+			return false
+		}
+	}
+	return candidate.Digest == p.Digest
 }
 
 func codexExtendDigest(previous string, item json.RawMessage) (string, error) {
@@ -66,24 +95,43 @@ func codexExtendDigest(previous string, item json.RawMessage) (string, error) {
 	h.Write(canonical)
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
-func (p *codexPrefix) remember(dst *map[string]bool, id string) {
-	if id == "" || p.Overflow {
-		return
+
+// A pending call can be consumed on the next turn. Prefer it over an item
+// reference when the shared receipt budget is full. Untracked IDs never
+// authorize a lookup, and full replay can reconstruct same-batch pairs.
+func (p *codexPrefix) remember(id string, call bool) bool {
+	if id == "" {
+		return false
+	}
+	dst := &p.Items
+	if call {
+		dst = &p.Calls
 	}
 	key := codexDigest(id)
 	if (*dst)[key] {
-		return
+		return true
 	}
 	if len(p.Calls)+len(p.Items) >= maxCodexDependencyIDs {
 		p.Overflow = true
-		return
+		if !call || len(p.Items) == 0 {
+			return false
+		}
+		for item := range p.Items {
+			delete(p.Items, item)
+			break
+		}
 	}
 	if *dst == nil {
 		*dst = make(map[string]bool)
 	}
 	(*dst)[key] = true
+	return true
 }
 func (p *codexPrefix) appendItems(items []json.RawMessage, live bool) error {
+	return p.recordItems(items, live, false)
+}
+
+func (p *codexPrefix) recordItems(items []json.RawMessage, live, projectOutput bool) error {
 	// Calls beyond the receipt limit can still pair with an output in this batch.
 	// Only the bounded receipt carries dependencies into a later turn.
 	overflowCalls := make(map[string]bool)
@@ -103,36 +151,35 @@ func (p *codexPrefix) appendItems(items []json.RawMessage, live bool) error {
 			delete(p.Calls, key)
 			delete(overflowCalls, call)
 		case isCodexToolCallContextItemType(typ):
-			p.remember(&p.Calls, call)
-			if p.Overflow && call != "" {
+			if !p.remember(call, true) && call != "" {
 				overflowCalls[call] = true
 			}
 		}
 		if typ != "item_reference" {
-			p.remember(&p.Items, id)
+			p.remember(id, false)
 		}
-		digest, err := codexExtendDigest(p.Digest, item)
-		if err != nil {
+		// OAuth store=false replays reasoning by encrypted content. The
+		// client proof still binds the original ID, as does Items above.
+		if projectOutput && typ == "reasoning" {
+			var reasoning map[string]any
+			if err := decodeOpenAIJSONUseNumber(item, &reasoning); err != nil {
+				return err
+			}
+			replay := codexReasoningReplayItem(reasoning)
+			var err error
+			item, err = json.Marshal(replay)
+			if err != nil {
+				return err
+			}
+		}
+		if err := p.append(item); err != nil {
 			return err
 		}
-		p.Count++
-		p.Digest = digest
 	}
 	return nil
 }
 func codexMatchesPrefix(items []json.RawMessage, p codexPrefix) bool {
-	if p.Incomplete || p.Count <= 0 || p.Count > len(items) {
-		return false
-	}
-	var d string
-	for _, item := range items[:p.Count] {
-		var err error
-		d, err = codexExtendDigest(d, item)
-		if err != nil {
-			return false
-		}
-	}
-	return d == p.Digest
+	return !p.Incomplete && p.matches(items)
 }
 func codexClonePrefix(p codexPrefix) codexPrefix {
 	p.Calls = cloneCodexIDs(p.Calls)
@@ -244,17 +291,46 @@ func (s *OpenAIGatewayService) prepareCodexOAuthTurn(ctx context.Context, c *gin
 	}
 
 	live := target != nil && connID != "" && actualHead == id && target.Route == route && target.Transport == "ws"
+	clientBody, _, err := normalizeOpenAIWSCodexStringInput(t.inputBody)
+	if err != nil {
+		return nil, err
+	}
+	clientItems, _, err := openAIWSExtractNormalizedInputSequence(clientBody)
+	if err != nil {
+		return nil, err
+	}
+	rec.ClientHistory = &codexHistoryDigest{}
 	if target != nil {
-		full := codexMatchesPrefix(items, target.History)
-		allowShortening := !t.recordedToolCalls && target.Options == rec.Options
+		wireFull := codexMatchesPrefix(items, target.History)
+		full := wireFull // Receipts issued before client-side proofs use the wire contract.
+		wirePrefixCount := target.History.Count
+		if target.ClientHistory != nil {
+			full = !target.History.Incomplete && target.ClientHistory.matches(clientItems)
+
+		}
+		shorten := full && wireFull && !t.recordedToolCalls && target.Options == rec.Options
+		if shorten && live && target.History.Overflow {
+			// A full client replay can carry pairs that were too numerous to
+			// retain. Use the delta while its dependencies are still provable.
+			proof := codexClonePrefix(target.History)
+			shorten = proof.appendItems(items[wirePrefixCount:], true) == nil
+		}
 		switch {
-		case t.previous != "" && live && (!full || allowShortening):
-			// With an explicit parent the client may supply either a delta or complete history.
-			if full {
-				items = items[target.History.Count:]
+		case live && (shorten || (t.previous != "" && !full)):
+			if shorten {
+				items = items[wirePrefixCount:]
 				body, err = sjson.SetBytes(body, "input", items)
 			}
 			rec.History = codexClonePrefix(target.History)
+			if target.ClientHistory != nil {
+				*rec.ClientHistory = *target.ClientHistory
+				if full {
+					clientItems = clientItems[target.ClientHistory.Count:]
+				}
+			} else if !full {
+				// A legacy delta cannot prove an unseen client prefix.
+				rec.ClientHistory = nil
+			}
 			rec.Parent = codexDigest(id)
 			if err == nil {
 				body, err = sjson.SetBytes(body, "previous_response_id", id)
@@ -264,14 +340,6 @@ func (s *OpenAIGatewayService) prepareCodexOAuthTurn(ctx context.Context, c *gin
 		case t.previous != "":
 			rec.Parent = codexDigest(id)
 			body, err = sjson.DeleteBytes(body, "previous_response_id")
-		case live && full && allowShortening:
-			items = items[target.History.Count:]
-			rec.History = codexClonePrefix(target.History)
-			rec.Parent = codexDigest(id)
-			body, err = sjson.SetBytes(body, "input", items)
-			if err == nil {
-				body, err = sjson.SetBytes(body, "previous_response_id", id)
-			}
 		}
 	}
 	if err != nil {
@@ -281,14 +349,22 @@ func (s *OpenAIGatewayService) prepareCodexOAuthTurn(ctx context.Context, c *gin
 	if wireParent := gjson.GetBytes(body, "previous_response_id").String(); wireParent != "" && (target == nil || wireParent != id || !live) {
 		return nil, errCodexHidden
 	}
-	if !live && t.unresolvedInput {
+	usingLiveParent := live && gjson.GetBytes(body, "previous_response_id").String() != ""
+	if !usingLiveParent && t.unresolvedInput {
 		return nil, rejectCodexContinuation(ctx, errCodexExpired, "cold_input_dependency")
 	}
-	if err = rec.History.appendItems(items, rec.Parent != "" && live); err != nil {
+	if err = rec.History.appendItems(items, usingLiveParent); err != nil {
 		if err == errCodexExpired {
 			return nil, rejectCodexContinuation(ctx, errCodexExpired, "unresolved_wire_item")
 		}
 		return nil, err
+	}
+	if rec.ClientHistory != nil {
+		for _, item := range clientItems {
+			if err := rec.ClientHistory.append(item); err != nil {
+				return nil, err
+			}
+		}
 	}
 	t.receipt = rec
 
@@ -309,9 +385,29 @@ func (s *OpenAIGatewayService) completeCodexOAuthTurn(ctx context.Context, c *gi
 	rec := *t.receipt
 	t.stampTurnState(&rec)
 	rec.History = codexClonePrefix(rec.History)
-	if err := rec.History.appendItems(output, true); err != nil {
+	if err := rec.History.recordItems(output, true, rec.ClientHistory != nil); err != nil {
 		return err
 	}
+	if rec.ClientHistory != nil {
+		history := *rec.ClientHistory
+		reverseNames := codexToolNameReverseFromContext(c)
+		for _, item := range output {
+			if len(reverseNames) > 0 && gjson.GetBytes(item, "type").Str == "function_call" {
+				if original, ok := reverseNames[gjson.GetBytes(item, "name").Str]; ok {
+					var err error
+					item, err = sjson.SetBytes(item, "name", original)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			if err := history.append(item); err != nil {
+				return err
+			}
+		}
+		rec.ClientHistory = &history
+	}
+	t.inputBody = nil
 	ttl := s.openAIWSResponseStickyTTL()
 	if t.owner != "" {
 		store := s.codexState()

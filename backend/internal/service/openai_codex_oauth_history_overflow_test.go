@@ -25,5 +25,6 @@ func TestCodexOAuthHistoryOverflowLocalToolPair(t *testing.T) {
 	require.ErrorIs(t, history.appendItems([]json.RawMessage{output}, true), errCodexExpired)
 	require.ErrorIs(t, history.appendItems([]json.RawMessage{call, output, output}, false), errCodexExpired)
 	require.NoError(t, history.appendItems([]json.RawMessage{call}, true))
+	require.NoError(t, history.appendItems([]json.RawMessage{output}, true))
 	require.ErrorIs(t, history.appendItems([]json.RawMessage{output}, true), errCodexExpired)
 }

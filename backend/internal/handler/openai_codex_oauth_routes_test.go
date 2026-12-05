@@ -12,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/alicebob/miniredis/v2"
 	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -286,4 +288,121 @@ func TestCodexOAuthUpstreamPublicRoutes(t *testing.T) {
 		require.Equal(t, "response.completed", gjson.GetBytes(frame, "type").String(), string(frame))
 		checkForwarded()
 	})
+}
+
+// Real clients replay the items they received. Use two gateway instances with
+// shared receipts to force a new upstream socket on the last turn.
+func TestCodexOAuthResponsesToolResultAcrossInstances(t *testing.T) {
+	const reasoning = `{"type":"reasoning","id":"rs_original","summary":[],"encrypted_content":"opaque"}`
+	const callID = "call_provider_generated"
+	const result = `{"type":"function_call_output","call_id":"call_provider_generated","output":"tool result"}`
+	const tools = `"tools":[{"type":"function","name":"python","parameters":{"type":"object"}}]`
+	const question = "Run the fixture"
+	var business atomic.Int32
+	var dials atomic.Int32
+	writes := make(chan string, 3)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		dials.Add(1)
+		for {
+			_, frame, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			id := "resp_warm"
+			output := "[]"
+			if gen := gjson.GetBytes(frame, "generate"); !gen.Exists() || gen.Bool() {
+				n := business.Add(1)
+				select {
+				case writes <- string(frame):
+				default:
+					t.Error("unexpected extra business send")
+					return
+				}
+				id = fmt.Sprintf("resp_tools_%d", n)
+				if n == 1 {
+					name := gjson.GetBytes(frame, "tools.0.name").String()
+					call := fmt.Sprintf(`{"type":"function_call","id":"fc_item","call_id":%q,"name":%q,"arguments":"{}","status":"completed"}`, callID, name)
+					output = "[" + reasoning + "," + call + "]"
+					for i, item := range []string{reasoning, call} {
+						event := fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, item)
+						if conn.Write(r.Context(), coderws.MessageText, []byte(event)) != nil {
+							return
+						}
+					}
+				}
+			}
+			done := fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"model":"gpt-6.2-sol","status":"completed","output":%s,"usage":{"input_tokens":8,"output_tokens":2}}}`, id, output)
+			if conn.Write(r.Context(), coderws.MessageText, []byte(done)) != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(up.Close)
+	target, err := url.Parse(up.URL)
+	require.NoError(t, err)
+	saved := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: codexRouteLoopback{target: target, transport: up.Client().Transport}}
+	t.Cleanup(func() { http.DefaultClient = saved })
+	cache := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = cache.Close() })
+	account := service.Account{ID: 91, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Concurrency: 1, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "test", "chatgpt_account_id": "example"}}
+	instance := func() *gin.Engine {
+		t.Helper()
+		_, router := continuationTestGatewayWithAccounts(t, &openAIWSUsageHandlerAccountRepoStub{account: account}, &codexRouteHTTP{}, cache, &codexRouteSettings{}, func(cfg *config.Config, _ *gin.Engine) { cfg.Gateway.NewAPIAttribution.DirectGroupIDs = []int64{42} })
+		return router
+	}
+	post := func(router *gin.Engine, fields string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-sol",`+tools+","+fields+"}"))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("session_id", "test-tools-thread")
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		return out
+	}
+	first := instance()
+	resp := post(first, fmt.Sprintf(`"input":%q`, question))
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.EqualValues(t, 1, business.Load())
+	<-writes
+	answer := gjson.ParseBytes(resp.Body.Bytes())
+	require.Equal(t, "resp_tools_1", answer.Get("id").String())
+	call := answer.Get("output.1")
+	require.Equal(t, callID, call.Get("call_id").String())
+	require.Equal(t, "python", call.Get("name").String())
+	require.Equal(t, "rs_original", answer.Get("output.0.id").String())
+	require.EqualValues(t, 2, answer.Get("usage.output_tokens").Int())
+	parent := `"previous_response_id":"resp_tools_1",`
+	resp = post(first, parent+`"input":[`+result+"]")
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.EqualValues(t, 2, business.Load())
+	live := gjson.Parse(<-writes)
+	require.Equal(t, "resp_tools_1", live.Get("previous_response_id").String())
+	require.Equal(t, callID, live.Get("input.0.call_id").String())
+	require.Len(t, live.Get("input").Array(), 1)
+	require.EqualValues(t, 1, dials.Load())
+
+	second := instance()
+	history := fmt.Sprintf(`"input":[{"type":"message","role":"user","content":%q},%s,%s,%s]`, question, answer.Get("output.0").Raw, call.Raw, result)
+	for _, bad := range []string{strings.Replace(history, "rs_original", "rs_other", 1), strings.Replace(history, "opaque", "edited", 1)} {
+		rejected := post(second, parent+bad)
+		require.Equal(t, http.StatusConflict, rejected.Code, rejected.Body.String())
+		require.EqualValues(t, 2, business.Load())
+	}
+	resp = post(second, parent+history)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.EqualValues(t, 3, business.Load())
+	cold := gjson.Parse(<-writes)
+	require.False(t, cold.Get("previous_response_id").Exists())
+	require.Len(t, cold.Get("input").Array(), 4)
+	require.False(t, cold.Get("input.1.id").Exists())
+	require.Equal(t, "opaque", cold.Get("input.1.encrypted_content").String())
+	require.Equal(t, callID, cold.Get("input.2.call_id").String())
+	require.Equal(t, callID, cold.Get("input.3.call_id").String())
+	require.Equal(t, "resp_tools_3", gjson.GetBytes(resp.Body.Bytes(), "id").String())
 }
