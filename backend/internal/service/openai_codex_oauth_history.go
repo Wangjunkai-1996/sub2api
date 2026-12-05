@@ -290,6 +290,12 @@ func (s *OpenAIGatewayService) completeCodexOAuthTurn(ctx context.Context, c *gi
 	if t == nil || t.receipt == nil || account == nil || id == "" || len(id) > 512 {
 		return errCodexState
 	}
+	if connID == "" {
+		// HTTP delivery can publish a confirmed terminal after client disconnect.
+		ctx = context.WithoutCancel(ctx)
+	} else if err := ctx.Err(); err != nil {
+		return err
+	}
 	rec := *t.receipt
 	t.stampTurnState(&rec)
 	rec.History = codexClonePrefix(rec.History)
@@ -309,7 +315,7 @@ func (s *OpenAIGatewayService) completeCodexOAuthTurn(ctx context.Context, c *gi
 		if err != nil {
 			return err
 		}
-		durable, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIWSStateStoreRedisTimeout)
+		durable, cancel := context.WithTimeout(ctx, openAIWSStateStoreRedisTimeout)
 		defer cancel()
 		var headKey string
 		if t.session != "" {
@@ -341,11 +347,14 @@ func (s *OpenAIGatewayService) completeCodexOAuthTurn(ctx context.Context, c *gi
 		} else if account.LegacyEgressAdmission != nil {
 			binding = account.LegacyEgressAdmission.BindingID
 		}
-		routeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIWSStateStoreRedisTimeout)
+		routeCtx, cancel := context.WithTimeout(ctx, openAIWSStateStoreRedisTimeout)
 		defer cancel()
 		s.bindOpenAIResponseRouting(routeCtx, c, account, id, binding, connID)
 	}
 	if connID != "" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		state := s.getOpenAIWSStateStore()
 		if t.physical == nil || t.physical.id != connID {
 			return errCodexState

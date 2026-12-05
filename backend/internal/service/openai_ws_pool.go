@@ -258,6 +258,12 @@ func (l *openAIWSConnLease) ReadMessageContext(ctx context.Context) ([]byte, err
 	return conn.readMessage(ctx)
 }
 
+type openAIWSReadCancellationDrainKey struct{}
+
+func withOpenAIWSReadCancellationDrain(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAIWSReadCancellationDrainKey{}, true)
+}
+
 func (l *openAIWSConnLease) ReadMessageWithContextTimeout(ctx context.Context, timeout time.Duration) ([]byte, error) {
 	conn, err := l.activeConn()
 	if err != nil {
@@ -726,9 +732,11 @@ func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 		c.touch()
 		return payload, nil
 	case <-readCtx.Done():
-		// 与库在 ctx 取消时切断连接的语义一致：读超时后消息边界已不可信，且对端多半
-		// 已不响应，直接切断而不做关闭握手。
-		c.abort()
+		// The reader loop owns the socket. A draining caller can cancel its
+		// wait and resume reading the same response while it still has the lease.
+		if readCtx.Err() != context.Canceled || readCtx.Value(openAIWSReadCancellationDrainKey{}) != true {
+			c.abort()
+		}
 		return nil, readCtx.Err()
 	}
 }

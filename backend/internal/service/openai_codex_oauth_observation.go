@@ -23,11 +23,32 @@ type codexObservation struct {
 	reused                      bool
 	acquireTime                 time.Duration
 	firstOutput                 time.Duration
+	businessWrites              int
+	wsFirstFrame, wsLastFrame   string
+	wsFailureStage              string
+	wsAccepted                  bool
+	wsCloseCode                 int
+	wsClientDisconnect          string
 }
 
 func codexObservationFrom(ctx context.Context) *codexObservation {
 	o, _ := ctx.Value(codexObservationKey{}).(*codexObservation)
 	return o
+}
+
+func (o *codexObservation) observeWSFrame(event string) {
+	switch event {
+	case "codex.rate_limits", "response.created", "response.queued", "response.in_progress",
+		"response.output_item.added", "response.output_item.done", "response.output_text.delta",
+		"response.reasoning_summary_text.delta", "response.function_call_arguments.delta",
+		"response.completed", "response.done", "response.failed", "response.incomplete", "error":
+	default:
+		event = "other"
+	}
+	if o.wsFirstFrame == "" {
+		o.wsFirstFrame = event
+	}
+	o.wsLastFrame = event
 }
 
 func (o *codexObservation) finish(ctx context.Context, result *OpenAIForwardResult, err error) {
@@ -53,6 +74,10 @@ func (o *codexObservation) finish(ctx context.Context, result *OpenAIForwardResu
 		zap.Int("ws_acquires", o.acquires), zap.Bool("connection_reused", o.reused),
 		zap.Int64("acquire_ms", o.acquireTime.Milliseconds()),
 		zap.Int("prewarm_writes", o.prewarms), zap.Int("business_send_attempts", o.creates),
+		zap.Int("ws_business_writes", o.businessWrites),
+		zap.String("ws_first_frame", o.wsFirstFrame), zap.String("ws_last_frame", o.wsLastFrame),
+		zap.Bool("ws_accepted", o.wsAccepted), zap.String("ws_failure_stage", o.wsFailureStage),
+		zap.Int("ws_close_code", o.wsCloseCode), zap.String("ws_client_disconnect", o.wsClientDisconnect),
 		zap.Int64("first_output_ms", o.firstOutput.Milliseconds()), zap.String("outcome", outcome),
 		zap.String("terminal", terminal), zap.Bool("partial_usage", err != nil && result.HasPartialCodexUsage()))
 }

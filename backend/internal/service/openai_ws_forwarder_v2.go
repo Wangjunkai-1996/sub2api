@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -486,6 +487,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 	if err := lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout()); err != nil {
+		if observation != nil {
+			observation.wsFailureStage = "write"
+		}
 		lease.MarkBroken()
 		logOpenAIWSModeInfo(
 			"write_request_fail account_id=%d conn_id=%s cause=%s payload_bytes=%d",
@@ -495,6 +499,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			resolvePayloadBytes(),
 		)
 		return nil, wrapOpenAIWSFallback("write_request", err)
+	}
+	if observation != nil && businessSent {
+		observation.businessWrites++
 	}
 	if debugEnabled {
 		logOpenAIWSModeDebug(
@@ -528,6 +535,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	bufferedStreamEvents := make([][]byte, 0, 4)
 	eventCount := 0
+	codexSawPossibleAcceptance := false
 	tokenEventCount := 0
 	terminalEventCount := 0
 	bufferedEventCount := 0
@@ -551,11 +559,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	firstUsableOutputObserved := false
 	upstreamReadCtx := ctx
+	drainOnClientCancel := codexTurn && businessSent && !native
+	if drainOnClientCancel {
+		upstreamReadCtx = withOpenAIWSReadCancellationDrain(ctx)
+	}
 	upstreamReadDetached := false
-	var releaseDetachedProbe func()
+	var releaseDetachedRead func()
 	defer func() {
-		if releaseDetachedProbe != nil {
-			releaseDetachedProbe()
+		if releaseDetachedRead != nil {
+			releaseDetachedRead()
 		}
 	}()
 	clientRequestCanceled := func() bool {
@@ -566,9 +578,24 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			return
 		}
 		clientDisconnected = true
+		if observation != nil {
+			observation.wsClientDisconnect = cause
+		}
 		clientDisconnectDrainStartedAt = time.Now()
 		if !upstreamReadDetached {
-			upstreamReadCtx, releaseDetachedProbe = openAI429ProbeContext(context.WithoutCancel(ctx), account)
+			detached := context.WithoutCancel(ctx)
+			if drainOnClientCancel {
+				detached, releaseDetachedRead = codexOAuthDrainContext(ctx, account)
+			}
+			readCtx, releaseProbe := openAI429ProbeContext(detached, account)
+			releaseRead := releaseDetachedRead
+			releaseDetachedRead = func() {
+				releaseProbe()
+				if releaseRead != nil {
+					releaseRead()
+				}
+			}
+			upstreamReadCtx = readCtx
 			upstreamReadDetached = true
 		}
 		logOpenAIWSModeInfo(
@@ -712,6 +739,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 	firstOutputExpired := func() (*OpenAIForwardResult, error) {
+		if observation != nil {
+			observation.wsFailureStage = "first_output_timeout"
+		}
 		lease.MarkBroken()
 		proxyID, proxyName := opsUpstreamWSProxyAttribution(account)
 		failoverErr := s.newOpenAIFirstOutputTimeoutError(
@@ -719,6 +749,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			originalModel, reasoningEffort,
 			firstOutputTimeout, "websocket_first_usable_output", responseHeaders,
 		)
+		if codexTurn && businessSent {
+			return resultWithUsage(), failoverErr
+		}
 		if !wroteDownstream {
 			return nil, failoverErr
 		}
@@ -762,6 +795,9 @@ readLoop:
 			if clientDisconnected && !clientDisconnectDrainStartedAt.IsZero() {
 				remaining := readTimeout - time.Since(clientDisconnectDrainStartedAt)
 				if remaining <= 0 {
+					if observation != nil {
+						observation.wsFailureStage = "drain_timeout"
+					}
 					lease.MarkBroken()
 					break readLoop
 				}
@@ -785,10 +821,18 @@ readLoop:
 			}
 		}
 		markClientRequestCanceled()
+		if upstreamReadDetached && drainOnClientCancel && upstreamReadCtx.Err() != nil {
+			readErr = context.Cause(upstreamReadCtx)
+			readUsedDetachedContext = true
+		}
 		if !clientDisconnected && !firstOutputDeadline.IsZero() && !firstUsableOutputObserved && !time.Now().Before(firstOutputDeadline) {
 			return firstOutputExpired()
 		}
 		if readErr == nil && !json.Valid(message) {
+			if observation != nil {
+				observation.observeWSFrame("")
+				observation.wsFailureStage = "invalid_json"
+			}
 			eventType, _, _ := parseOpenAIWSEventEnvelope(message)
 			if eventType == "" {
 				eventType = "unknown"
@@ -808,6 +852,24 @@ readLoop:
 			return nil, errors.New("upstream websocket returned malformed Responses event JSON after downstream output")
 		}
 		if readErr != nil {
+			if drainOnClientCancel && clientDisconnected && !readUsedDetachedContext &&
+				errors.Is(readErr, context.Canceled) && clientRequestCanceled() {
+				continue
+			}
+			if observation != nil {
+				observation.wsFailureStage = "read"
+				switch {
+				case errors.Is(readErr, context.DeadlineExceeded):
+					observation.wsFailureStage = "read_timeout"
+				case errors.Is(readErr, context.Canceled):
+					observation.wsFailureStage = "read_canceled"
+				case errors.Is(readErr, ErrAccountEgressLeaseLost), errors.Is(readErr, ErrAccountEgressLeaseFenced):
+					observation.wsFailureStage = "egress_lease"
+				}
+				if code := coderws.CloseStatus(readErr); code >= 1000 && code < 5000 {
+					observation.wsCloseCode = int(code)
+				}
+			}
 			lease.MarkBroken()
 			closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
 			logOpenAIWSModeInfo(
@@ -844,10 +906,25 @@ readLoop:
 
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
 		if codexTurn {
+			switch eventType {
+			case "codex.rate_limits":
+				s.observeCodexQuotaEvent(ctx, account, message)
+				// Unbound account quota updates say nothing about this create.
+				if eventResponseID != "" || gjson.GetBytes(message, "response_id").String() != "" {
+					codexSawPossibleAcceptance = true
+				}
+			case "error":
+				// Classify the rejection against the frames that preceded it.
+			default:
+				codexSawPossibleAcceptance = true
+			}
 			eventResponseID = responseField.Get("id").String()
 		}
-		if codexTurn && eventType == "codex.rate_limits" {
-			s.observeCodexQuotaEvent(ctx, account, message)
+		if observation != nil {
+			observation.observeWSFrame(eventType)
+			if strings.HasPrefix(eventType, "response.") && eventResponseID != "" {
+				observation.wsAccepted = true
+			}
 		}
 		observeOpenAI429RecoveryOutput(ctx, account, message, eventType)
 		if eventType == "" {
@@ -868,6 +945,9 @@ readLoop:
 		}
 
 		if codexTurn && responseID != "" && eventResponseID != "" && responseID != eventResponseID {
+			if observation != nil {
+				observation.wsFailureStage = "response_id_conflict"
+			}
 			return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
 		}
 		if responseID == "" && eventResponseID != "" {
@@ -905,6 +985,9 @@ readLoop:
 				parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
 			}
 			if err := output.observe(message, eventType); err != nil {
+				if observation != nil {
+					observation.wsFailureStage = "output_history"
+				}
 				return resultWithUsage(), err
 			}
 			if isTerminalEvent {
@@ -913,15 +996,24 @@ readLoop:
 				upstreamTerminalStatusCode = openAIWSTerminalHealthStatus(message)
 				if terminal == "response.completed" || terminal == "response.done" {
 					if responseID == "" || eventResponseID == "" {
+						if observation != nil {
+							observation.wsFailureStage = "missing_terminal_id"
+						}
 						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
 					}
 					if explicitPrewarm && (firstUsableOutputObserved || len(output.items) > 0 || len(gjson.GetBytes(message, "response.output").Array()) != 0 || usage.OutputTokens != 0) {
+						if observation != nil {
+							observation.wsFailureStage = "unexpected_prewarm_output"
+						}
 						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
 					}
 					if output.historyIncomplete(message) {
 						markCodexOAuthHistoryIncomplete(c)
 					}
-					if err := s.completeCodexOAuthTurn(ctx, c, account, responseID, connID, output.done); err != nil {
+					if err := s.completeCodexOAuthTurn(upstreamReadCtx, c, account, responseID, connID, output.done); err != nil {
+						if observation != nil {
+							observation.wsFailureStage = "continuation_receipt"
+						}
 						// A completed model call is never safe to repeat after a failed receipt write.
 						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
 					}
@@ -954,6 +1046,9 @@ readLoop:
 		}
 
 		if eventType == "error" {
+			if observation != nil {
+				observation.wsFailureStage = "upstream_error"
+			}
 			s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, responseHeaders, message)
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
 			s.persistOpenAIWSRateLimitSignal(ctx, account, responseHeaders, message, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
@@ -1006,9 +1101,7 @@ readLoop:
 				status := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
 				sizeRejected := codexOAuthSizeRejection(errCodeRaw)
 				if sizeRejected || (status >= 400 && status < 500) {
-					// A buffered response.created already acknowledges the create,
-					// even when the client has received no output.
-					if eventCount != 1 || responseID != "" || gjson.GetBytes(message, "response_id").String() != "" || wroteDownstream {
+					if codexSawPossibleAcceptance || responseID != "" || gjson.GetBytes(message, "response_id").String() != "" || wroteDownstream {
 						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
 					}
 					resolved = true
@@ -1025,6 +1118,11 @@ readLoop:
 			}
 			statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
 			setOpsUpstreamError(c, statusCode, errMsg, "")
+			eventErr := fmt.Errorf("openai ws error event: %s", errMsg)
+			if codexTurn && businessSent && !resolved {
+				// The entry point sends the execution-uncertain error once.
+				return resultWithUsage(), eventErr
+			}
 			if reqStream && !clientDisconnected {
 				flushBufferedStreamEvents("error_event")
 				emitStreamMessage(message, true)
@@ -1037,7 +1135,7 @@ readLoop:
 					},
 				})
 			}
-			return nil, fmt.Errorf("openai ws error event: %s", errMsg)
+			return nil, eventErr
 		}
 
 		if reqStream {
@@ -1045,6 +1143,9 @@ readLoop:
 			shouldBuffer := !openAIStreamDataStartsClientOutput(string(message), eventType) && !isTerminalEvent
 			if shouldBuffer && (!codexTurn || !wroteDownstream) {
 				if codexTurn && !preambleBudget.TryReserve(len(message)+responsesWSBridgeHistoryItemOverhead) {
+					if observation != nil {
+						observation.wsFailureStage = "preamble_budget"
+					}
 					return resultWithUsage(), NewResponsesWSBridgeHistoryCloseError()
 				}
 				buffered := make([]byte, len(message))
@@ -1160,6 +1261,35 @@ readLoop:
 	}
 
 	return resultWithUsage(), nil
+}
+
+// Detach the read from the downstream while retaining the request deadline
+// and the selected egress authority.
+func codexOAuthDrainContext(ctx context.Context, account *Account) (context.Context, func()) {
+	drain := context.WithoutCancel(ctx)
+	releaseDeadline := func() {}
+	if deadline, ok := ctx.Deadline(); ok {
+		drain, releaseDeadline = context.WithDeadline(drain, deadline)
+	}
+	var leaseCtx context.Context
+	if selected := account.SelectedEgress; selected != nil && selected.Lease != nil {
+		leaseCtx = selected.Lease.Context()
+	} else if admission := account.LegacyEgressAdmission; admission != nil && admission.Lease != nil {
+		leaseCtx = admission.Lease.Context()
+	}
+	if leaseCtx == nil {
+		return drain, releaseDeadline
+	}
+	drain, cancel := context.WithCancelCause(drain)
+	stop := context.AfterFunc(leaseCtx, func() { cancel(context.Cause(leaseCtx)) })
+	if leaseCtx.Err() != nil {
+		cancel(context.Cause(leaseCtx))
+	}
+	return drain, func() {
+		stop()
+		cancel(context.Canceled)
+		releaseDeadline()
+	}
 }
 
 // ProxyResponsesWebSocketFromClient 处理客户端入站 WebSocket（OpenAI Responses WS Mode）并转发到上游。

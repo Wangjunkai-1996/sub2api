@@ -21,8 +21,10 @@ func TestCodexOAuthTurn_PrewarmsAndDispatchesOnce(t *testing.T) {
 	for _, test := range []struct {
 		name                       string
 		stream, disconnect, native bool
+		businessError              string
 	}{
 		{name: "json"}, {name: "named SSE", stream: true}, {name: "lost before first business response", stream: true, disconnect: true}, {name: "explicit client warmup", native: true, stream: true},
+		{name: "ambiguous upstream error after output", stream: true, businessError: `{"type":"error","status":503,"error":{"type":"server_error","message":"upstream overloaded"}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := newOpenAIWSV2TestConfig()
@@ -30,9 +32,12 @@ func TestCodexOAuthTurn_PrewarmsAndDispatchesOnce(t *testing.T) {
 			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
 			conn := &openAIWSCaptureConn{events: [][]byte{[]byte(`{"type":"response.completed","response":{"id":"resp_warm","status":"completed","output":[]}}`)}}
 			if !test.disconnect && !test.native {
-				conn.events = append(conn.events,
-					[]byte(`{"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"answer"}`),
-					[]byte(`{"type":"response.completed","sub2_codex_prewarm_confirmed":true,"response":{"id":"resp_business","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":5}}}`))
+				conn.events = append(conn.events, []byte(`{"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"answer"}`))
+				terminal := test.businessError
+				if terminal == "" {
+					terminal = `{"type":"response.completed","sub2_codex_prewarm_confirmed":true,"response":{"id":"resp_business","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":5}}}`
+				}
+				conn.events = append(conn.events, []byte(terminal))
 			}
 			pool := newOpenAIWSConnPool(cfg)
 			t.Cleanup(pool.Close)
@@ -71,6 +76,13 @@ func TestCodexOAuthTurn_PrewarmsAndDispatchesOnce(t *testing.T) {
 			require.NotContains(t, rec.Body.String(), codexOAuthPrewarmConfirmedField)
 			if test.disconnect {
 				require.ErrorIs(t, err, ErrCodexUpstreamExecutionUncertain)
+				return
+			}
+			if test.businessError != "" {
+				require.ErrorIs(t, err, ErrCodexUpstreamExecutionUncertain)
+				require.Contains(t, rec.Body.String(), "event: response.output_text.delta\ndata:")
+				require.NotContains(t, rec.Body.String(), "event: error\n")
+				require.NotContains(t, rec.Body.String(), test.businessError)
 				return
 			}
 			require.NoError(t, err)
@@ -176,10 +188,12 @@ func TestCodexOAuthDispatch_ForwardHandshakeFallback(t *testing.T) {
 	}
 }
 
-func TestCodexOAuthDispatch_FrameSizeRejection(t *testing.T) {
+func TestCodexOAuthDispatch_ExplicitRejection(t *testing.T) {
 	const ordinary = `{"model":"gpt-5.5","input":"hello"}`
 	const withTools = `{"model":"gpt-5.5","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}],"input":"hello"}`
 	const tooLarge = `{"type":"error","error":{"code":"websocket_message_too_large","type":"invalid_request_error","message":"refused frame"}}`
+	const quota = `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":1}}}`
+	const rateLimited = `{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"rate limited"}}`
 	for _, tc := range []struct {
 		name, request string
 		events        []string
@@ -189,7 +203,14 @@ func TestCodexOAuthDispatch_FrameSizeRejection(t *testing.T) {
 	}{
 		{"internal prewarm refused before business", ordinary, []string{tooLarge}, true, 1, nil},
 		{"unaccepted create refused without prewarm", withTools, []string{tooLarge}, false, 1, nil},
+		{"unbound quota can precede refusal", withTools, []string{quota, tooLarge}, false, 1, nil},
+		{"unbound quota can precede rate limit", withTools, []string{quota, rateLimited}, false, 0, &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}},
 		{"accepted create never retries", withTools, []string{`{"type":"response.created","response":{"id":"resp_started"}}`, tooLarge}, false, 0, ErrCodexUpstreamExecutionUncertain},
+		{"accepted create never fails over on rate limit", withTools, []string{quota, `{"type":"response.created","response":{"id":"resp_started"}}`, rateLimited}, false, 0, ErrCodexUpstreamExecutionUncertain},
+		{"queued create never retries", withTools, []string{quota, `{"type":"response.queued"}`, tooLarge}, false, 0, ErrCodexUpstreamExecutionUncertain},
+		{"unknown typed frame may acknowledge create", withTools, []string{`{"type":"other.event"}`, tooLarge}, false, 0, ErrCodexUpstreamExecutionUncertain},
+		{"unknown untyped frame may acknowledge create", withTools, []string{`{"event":"other"}`, tooLarge}, false, 0, ErrCodexUpstreamExecutionUncertain},
+		{"bound quota may acknowledge create", withTools, []string{`{"type":"codex.rate_limits","response_id":"resp_started"}`, tooLarge}, false, 0, ErrCodexUpstreamExecutionUncertain},
 		{"error bound to another response never retries", withTools, []string{`{"type":"error","response_id":"resp_other","error":{"code":"websocket_request_too_large"}}`}, false, 0, ErrCodexUpstreamExecutionUncertain},
 		{"explicit prewarm never becomes inference", `{"model":"gpt-5.5","input":"hello","generate":false}`, []string{tooLarge}, true, 0, errCodexOAuthMessageTooLarge},
 		{"delta cannot move to HTTP", `{"model":"gpt-5.5","previous_response_id":"resp_parent","input":"delta"}`, []string{tooLarge}, false, 0, errCodexExpired},
@@ -226,7 +247,13 @@ func TestCodexOAuthDispatch_FrameSizeRejection(t *testing.T) {
 			}
 			require.NoError(t, s.BeginCodexOAuthTurn(ctx, c, key, key.UserID, []byte(tc.request), true))
 			res, err := s.Forward(ctx, c, account, []byte(tc.request))
-			require.ErrorIs(t, err, tc.err)
+			if expectedFailover, ok := tc.err.(*UpstreamFailoverError); ok {
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, expectedFailover.StatusCode, failover.StatusCode)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+			}
 			if parent != "" {
 				require.Len(t, conn.writes, 2)
 				require.Equal(t, parent, conn.writes[1]["previous_response_id"])
