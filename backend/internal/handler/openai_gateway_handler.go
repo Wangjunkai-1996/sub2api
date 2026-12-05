@@ -2942,6 +2942,37 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "previous_response_id must be a response.id (resp_*), not a message id")
 		return
 	}
+	// Compatibility fence for a mixed fleet. New OAuth continuations publish
+	// neither the old HTTP owner nor a raw response-to-account binding.
+	var lastCompleted atomic.Pointer[string]
+	legacyOpenAI := openAICompatibleRequestPlatform(ctx, apiKey) == service.PlatformOpenAI
+	validateParent := func(id string) error {
+		if !legacyOpenAI || id == "" {
+			return nil
+		}
+		if last := lastCompleted.Load(); last != nil && *last == id {
+			return nil
+		}
+		groupID := int64(0)
+		if apiKey.GroupID != nil {
+			groupID = *apiKey.GroupID
+		}
+		owned, err := h.gatewayService.ValidateOpenAIHTTPResponseOwner(ctx, groupID, id, subject.UserID, apiKey.ID)
+		if err != nil && !errors.Is(err, service.ErrStickySessionNotFound) {
+			return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "session_state_unavailable", err)
+		}
+		if !owned {
+			return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "conversation_session_expired", nil)
+		}
+		return nil
+	}
+	if err := validateParent(previousResponseID); err != nil {
+		var closeErr *service.OpenAIWSClientCloseError
+		if errors.As(err, &closeErr) {
+			closeOpenAIClientWS(wsConn, closeErr.StatusCode(), closeErr.Reason())
+		}
+		return
+	}
 	firstMessageToolCoverage := service.AnalyzeToolCallOutputContextCoverageBytes(firstMessage)
 	previousResponseCanMove := !firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs
 	reqLog = reqLog.With(
@@ -3370,6 +3401,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			ReasoningEffortMappings:     reasoningEffortMappings,
 			TurnStarted:                 recordTurnStart,
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
+				if turn > 1 {
+					if err := validateParent(strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())); err != nil {
+						return err
+					}
+				}
 				c.Set(securityAuditWSTurnContextKey, turn)
 				service.BeginOpsStreamTurn(c, turn)
 				setCyberTurnBody(turn, payload)
@@ -3500,6 +3536,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return checkSimpleModeTurnBilling()
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
+				if turnErr == nil && result != nil && (result.UpstreamTerminalEvent == "response.completed" || result.UpstreamTerminalEvent == "response.done") && result.ResponseID != "" {
+					id := result.ResponseID
+					lastCompleted.Store(&id)
+				}
 				turnStart := getTurnStart(turn)
 				cyberBlockBody := takeCyberTurnBody(turn)
 				// 每次 attempt 都清 cyber mark；failover 链结束前保留 recorded guard，
@@ -3615,6 +3655,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// 说明该会话链不属于本次调度到的账号，原样转发会触发上游会话链鉴权失败（“鉴权失败，请检查 API Key”）。
 		// 故剥离首包里的 previous_response_id，改用首包内 input 重建上下文；带 function_call_output 的
 		// 工具续链无法重建，保持原样。仅作用于首轮首包，后续 turn 的续链由 WS 转发层既有逻辑处理。
+		if legacyOpenAI && previousResponseID != "" && !scheduleDecision.StickyPreviousHit {
+			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "conversation_session_expired")
+			return
+		}
 		if previousResponseID != "" && !scheduleDecision.StickyPreviousHit && previousResponseCanMove {
 			wsFirstMessage = service.RemovePreviousResponseIDFromBody(wsFirstMessage)
 			reqLog.Debug("openai.websocket_previous_response_id_stripped_cross_group",

@@ -1212,6 +1212,76 @@ func TestOpenAIResponsesWebSocket_IngressLeaseReleasedWhenUpgradeFails(t *testin
 	}, time.Second, 10*time.Millisecond)
 }
 
+func TestOpenAIResponsesWebSocket_MixedVersionLaterParentStopsBeforeUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var creates atomic.Int32
+	upstreamDone := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamDone)
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Error(err)
+			return
+		}
+		creates.Add(1)
+		if err := conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_on_socket","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, _, err := conn.Read(ctx); err == nil {
+			creates.Add(1)
+		}
+	}))
+	defer upstream.Close()
+	h := newOpenAIWSPassthroughHandlerHarness(t, upstream.URL, "legacy-test")
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	require.NoError(t, h.clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"first"}`)))
+	_, frame, err := h.clientConn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "resp_on_socket", gjson.GetBytes(frame, "response.id").String())
+	require.NoError(t, h.clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_from_new_instance","input":"followup"}`)))
+	_, _, err = h.clientConn.Read(ctx)
+	var closed coderws.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, coderws.StatusPolicyViolation, closed.Code)
+	require.Equal(t, "conversation_session_expired", closed.Reason)
+	select {
+	case <-upstreamDone:
+	case <-ctx.Done():
+		t.Fatal("upstream socket was not released")
+	}
+	require.Equal(t, int32(1), creates.Load())
+}
+
+func TestOpenAIResponsesWebSocket_MixedVersionUnownedParentStopsBeforeScheduling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var scheduled atomic.Int32
+	cache := &concurrencyCacheMock{acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { scheduled.Add(1); return false, nil }}
+	h := newOpenAIHandlerForPreviousResponseIDValidation(t, cache)
+	server := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/openai/v1/responses", nil)
+	require.NoError(t, err)
+	defer client.CloseNow()
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_new","input":[{"role":"user","content":"new"}]}`)))
+	_, _, err = client.Read(ctx)
+	var closed coderws.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, coderws.StatusPolicyViolation, closed.Code)
+	require.Equal(t, "conversation_session_expired", closed.Reason)
+	require.Zero(t, scheduled.Load())
+}
+
 func TestOpenAIResponsesWebSocket_RejectsMessageIDAsPreviousResponseID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1253,6 +1323,7 @@ func TestOpenAIResponsesWebSocket_PreviousResponseIDKindLoggedBeforeAcquireFailu
 		},
 	}
 	h := newOpenAIHandlerForPreviousResponseIDValidation(t, cache)
+	require.NoError(t, h.gatewayService.BindOpenAIHTTPResponseOwner(context.Background(), 2, "resp_prev_123", 1, 101))
 	wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
 	defer wsServer.Close()
 
