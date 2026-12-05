@@ -67,6 +67,7 @@ func (u *codexRouteHTTP) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Re
 
 func TestCodexOAuthUpstreamPublicRoutes(t *testing.T) {
 	var warmups, creates, backupBusiness atomic.Int32
+	inlineHistory := make(chan string, 1)
 	rejectedParents := make(chan string, 4)
 	ws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, nil)
@@ -82,6 +83,13 @@ func TestCodexOAuthUpstreamPublicRoutes(t *testing.T) {
 			if kind := gjson.GetBytes(p, "type").String(); kind != "response.create" {
 				t.Errorf("unexpected event %s", kind)
 				return
+			}
+			if input := gjson.GetBytes(p, "input"); strings.Contains(input.Raw, "search history fixture") {
+				select {
+				case inlineHistory <- input.Raw:
+				default:
+					t.Error("received inline history twice for the same request")
+				}
 			}
 			id := ""
 			outputTokens := 1
@@ -246,4 +254,36 @@ func TestCodexOAuthUpstreamPublicRoutes(t *testing.T) {
 			}
 		})
 	}
+	t.Run("inline search history", func(t *testing.T) {
+		const input = `[{"role":"user","content":"search history fixture"},
+			{"type":"tool_search_call","id":"tsc_local","execution":"server","call_id":null,"status":"completed","arguments":{"paths":["crm"]}},
+			{"type":"tool_search_output","id":"tso_local","execution":"server","status":"completed","tools":[]},
+			{"type":"function_call","name":"lookup","arguments":"{}","call_id":"fc_123"},
+			{"type":"function_call_output","call_id":"fc_123","output":"ok"},
+			{"type":"function_call_output","name":"notifications","namespace":"slack","output":"new notification"}]`
+		resp, err := host.Client().Post(host.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"gpt-5.1","input":`+input+`}`))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		reply, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(reply))
+		checkForwarded := func() {
+			t.Helper()
+			require.Len(t, inlineHistory, 1)
+			observed := gjson.Parse(<-inlineHistory)
+			for _, index := range []string{"1", "2", "5"} {
+				require.JSONEq(t, gjson.Get(input, index).Raw, observed.Get(index).Raw)
+			}
+		}
+		checkForwarded()
+
+		sock, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(host.URL, "http")+"/v1/responses", &coderws.DialOptions{HTTPClient: host.Client()})
+		require.NoError(t, err)
+		defer sock.CloseNow()
+		require.NoError(t, sock.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":`+input+`}`)))
+		_, frame, err := sock.Read(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "response.completed", gjson.GetBytes(frame, "type").String(), string(frame))
+		checkForwarded()
+	})
 }

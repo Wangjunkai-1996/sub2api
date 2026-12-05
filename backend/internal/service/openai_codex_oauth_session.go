@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 type codexStateCache interface {
@@ -37,6 +39,13 @@ var (
 	errCodexHidden  = &CodexSessionError{http.StatusBadRequest, "invalid_request_error", "previous_response_id is not available for this user"}
 	errCodexExpired = &CodexSessionError{http.StatusConflict, "conversation_session_expired", OpenAIConversationSessionExpiredClientMessage}
 )
+
+// Keep the public continuation error stable and record only the rejecting branch.
+func rejectCodexContinuation(ctx context.Context, cause *CodexSessionError, reason string) error {
+	logger.FromContext(ctx).Info("openai.codex_oauth.continuation_rejected",
+		zap.String("code", cause.Code), zap.String("reason", reason))
+	return cause
+}
 
 type codexReceipt struct {
 	TurnStateProof string      `json:"turn_state_proof,omitempty"`
@@ -174,7 +183,7 @@ func (s *OpenAIGatewayService) readCodexReceipt(ctx context.Context, t *codexTur
 		return nil, errCodexState
 	}
 	if t.owner == "" || node.Owner != t.owner {
-		return nil, errCodexHidden
+		return nil, rejectCodexContinuation(ctx, errCodexHidden, "receipt_owner_mismatch")
 	}
 	return &node, nil
 }
@@ -236,7 +245,7 @@ func (s *OpenAIGatewayService) BeginCodexOAuthTurn(ctx context.Context, c *gin.C
 		return nil
 	}
 	if t.owner == "" && t.registered && !known {
-		return errCodexHidden
+		return rejectCodexContinuation(ctx, errCodexHidden, "relay_parent_unverified")
 	}
 	// Production always supplies the Redis adapter. Older isolated callers with
 	// no Codex setting or registered relay retain legacy-only authorization.
@@ -249,7 +258,7 @@ func (s *OpenAIGatewayService) BeginCodexOAuthTurn(ctx context.Context, c *gin.C
 	}
 	if node == nil {
 		if t.registered {
-			return errCodexHidden
+			return rejectCodexContinuation(ctx, errCodexHidden, "missing_parent_receipt")
 		}
 		return nil
 	}
@@ -287,7 +296,11 @@ func (s *OpenAIGatewayService) CheckCodexOAuthSelected(ctx context.Context, c *g
 	eligible := account.IsOpenAIOAuth() && s.CodexOAuthUpstreamEligible(ctx, account)
 	t.isolate = account.IsOpenAIOAuth() && (eligible || t.registered || !t.direct)
 	if account.IsOpenAIOAuth() && !t.direct && !t.legacySocketParent && t.parent == nil && (t.previous != "" || t.unresolvedInput) {
-		return errCodexHidden
+		reason := "unowned_input_dependency"
+		if t.previous != "" {
+			reason = "missing_parent_receipt"
+		}
+		return rejectCodexContinuation(ctx, errCodexHidden, reason)
 	}
 	if t.legacySocketParent && eligible {
 		return errCodexExpired
@@ -296,7 +309,7 @@ func (s *OpenAIGatewayService) CheckCodexOAuthSelected(ctx context.Context, c *g
 		return errCodexExpired
 	}
 	if t.previous != "" && t.parent == nil && eligible {
-		return errCodexHidden
+		return rejectCodexContinuation(ctx, errCodexHidden, "missing_parent_receipt")
 	}
 	return nil
 }
@@ -398,7 +411,7 @@ func codexInputNeedsPriorState(body []byte) bool {
 		switch {
 		case typ == "item_reference":
 			unresolved = true
-		case isCodexToolCallOutputItemType(typ):
+		case isCodexToolCallOutputItemType(typ) && !isCodexStandaloneToolOutput(typ, item):
 			if id == "" || !calls[id] {
 				unresolved = true
 			}

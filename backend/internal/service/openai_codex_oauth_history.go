@@ -84,6 +84,9 @@ func (p *codexPrefix) remember(dst *map[string]bool, id string) {
 	(*dst)[key] = true
 }
 func (p *codexPrefix) appendItems(items []json.RawMessage, live bool) error {
+	// Calls beyond the receipt limit can still pair with an output in this batch.
+	// Only the bounded receipt carries dependencies into a later turn.
+	overflowCalls := make(map[string]bool)
 	for _, item := range items {
 		v := gjson.ParseBytes(item)
 		typ, id, call := v.Get("type").String(), v.Get("id").String(), v.Get("call_id").String()
@@ -92,14 +95,18 @@ func (p *codexPrefix) appendItems(items []json.RawMessage, live bool) error {
 			if !live || id == "" || !p.Items[codexDigest(id)] {
 				return errCodexExpired
 			}
-		case isCodexToolCallOutputItemType(typ):
+		case isCodexToolCallOutputItemType(typ) && !isCodexStandaloneToolOutput(typ, v):
 			key := codexDigest(call)
-			if call == "" || !p.Calls[key] {
+			if call == "" || (!p.Calls[key] && !overflowCalls[call]) {
 				return errCodexExpired
 			}
 			delete(p.Calls, key)
+			delete(overflowCalls, call)
 		case isCodexToolCallContextItemType(typ):
 			p.remember(&p.Calls, call)
+			if p.Overflow && call != "" {
+				overflowCalls[call] = true
+			}
 		}
 		if typ != "item_reference" {
 			p.remember(&p.Items, id)
@@ -253,7 +260,7 @@ func (s *OpenAIGatewayService) prepareCodexOAuthTurn(ctx context.Context, c *gin
 				body, err = sjson.SetBytes(body, "previous_response_id", id)
 			}
 		case t.previous != "" && !full:
-			return nil, errCodexExpired
+			return nil, rejectCodexContinuation(ctx, errCodexExpired, "parent_replay_prefix_mismatch")
 		case t.previous != "":
 			rec.Parent = codexDigest(id)
 			body, err = sjson.DeleteBytes(body, "previous_response_id")
@@ -275,9 +282,12 @@ func (s *OpenAIGatewayService) prepareCodexOAuthTurn(ctx context.Context, c *gin
 		return nil, errCodexHidden
 	}
 	if !live && t.unresolvedInput {
-		return nil, errCodexExpired
+		return nil, rejectCodexContinuation(ctx, errCodexExpired, "cold_input_dependency")
 	}
 	if err = rec.History.appendItems(items, rec.Parent != "" && live); err != nil {
+		if err == errCodexExpired {
+			return nil, rejectCodexContinuation(ctx, errCodexExpired, "unresolved_wire_item")
+		}
 		return nil, err
 	}
 	t.receipt = rec

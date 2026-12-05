@@ -46,6 +46,10 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 		}
 
 		callID := strings.TrimSpace(firstNonEmptyString(item["call_id"]))
+		if item["type"] == "tool_search_output" && isCodexStandaloneToolItemMap("tool_search_output", item) {
+			normalized = append(normalized, rawItem)
+			continue
+		}
 		// Codex sends externally supplied inputs (such as task delegation) as
 		// named function outputs without a preceding function call. Preserve
 		// their native type, namespace and output instead of silently dropping
