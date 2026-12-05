@@ -11,10 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestCodexOAuthTurn_PrewarmsAndDispatchesOnce(t *testing.T) {
@@ -267,6 +270,81 @@ func TestCodexOAuthDispatch_ExplicitRejection(t *testing.T) {
 				require.Equal(t, OpenAIUpstreamTransportHTTPSSE, res.ActualUpstreamTransport)
 				require.Equal(t, "resp_http", res.ResponseID)
 			}
+		})
+	}
+}
+
+func TestCodexOAuthDispatch_WSFailureDiagnostics(t *testing.T) {
+	const request = `{"model":"gpt-5.5","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}],"input":"private-prompt"}`
+	for _, tc := range []struct {
+		name, prior, errorFrame              string
+		accepted, shape, class, code, status string
+		errorType, acceptance                string
+		responseRef                          bool
+	}{
+		{
+			name:       "accepted nested overload",
+			prior:      `{"type":"response.created","response":{"id":"private-response"}}`,
+			errorFrame: `{"type":"error","status":503,"response_id":"private-response","error":{"code":"server_is_overloaded","type":"service_unavailable_error","message":"private-message"}}`,
+			accepted:   "response.created", shape: "nested", class: "capacity_shed", code: "server_is_overloaded", status: "503",
+			errorType: "service_unavailable_error", acceptance: "response_event", responseRef: true,
+		},
+		{
+			name:       "message-only overload with unknown top-level tokens",
+			prior:      `{"type":"response.queued"}`,
+			errorFrame: `{"type":"error","status":503.5,"status_code":"503","code":"private-code","error_type":"private-type","message":"Our servers are currently overloaded. Please try again later. private-message"}`,
+			shape:      "top_level", class: "capacity_shed", code: "other",
+			errorType: "other", acceptance: "earlier_frame",
+		},
+		{
+			name:       "error frame reference only",
+			errorFrame: `{"type":"error","response":{"id":"private-response"},"message":"private-message","error":{"code":"websocket_request_too_large","status_code":413}}`,
+			shape:      "mixed", class: "message_too_large", code: "websocket_request_too_large", status: "413",
+			acceptance: "error_response_reference", responseRef: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			ctx := logger.IntoContext(context.Background(), zap.New(core))
+			ctx = WithOpenAIModelDispatchBudget(context.WithValue(ctx, codexOAuthSettingKey{}, codexOAuthOn))
+			cfg := newOpenAIWSV2TestConfig()
+			pool := newOpenAIWSConnPool(cfg)
+			t.Cleanup(pool.Close)
+			conn := &openAIWSCaptureConn{events: [][]byte{[]byte(`{"type":"codex.rate_limits"}`)}}
+			if tc.prior != "" {
+				conn.events = append(conn.events, []byte(tc.prior))
+			}
+			conn.events = append(conn.events, []byte(tc.errorFrame))
+			pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: conn})
+			s := &OpenAIGatewayService{cfg: cfg, openaiWSPool: pool, toolCorrector: NewCodexToolCorrector(), cache: &stubGatewayCache{}}
+			account := &Account{ID: 99, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Credentials: map[string]any{"access_token": "private-token"}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil).WithContext(ctx)
+			SetOpenAIClientTransport(c, OpenAIClientTransportWS)
+			key := &APIKey{ID: 12, UserID: 20}
+			require.NoError(t, s.BeginCodexOAuthTurn(ctx, c, key, key.UserID, []byte(request), true))
+			_, err := s.Forward(ctx, c, account, []byte(request))
+			require.ErrorIs(t, err, ErrCodexUpstreamExecutionUncertain)
+			require.Len(t, conn.writes, 1)
+			entries := logs.FilterMessage("openai.codex_oauth.forward").All()
+			require.Len(t, entries, 1)
+			fields := entries[0].ContextMap()
+			require.Equal(t, "upstream_error", fields["ws_failure_stage"])
+			require.Equal(t, "execution_uncertain", fields["outcome"])
+			require.Equal(t, tc.accepted, fields["ws_accepted_frame"])
+			require.Equal(t, tc.accepted != "", fields["ws_accepted"])
+			require.Equal(t, tc.shape, fields["ws_error_shape"])
+			require.Equal(t, tc.class, fields["ws_error_class"])
+			require.Equal(t, tc.code, fields["ws_error_code"])
+			require.Equal(t, tc.errorType, fields["ws_error_type"])
+			require.Equal(t, tc.acceptance, fields["ws_error_acceptance"])
+			require.Equal(t, tc.responseRef, fields["ws_error_has_response_reference"])
+			if tc.status == "" {
+				require.NotContains(t, fields, "ws_error_status")
+			} else {
+				require.Equal(t, tc.status, fmt.Sprint(fields["ws_error_status"]))
+			}
+			require.NotContains(t, fmt.Sprint(fields), "private-")
 		})
 	}
 }

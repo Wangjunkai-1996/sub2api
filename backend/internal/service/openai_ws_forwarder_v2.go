@@ -536,6 +536,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	bufferedStreamEvents := make([][]byte, 0, 4)
 	eventCount := 0
 	codexSawPossibleAcceptance := false
+	codexAcceptedResponse := false
+	var capacityTerminalDeadline time.Time
 	tokenEventCount := 0
 	terminalEventCount := 0
 	bufferedEventCount := 0
@@ -776,6 +778,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 readLoop:
 	for {
 		markClientRequestCanceled()
+		waitingForCapacityTerminal := !capacityTerminalDeadline.IsZero()
+		if waitingForCapacityTerminal && !time.Now().Before(capacityTerminalDeadline) {
+			return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+		}
 		if !clientDisconnected && !firstOutputDeadline.IsZero() && !firstUsableOutputObserved && !time.Now().Before(firstOutputDeadline) {
 			return firstOutputExpired()
 		}
@@ -787,6 +793,9 @@ readLoop:
 			pendingJSONDocuments = pendingJSONDocuments[1:]
 		} else {
 			currentReadTimeout := readTimeout
+			if waitingForCapacityTerminal {
+				currentReadTimeout = min(currentReadTimeout, time.Until(capacityTerminalDeadline))
+			}
 			if !clientDisconnected && !firstOutputDeadline.IsZero() && !firstUsableOutputObserved {
 				if remaining := time.Until(firstOutputDeadline); remaining < currentReadTimeout {
 					currentReadTimeout = remaining
@@ -804,6 +813,9 @@ readLoop:
 				if remaining < currentReadTimeout {
 					currentReadTimeout = remaining
 				}
+			}
+			if waitingForCapacityTerminal && currentReadTimeout <= 0 {
+				return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
 			}
 			message, readErr = lease.ReadMessageWithContextTimeout(upstreamReadCtx, currentReadTimeout)
 			if readErr == nil {
@@ -825,12 +837,34 @@ readLoop:
 			readErr = context.Cause(upstreamReadCtx)
 			readUsedDetachedContext = true
 		}
+		if waitingForCapacityTerminal {
+			if drainOnClientCancel && clientDisconnected && !readUsedDetachedContext &&
+				errors.Is(readErr, context.Canceled) && clientRequestCanceled() {
+				continue readLoop
+			}
+			if readErr != nil || upstreamReadCtx.Err() != nil ||
+				!time.Now().Before(capacityTerminalDeadline) || !json.Valid(message) {
+				return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+			}
+			fields := gjson.GetManyBytes(message, "type", "response.id", "response_id")
+			if fields[0].String() != "response.failed" || fields[1].String() != responseID ||
+				(fields[2].Exists() && fields[2].String() != responseID) {
+				return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+			}
+			// Preserve the bare-error billing path unless the terminal confirms usage.
+			// In particular, a failed terminal without counters must not incur a
+			// fixed per-request charge merely because it followed a capacity error.
+			terminalUsage, hasUsage := extractOpenAIUsageFromJSONBytes(message)
+			if !hasUsage || !openAIUsageHasTokens(&terminalUsage) {
+				return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
+			}
+		}
 		if !clientDisconnected && !firstOutputDeadline.IsZero() && !firstUsableOutputObserved && !time.Now().Before(firstOutputDeadline) {
 			return firstOutputExpired()
 		}
 		if readErr == nil && !json.Valid(message) {
 			if observation != nil {
-				observation.observeWSFrame("")
+				observation.observeWSFrame("", false)
 				observation.wsFailureStage = "invalid_json"
 			}
 			eventType, _, _ := parseOpenAIWSEventEnvelope(message)
@@ -919,12 +953,12 @@ readLoop:
 				codexSawPossibleAcceptance = true
 			}
 			eventResponseID = responseField.Get("id").String()
+			if strings.HasPrefix(eventType, "response.") && eventResponseID != "" {
+				codexAcceptedResponse = true
+			}
 		}
 		if observation != nil {
-			observation.observeWSFrame(eventType)
-			if strings.HasPrefix(eventType, "response.") && eventResponseID != "" {
-				observation.wsAccepted = true
-			}
+			observation.observeWSFrame(eventType, strings.HasPrefix(eventType, "response.") && eventResponseID != "")
 		}
 		observeOpenAI429RecoveryOutput(ctx, account, message, eventType)
 		if eventType == "" {
@@ -1046,54 +1080,69 @@ readLoop:
 		}
 
 		if eventType == "error" {
+			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
+			hasTopLevelResponseRef := codexTurn && gjson.GetBytes(message, "response_id").String() != ""
 			if observation != nil {
 				observation.wsFailureStage = "upstream_error"
+				observation.observeWSError(message, errCodeRaw, errTypeRaw, errMsgRaw,
+					eventResponseID != "" || hasTopLevelResponseRef, codexSawPossibleAcceptance, wroteDownstream)
 			}
 			s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, responseHeaders, message)
-			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
 			s.persistOpenAIWSRateLimitSignal(ctx, account, responseHeaders, message, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
 			errMsg := strings.TrimSpace(errMsgRaw)
 			if errMsg == "" {
 				errMsg = "Upstream websocket error"
 			}
 			fallbackReason, canFallback := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
-			errCode, errType, errMessage := summarizeOpenAIWSErrorEventFieldsFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
-			logOpenAIWSModeInfo(
-				"error_event account_id=%d conn_id=%s idx=%d fallback_reason=%s can_fallback=%v err_code=%s err_type=%s err_message=%s",
-				account.ID,
-				connID,
-				eventCount,
-				truncateOpenAIWSLogValue(fallbackReason, openAIWSLogValueMaxLen),
-				canFallback,
-				errCode,
-				errType,
-				errMessage,
-			)
-			if !codexTurn && fallbackReason == "previous_response_not_found" {
+			if !codexTurn {
+				errCode, errType, errMessage := summarizeOpenAIWSErrorEventFieldsFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 				logOpenAIWSModeInfo(
-					"previous_response_not_found_diag account_id=%d account_type=%s conn_id=%s previous_response_id=%s previous_response_id_kind=%s response_id=%s event_idx=%d req_stream=%v store_disabled=%v conn_reused=%v session_hash=%s header_session_id=%s header_conversation_id=%s session_id_source=%s conversation_id_source=%s has_turn_state=%v turn_state_len=%d has_prompt_cache_key=%v err_code=%s err_type=%s err_message=%s",
+					"error_event account_id=%d conn_id=%s idx=%d fallback_reason=%s can_fallback=%v err_code=%s err_type=%s err_message=%s",
 					account.ID,
-					account.Type,
 					connID,
-					truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
-					normalizeOpenAIWSLogValue(previousResponseIDKind),
-					truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
 					eventCount,
-					reqStream,
-					storeDisabled,
-					lease.Reused(),
-					truncateOpenAIWSLogValue(sessionHash, 12),
-					openAIWSHeaderValueForLog(wsHeaders, "session_id"),
-					openAIWSHeaderValueForLog(wsHeaders, "conversation_id"),
-					normalizeOpenAIWSLogValue(sessionResolution.SessionSource),
-					normalizeOpenAIWSLogValue(sessionResolution.ConversationSource),
-					turnState != "",
-					len(turnState),
-					promptCacheKey != "",
+					truncateOpenAIWSLogValue(fallbackReason, openAIWSLogValueMaxLen),
+					canFallback,
 					errCode,
 					errType,
 					errMessage,
 				)
+				if fallbackReason == "previous_response_not_found" {
+					logOpenAIWSModeInfo(
+						"previous_response_not_found_diag account_id=%d account_type=%s conn_id=%s previous_response_id=%s previous_response_id_kind=%s response_id=%s event_idx=%d req_stream=%v store_disabled=%v conn_reused=%v session_hash=%s header_session_id=%s header_conversation_id=%s session_id_source=%s conversation_id_source=%s has_turn_state=%v turn_state_len=%d has_prompt_cache_key=%v err_code=%s err_type=%s err_message=%s",
+						account.ID,
+						account.Type,
+						connID,
+						truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
+						normalizeOpenAIWSLogValue(previousResponseIDKind),
+						truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+						eventCount,
+						reqStream,
+						storeDisabled,
+						lease.Reused(),
+						truncateOpenAIWSLogValue(sessionHash, 12),
+						openAIWSHeaderValueForLog(wsHeaders, "session_id"),
+						openAIWSHeaderValueForLog(wsHeaders, "conversation_id"),
+						normalizeOpenAIWSLogValue(sessionResolution.SessionSource),
+						normalizeOpenAIWSLogValue(sessionResolution.ConversationSource),
+						turnState != "",
+						len(turnState),
+						promptCacheKey != "",
+						errCode,
+						errType,
+						errMessage,
+					)
+				}
+			}
+			// A capacity error can precede the failed terminal that carries usage.
+			// Wait once on this lease and discard the connection after the turn.
+			if codexTurn && businessSent && !native && reqStream && codexAcceptedResponse &&
+				GetOpsCyberPolicy(c) == nil && isOpenAIUpstreamCapacityShedEvent(message) &&
+				(eventResponseID == "" || eventResponseID == responseID) &&
+				(!hasTopLevelResponseRef || gjson.GetBytes(message, "response_id").String() == responseID) {
+				setOpsUpstreamError(c, openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw), errMsg, "")
+				capacityTerminalDeadline = time.Now().Add(500 * time.Millisecond)
+				continue readLoop
 			}
 			// error 事件后连接不再可复用，避免回池后污染下一请求。
 			lease.MarkBroken()
@@ -1101,7 +1150,7 @@ readLoop:
 				status := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
 				sizeRejected := codexOAuthSizeRejection(errCodeRaw)
 				if sizeRejected || (status >= 400 && status < 500) {
-					if codexSawPossibleAcceptance || responseID != "" || gjson.GetBytes(message, "response_id").String() != "" || wroteDownstream {
+					if codexSawPossibleAcceptance || responseID != "" || hasTopLevelResponseRef || wroteDownstream {
 						return resultWithUsage(), ErrCodexUpstreamExecutionUncertain
 					}
 					resolved = true
@@ -1180,12 +1229,14 @@ readLoop:
 			if !clientDisconnected {
 				markOpenAIWSClientVisibleFailure(c, eventType, message)
 			}
-			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, responseHeaders, message)
+			if !waitingForCapacityTerminal {
+				upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, responseHeaders, message)
+			}
 			upstreamTerminalStatusCode = openAIWSTerminalHealthStatus(message)
 			// A terminal event must be the final JSON document in its WS message.
 			// Ignore any tail for the completed client turn, but never reuse the
 			// ambiguous upstream connection for another request.
-			cleanExit = len(pendingJSONDocuments) == 0
+			cleanExit = !waitingForCapacityTerminal && len(pendingJSONDocuments) == 0
 			break
 		}
 	}

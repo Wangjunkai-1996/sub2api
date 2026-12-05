@@ -151,7 +151,9 @@ func testCodexOAuthClientCancellationRealPool(t *testing.T, hardDeadline, loseLe
 			require.True(t, upstreamConn.isClosed())
 			require.False(t, upstreamConn.isLeased())
 			if hardDeadline {
-				require.ErrorIs(t, requestParent.Err(), context.DeadlineExceeded)
+				deadline, ok := requestParent.Deadline()
+				require.True(t, ok)
+				require.False(t, time.Now().Before(deadline))
 			}
 		case <-time.After(time.Second):
 			t.Fatal("upstream drain exceeded the request or egress lease lifetime")
@@ -174,6 +176,106 @@ func testCodexOAuthClientCancellationRealPool(t *testing.T, hardDeadline, loseLe
 	case <-ctx.Done():
 		t.Fatal("forwarding did not drain the terminal")
 	}
+}
+
+func TestCodexOAuthDispatch_AcceptedOverloadDrainsMatchingFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		terminal    string
+		matches     bool
+		sameMessage bool
+	}{
+		{name: "matching terminal", terminal: acceptedOverloadFailedFrame("resp_active", ""), matches: true},
+		{name: "matching terminal in the same message", terminal: acceptedOverloadFailedFrame("resp_active", ""), matches: true, sameMessage: true},
+		{name: "different terminal", terminal: acceptedOverloadFailedFrame("resp_other", "")},
+		{name: "conflicting terminal reference", terminal: acceptedOverloadFailedFrame("resp_active", "resp_other")},
+		{name: "terminal without reported usage", terminal: `{"type":"response.failed","response":{"id":"resp_active","status":"failed"}}`},
+		{name: "error without terminal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			ctx = context.WithValue(ctx, codexOAuthSettingKey{}, codexOAuthOn)
+			upstreamResult := make(chan error, 1)
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := coderws.Accept(w, r, nil)
+				if err != nil {
+					upstreamResult <- err
+					return
+				}
+				defer conn.CloseNow()
+				if _, _, err := conn.Read(ctx); err != nil {
+					upstreamResult <- err
+					return
+				}
+				frames := []string{
+					`{"type":"codex.rate_limits"}`,
+					`{"type":"response.created","response":{"id":"resp_active"}}`,
+					`{"type":"error","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`,
+				}
+				if tc.sameMessage {
+					frames[len(frames)-1] += tc.terminal
+				} else if tc.terminal != "" {
+					frames = append(frames, tc.terminal)
+				}
+				for _, frame := range frames {
+					if err := conn.Write(ctx, coderws.MessageText, []byte(frame)); err != nil {
+						upstreamResult <- err
+						return
+					}
+				}
+				// A replay or an attempt to reuse this lease must never arrive.
+				_, _, err = conn.Read(ctx)
+				upstreamResult <- err
+			}))
+			t.Cleanup(provider.Close)
+
+			cfg := newOpenAIWSV2TestConfig()
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 2
+			pool := newOpenAIWSConnPool(cfg)
+			t.Cleanup(pool.Close)
+			pool.setClientDialerForTest(codexDrainTestDialer{url: "ws" + strings.TrimPrefix(provider.URL, "http")})
+			httpUpstream := &httpUpstreamRecorder{}
+			svc := &OpenAIGatewayService{cfg: cfg, openaiWSPool: pool, toolCorrector: NewCodexToolCorrector(), cache: &stubGatewayCache{}, httpUpstream: httpUpstream}
+			account := &Account{ID: 99, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 1, Credentials: map[string]any{"access_token": "synthetic"}}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			c.Set(codexTurnKey, &codexTurn{scope: "synthetic"})
+			result, err := svc.Forward(ctx, c, account, []byte(`{"model":"gpt-5.5","stream":true,"input":"hello","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}]}`))
+			require.NotNil(t, result)
+			require.Empty(t, httpUpstream.requests)
+			require.NotContains(t, recorder.Body.String(), `"type":"error"`)
+			if tc.matches {
+				require.NoError(t, err)
+				require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
+				require.Equal(t, 3, result.Usage.InputTokens)
+				require.Equal(t, 2, result.Usage.OutputTokens)
+				require.Equal(t, 1, strings.Count(recorder.Body.String(), `"type":"response.failed"`))
+			} else {
+				require.ErrorIs(t, err, ErrCodexUpstreamExecutionUncertain)
+				require.Empty(t, result.UpstreamTerminalEvent)
+				require.Zero(t, result.Usage.InputTokens)
+				require.Empty(t, recorder.Body.String())
+			}
+			select {
+			case err := <-upstreamResult:
+				require.Error(t, err, "a second upstream create was dispatched")
+			case <-ctx.Done():
+				t.Fatal("the failed upstream connection was not closed")
+			}
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
+
+func acceptedOverloadFailedFrame(id, ref string) string {
+	frame := `{"type":"response.failed","response":{"id":"` + id + `","status":"failed","usage":{"input_tokens":3,"output_tokens":2},"error":{"code":"server_is_overloaded"}}`
+	if ref != "" {
+		frame += `,"response_id":"` + ref + `"`
+	}
+	return frame + "}"
 }
 
 func TestOpenAIWSConnReaderLoop_DrainOptInStillAbortsOnDeadline(t *testing.T) {
