@@ -383,6 +383,8 @@ func (s *OpenAIGatewayService) completeCodexOAuthTurn(ctx context.Context, c *gi
 		return err
 	}
 	rec := *t.receipt
+	egress := codexEgressForAccount(account)
+	rec.Egress = &egress
 	t.stampTurnState(&rec)
 	rec.History = codexClonePrefix(rec.History)
 	if err := rec.History.recordItems(output, true, rec.ClientHistory != nil); err != nil {
@@ -447,15 +449,9 @@ func (s *OpenAIGatewayService) completeCodexOAuthTurn(ctx context.Context, c *gi
 		t.socket.publish(id, &rec, ttl)
 	}
 	if t.owner != "" {
-		binding := ""
-		if account.SelectedEgress != nil {
-			binding = account.SelectedEgress.BindingID
-		} else if account.LegacyEgressAdmission != nil {
-			binding = account.LegacyEgressAdmission.BindingID
-		}
 		routeCtx, cancel := context.WithTimeout(ctx, openAIWSStateStoreRedisTimeout)
 		defer cancel()
-		s.bindOpenAIResponseRouting(routeCtx, c, account, id, binding, connID)
+		s.bindOpenAIResponseRouting(routeCtx, c, account, id, egress.Pool, connID)
 	}
 	if connID != "" {
 		if err := ctx.Err(); err != nil {

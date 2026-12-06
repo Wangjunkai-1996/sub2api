@@ -47,7 +47,27 @@ func rejectCodexContinuation(ctx context.Context, cause *CodexSessionError, reas
 	return cause
 }
 
+// Both fields come from the account actually admitted for the completed turn.
+// A non-nil empty value represents ordinary account-only routing. Older receipts
+// lack this field and use the original durable routing markers.
+type codexReceiptEgress struct {
+	Pool   string `json:"pool,omitempty"`
+	Legacy string `json:"legacy,omitempty"`
+}
+
+func codexEgressForAccount(a *Account) codexReceiptEgress {
+	if a.SelectedEgress != nil {
+		return codexReceiptEgress{Pool: a.SelectedEgress.BindingID}
+	}
+	if a.LegacyEgressAdmission != nil {
+		return codexReceiptEgress{Legacy: a.LegacyEgressAdmission.BindingID}
+	}
+	return codexReceiptEgress{}
+}
+
 type codexReceipt struct {
+	Egress         *codexReceiptEgress `json:"egress,omitempty"`
+	AccountType    string              `json:"account_type,omitempty"`
 	TurnStateProof string              `json:"turn_state_proof,omitempty"`
 	Owner          string              `json:"owner"`
 	Session        string              `json:"session,omitempty"`
@@ -88,6 +108,7 @@ func (s *codexClientSocket) publish(id string, receipt *codexReceipt, ttl time.D
 }
 
 type codexTurn struct {
+	apiKeyParent                                           *codexReceipt
 	inputBody                                              []byte
 	turnID, observedRoute, observedState, acceptedEcho     string
 	group                                                  int64
@@ -264,7 +285,15 @@ func (s *OpenAIGatewayService) BeginCodexOAuthTurn(ctx context.Context, c *gin.C
 		}
 		return nil
 	}
-	t.parent = node
+	switch node.AccountType {
+	case AccountTypeAPIKey:
+		t.apiKeyParent = node
+		return nil
+	case "", AccountTypeOAuth: // Original OAuth receipts omitted the account type.
+		t.parent = node
+	default:
+		return rejectCodexContinuation(ctx, errCodexHidden, "unsupported_parent_receipt")
+	}
 	if !CodexOAuthUpstreamEnabled(ctx) {
 		if CodexOAuthUpstreamSettingUnavailable(ctx) {
 			return errCodexState
@@ -276,6 +305,13 @@ func (s *OpenAIGatewayService) BeginCodexOAuthTurn(ctx context.Context, c *gin.C
 		t.scope = node.Session
 	}
 	return nil
+}
+
+// Shared API-key continuations keep the provider's raw routing ID. The
+// signed user's receipt authorizes only the API-key account that issued it.
+func OpenAIResponseParentAuthorized(c *gin.Context) bool {
+	t := currentCodexTurn(c)
+	return t != nil && (t.parent != nil || t.apiKeyParent != nil)
 }
 
 func CodexOAuthParentAuthorized(c *gin.Context) bool {
@@ -295,6 +331,16 @@ func (s *OpenAIGatewayService) CheckCodexOAuthSelected(ctx context.Context, c *g
 	if t == nil || account == nil {
 		return nil
 	}
+	if t.apiKeyParent != nil && (!account.IsOpenAIApiKey() || account.ID != t.apiKeyParent.Account) {
+		return errCodexExpired
+	}
+	parent := t.parent
+	if t.apiKeyParent != nil {
+		parent = t.apiKeyParent
+	}
+	if parent != nil && parent.Egress != nil && *parent.Egress != codexEgressForAccount(account) {
+		return rejectCodexContinuation(ctx, errCodexExpired, "parent_egress_changed")
+	}
 	eligible := account.IsOpenAIOAuth() && s.CodexOAuthUpstreamEligible(ctx, account)
 	t.isolate = account.IsOpenAIOAuth() && (eligible || t.registered || !t.direct)
 	if account.IsOpenAIOAuth() && !t.direct && !t.legacySocketParent && t.parent == nil && (t.previous != "" || t.unresolvedInput) {
@@ -307,8 +353,8 @@ func (s *OpenAIGatewayService) CheckCodexOAuthSelected(ctx context.Context, c *g
 	if t.legacySocketParent && eligible {
 		return errCodexExpired
 	}
-	if t.parent != nil && !eligible {
-		return errCodexExpired
+	if t.parent != nil && (!eligible || t.parent.Account != account.ID) {
+		return rejectCodexContinuation(ctx, errCodexExpired, "parent_account_ineligible")
 	}
 	if t.previous != "" && t.parent == nil && eligible {
 		return rejectCodexContinuation(ctx, errCodexHidden, "missing_parent_receipt")
@@ -332,6 +378,9 @@ func (s *OpenAIGatewayService) codexOAuthHTTPFallback(ctx context.Context, c *gi
 	}
 	ok, err := store.CodexHTTPFallback(ctx, "fallback:"+t.session, false, s.openAIWSSessionStickyTTL())
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return false, ctx.Err()
+		}
 		return false, errCodexState
 	}
 	return ok, nil
@@ -439,8 +488,51 @@ func (t *codexTurn) routingID(id string) string {
 // A legacy process sees neither an owner nor a raw account/egress binding for a
 // new parent. New processes derive this lookup key only after checking ownership.
 func CodexOAuthRoutingParent(c *gin.Context, id string) string {
-	if t := currentCodexTurn(c); t != nil && t.parent != nil && t.previous == id && id != "" {
-		return t.routingID(id)
+	if parent, ok := verifiedCodexRoutingParent(c, id); ok {
+		return parent.id
 	}
 	return id
+}
+
+type codexRoutingParentKey struct{}
+
+type codexRoutingParent struct {
+	id      string
+	account int64
+	group   int64
+	apiKey  bool
+	egress  *codexReceiptEgress
+}
+
+func verifiedCodexRoutingParent(c *gin.Context, id string) (codexRoutingParent, bool) {
+	t := currentCodexTurn(c)
+	if t == nil || id == "" || t.previous != id {
+		return codexRoutingParent{}, false
+	}
+	if t.parent != nil {
+		return codexRoutingParent{id: t.routingID(id), account: t.parent.Account, group: t.group, egress: t.parent.Egress}, true
+	}
+	if t.apiKeyParent != nil {
+		return codexRoutingParent{id: id, account: t.apiKeyParent.Account, group: t.group, egress: t.apiKeyParent.Egress, apiKey: true}, true
+	}
+	return codexRoutingParent{}, false
+}
+
+// receiptRoute supplies the account and egress recorded together by the
+// existing receipt CAS. Sticky caches may be absent on a different replica.
+func receiptRoute(ctx context.Context, groupID int64, id string) (codexRoutingParent, bool) {
+	if ctx == nil {
+		return codexRoutingParent{}, false
+	}
+	p, ok := ctx.Value(codexRoutingParentKey{}).(codexRoutingParent)
+	return p, ok && p.id == id && p.group == groupID && p.egress != nil
+}
+
+// CodexOAuthSelectionParent carries the verified receipt to account selection.
+// The raw response ID by itself conveys no authority to use the OAuth route.
+func CodexOAuthSelectionParent(ctx context.Context, c *gin.Context, id string) (context.Context, string) {
+	if parent, ok := verifiedCodexRoutingParent(c, id); ok {
+		return context.WithValue(ctx, codexRoutingParentKey{}, parent), parent.id
+	}
+	return ctx, id
 }

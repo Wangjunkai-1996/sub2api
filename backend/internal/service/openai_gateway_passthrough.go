@@ -2742,6 +2742,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				return resultWithUsage(), newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
 			}
+			if !suppressCurrentEvent && !sawFailedEvent {
+				s.recordSharedAPIKeyCompletion(ctx, c, account, eventType, dataBytes)
+			}
 			if firstTokenMs == nil && openAIStreamDataStartsTTFT(trimmedData, eventType, forceFlushFailedEvent, ttftMode) {
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
@@ -2971,9 +2974,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		s.noteStagedOpenAICodexTurnStateCommitted(c, account, c.Writer.Header())
 	}
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		c.Data(resp.StatusCode, contentType, body)
-	}
+	s.writeOpenAIFinalResponse(ctx, c, account, resp.StatusCode, contentType, body, "json", body, false)
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
 		usage:            usage,
@@ -3056,12 +3057,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		s.noteStagedOpenAICodexTurnStateCommitted(c, account, c.Writer.Header())
 	}
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data
-		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
-		c.Writer.Header().Set("Content-Type", contentType)
-		c.Data(resp.StatusCode, contentType, body)
-	}
+	s.writeOpenAIFinalResponse(c.Request.Context(), c, account, resp.StatusCode, contentType, body, terminalType, terminalPayload, true)
 
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,

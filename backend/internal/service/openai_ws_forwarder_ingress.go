@@ -513,6 +513,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		defer cancel()
 		message = restoreCodexToolNamesFromContext(c, message)
 		message = rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), message)
+		if account.IsOpenAIApiKey() && currentCodexTurn(c).signedSharedRelay() {
+			s.recordSharedAPIKeyCompletion(ctx, c, account, gjson.GetBytes(message, "type").String(), message)
+		}
 		return clientConn.Write(writeCtx, coderws.MessageText, message)
 	}
 

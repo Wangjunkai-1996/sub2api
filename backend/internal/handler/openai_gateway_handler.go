@@ -554,7 +554,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if apiKey.GroupID != nil {
 			groupID = *apiKey.GroupID
 		}
-		if !service.CodexOAuthParentAuthorized(c) {
+		if !service.OpenAIResponseParentAuthorized(c) {
 			owned, ownershipErr := h.gatewayService.ValidateOpenAIHTTPResponseOwner(
 				c.Request.Context(),
 				groupID,
@@ -736,10 +736,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+		selectionCtx, parent := service.CodexOAuthSelectionParent(c.Request.Context(), c, previousResponseID)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
+			selectionCtx,
 			apiKey.GroupID,
-			service.CodexOAuthRoutingParent(c, previousResponseID),
+			parent,
 			sessionHash,
 			forwardModel,
 			failedAccountIDs,
@@ -2983,7 +2984,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	var lastCompleted atomic.Pointer[string]
 	openAIIngress := openAICompatibleRequestPlatform(ctx, apiKey) == service.PlatformOpenAI
 	validateLegacyParent := func(id string) error {
-		if !openAIIngress || id == "" || service.CodexOAuthParentAuthorized(c) {
+		if !openAIIngress || id == "" || service.OpenAIResponseParentAuthorized(c) {
 			return nil
 		}
 		if last := lastCompleted.Load(); last != nil && *last == id {
@@ -3016,7 +3017,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	firstMessageToolCoverage := service.AnalyzeToolCallOutputContextCoverageBytes(firstMessage)
-	previousResponseCanMove := !firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs
+	previousResponseCanMove := !service.OpenAIResponseParentAuthorized(c) && (!firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs)
 	reqLog = reqLog.With(
 		zap.Bool("ws_ingress", true),
 		zap.String("session_initial_model", reqModel),
@@ -3267,10 +3268,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+		selectionCtx, parent := service.CodexOAuthSelectionParent(ctx, c, previousResponseID)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			ctx,
+			selectionCtx,
 			apiKey.GroupID,
-			service.CodexOAuthRoutingParent(c, previousResponseID),
+			parent,
 			sessionHash,
 			wsForwardModel,
 			failedAccountIDs,

@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/alicebob/miniredis/v2"
 	coderws "github.com/coder/websocket"
@@ -350,7 +352,7 @@ func TestCodexOAuthResponsesToolResultAcrossInstances(t *testing.T) {
 	t.Cleanup(func() { http.DefaultClient = saved })
 	cache := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	t.Cleanup(func() { _ = cache.Close() })
-	account := service.Account{ID: 91, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Concurrency: 1, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "test", "chatgpt_account_id": "example"}}
+	account := service.Account{ID: 91, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Concurrency: 1, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "test", "chatgpt_account_id": "example"}, Extra: map[string]any{"openai_oauth_responses_websockets_v2_mode": service.OpenAIWSIngressModeOff}}
 	instance := func() *gin.Engine {
 		t.Helper()
 		_, router := continuationTestGatewayWithAccounts(t, &openAIWSUsageHandlerAccountRepoStub{account: account}, &codexRouteHTTP{}, cache, &codexRouteSettings{}, func(cfg *config.Config, _ *gin.Engine) { cfg.Gateway.NewAPIAttribution.DirectGroupIDs = []int64{42} })
@@ -405,4 +407,119 @@ func TestCodexOAuthResponsesToolResultAcrossInstances(t *testing.T) {
 	require.Equal(t, callID, cold.Get("input.2.call_id").String())
 	require.Equal(t, callID, cold.Get("input.3.call_id").String())
 	require.Equal(t, "resp_tools_3", gjson.GetBytes(resp.Body.Bytes(), "id").String())
+}
+
+// A shared relay can also select an ordinary API-key account for Responses.
+func TestCodexOAuthSharedRelayAPIKeyContinuation(t *testing.T) {
+	cache := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = cache.Close() })
+	account := service.Account{ID: 83, Concurrency: 1, Status: service.StatusActive, Schedulable: true, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "test", "base_url": "https://api.example.test"}, Extra: map[string]any{"openai_passthrough": true}}
+	releaseTerminal := make(chan struct{})
+	var releaseOnce sync.Once
+	endTurn := func() { releaseOnce.Do(func() { close(releaseTerminal) }) }
+	wsUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_, body, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if gjson.GetBytes(body, "input").String() == "fail" {
+			_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.failed","response":{"id":"resp_ws_failed","status":"failed","error":{"code":"invalid_request_error","message":"fixture"}}}`))
+			return
+		}
+		if err := conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_ws_ok","status":"in_progress"}}`)); err != nil {
+			return
+		}
+		select {
+		case <-releaseTerminal:
+		case <-r.Context().Done():
+			return
+		}
+		_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_ws_ok","status":"completed","error":null,"output":[],"usage":{"input_tokens":2,"output_tokens":1}}}`))
+	}))
+	t.Cleanup(wsUp.Close)
+	t.Cleanup(endTurn)
+	account.Credentials["base_url"] = wsUp.URL
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = service.OpenAIWSIngressModePassthrough
+	account.Extra["openai_apikey_responses_websockets_v2_enabled"] = true
+	upstream := &codexRouteHTTP{}
+	const origin = "https://sub.example"
+	settings := &codexRouteSettings{}
+	instance := func() *gin.Engine {
+		_, router := continuationTestGatewayWithAccounts(t, &openAIWSUsageHandlerAccountRepoStub{account: account}, upstream, cache, settings, func(cfg *config.Config, mux *gin.Engine) {
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+			mux.Use(func(c *gin.Context) {
+				if c.Request.Method == http.MethodGet {
+					ctx := context.WithValue(c.Request.Context(), ctxkey.NewAPIUserID, int64(53))
+					c.Request = c.Request.WithContext(context.WithValue(ctx, ctxkey.NewAPIOrigin, origin))
+				}
+				c.Next()
+			})
+			cfg.Gateway.NewAPIAttribution.SharedRelays = []config.NewAPISharedRelay{{Namespace: "main", Origin: origin, UserID: 1, APIKeyIDs: []int64{101}}}
+		})
+		return router
+	}
+	post := func(router *gin.Engine, uid int64, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		ctx := context.WithValue(req.Context(), ctxkey.NewAPIUserID, uid)
+		req = req.WithContext(context.WithValue(ctx, ctxkey.NewAPIOrigin, origin))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	first := post(instance(), 53, `{"model":"gpt-6.2-sol","input":"first"}`)
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	id := gjson.GetBytes(first.Body.Bytes(), "id").String()
+	require.NotEmpty(t, id)
+	child := fmt.Sprintf(`{"model":"gpt-6.2-sol","previous_response_id":%q,"input":"continue"}`, id)
+	next := instance()
+	// Switching the OAuth transport off cannot disable ordinary API-key continuation.
+	settings.disabled.Store(true)
+	require.Equal(t, http.StatusBadRequest, post(next, 54, child).Code)
+	require.EqualValues(t, 1, upstream.calls.Load())
+	second := post(next, 53, child)
+	require.Equal(t, http.StatusOK, second.Code, second.Body.String())
+	require.EqualValues(t, 2, upstream.calls.Load())
+
+	// WS passthrough must publish the same proof before the successful terminal
+	// is visible. An in-progress or failed create grants no HTTP continuation.
+	host := httptest.NewServer(instance())
+	t.Cleanup(host.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	dial := func(input string) *coderws.Conn {
+		conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(host.URL, "http")+"/v1/responses", nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.CloseNow() })
+		require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-6.2-sol","input":%q}`, input))))
+		return conn
+	}
+	childOf := func(id string) string {
+		return fmt.Sprintf(`{"model":"gpt-6.2-sol","previous_response_id":%q,"input":"continue"}`, id)
+	}
+	conn := dial("start")
+	_, frame, err := conn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.created", gjson.GetBytes(frame, "type").String())
+	require.Equal(t, http.StatusBadRequest, post(next, 53, childOf("resp_ws_ok")).Code)
+	endTurn()
+	_, frame, err = conn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(frame, "type").String())
+	require.Equal(t, http.StatusBadRequest, post(next, 54, childOf("resp_ws_ok")).Code)
+	wsChild := post(next, 53, childOf("resp_ws_ok"))
+	require.Equal(t, http.StatusOK, wsChild.Code, wsChild.Body.String())
+	failed := dial("fail")
+	_, frame, err = failed.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.failed", gjson.GetBytes(frame, "type").String())
+	require.Equal(t, http.StatusBadRequest, post(next, 53, childOf("resp_ws_failed")).Code)
+	require.EqualValues(t, 3, upstream.calls.Load())
 }

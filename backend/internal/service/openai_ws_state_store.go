@@ -558,6 +558,9 @@ func getOpenAIWSResponseEgressWithError(
 	groupID int64,
 	responseID string,
 ) (string, bool, error) {
+	if p, ok := receiptRoute(ctx, groupID, responseID); ok {
+		return p.egress.Pool, p.egress.Pool != "", nil
+	}
 	if typed, ok := store.(openAIWSStrictContinuationStateStore); ok {
 		return typed.GetResponseEgressWithError(ctx, groupID, responseID)
 	}
@@ -571,6 +574,9 @@ func getOpenAIWSResponseAccountWithError(
 	groupID int64,
 	responseID string,
 ) (int64, bool, error) {
+	if p, ok := receiptRoute(ctx, groupID, responseID); ok {
+		return p.account, true, nil
+	}
 	if typed, ok := store.(openAIWSStrictContinuationStateStore); ok {
 		return typed.GetResponseAccountWithError(ctx, groupID, responseID)
 	}

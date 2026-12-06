@@ -983,6 +983,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				streamEarlyErr = markPreOutputFailoverSafe(newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID))
 				return
 			}
+			if !suppressCurrentEvent && !sawFailedEvent {
+				s.recordSharedAPIKeyCompletion(ctx, c, account, eventType, dataBytes)
+			}
 			if oversizedFirstSemanticLine {
 				// The complete data line has already been parsed as non-replayable.
 				// Commit only the bounded preamble, then stream this large semantic line
@@ -1781,6 +1784,19 @@ func mergeHostedImageGenToolUsage(imageGen gjson.Result, usage *OpenAIUsage) {
 	}
 }
 
+// A buffered SSE response has been converted to JSON and needs its content
+// type replaced. Plain JSON preserves the response headers used by its caller.
+func (s *OpenAIGatewayService) writeOpenAIFinalResponse(ctx context.Context, c *gin.Context, account *Account, status int, contentType string, body []byte, terminal string, terminalPayload []byte, convertedSSE bool) {
+	s.recordSharedAPIKeyCompletion(ctx, c, account, terminal, terminalPayload)
+	if writeOpenAICompactSSEBridge(c, status, body) {
+		return
+	}
+	if convertedSSE {
+		c.Writer.Header().Set("Content-Type", contentType)
+	}
+	c.Data(status, contentType, body)
+}
+
 func extractOpenAIResponseIDFromJSONBytes(body []byte) string {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return ""
@@ -1876,8 +1892,10 @@ func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *g
 	s.bindOpenAIResponseRouting(bindCtx, c, account, responseID, bindingID, "")
 	// Shared-channel users have separate ownership even when their Sub2 key is identical.
 	// Older processes must never receive a broader legacy owner for this response.
-	if turn := currentCodexTurn(c); turn != nil && account.IsOpenAIOAuth() && (turn.receipt != nil || turn.registered || !turn.direct) {
-		return
+	if turn := currentCodexTurn(c); turn != nil {
+		if (account.IsOpenAIApiKey() && turn.registered) || (account.IsOpenAIOAuth() && (turn.receipt != nil || turn.registered || !turn.direct)) {
+			return
+		}
 	}
 	if rawOwner, ok := c.Get(openAIHTTPResponseOwnerContextKey); ok {
 		if owner, ok := rawOwner.(openAIHTTPResponseOwner); ok && owner.userID > 0 && owner.apiKeyID > 0 {
@@ -2117,9 +2135,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponseWithGuard(ctx context.C
 	responseID := strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(body))
 	s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		c.Data(resp.StatusCode, contentType, body)
-	}
+	s.writeOpenAIFinalResponse(ctx, c, account, resp.StatusCode, contentType, body, "json", body, false)
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
@@ -2268,12 +2284,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	}
 	responseID := strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(body))
 	s.bindHTTPResponseAccount(c.Request.Context(), c, account, responseID)
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data
-		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
-		c.Writer.Header().Set("Content-Type", contentType)
-		c.Data(resp.StatusCode, contentType, body)
-	}
+	s.writeOpenAIFinalResponse(c.Request.Context(), c, account, resp.StatusCode, contentType, body, terminalType, terminalPayload, true)
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,

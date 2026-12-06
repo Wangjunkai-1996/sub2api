@@ -612,6 +612,11 @@ func (s *OpenAIGatewayService) selectAccountByPreviousResponseIDForCapabilityWit
 	if responseID == "" {
 		return nil, nil
 	}
+	// A verified parent must stay on the account that served the first turn.
+	// A partial or expired routing write cannot turn it into a fresh selection.
+	if parent, ok := ctx.Value(codexRoutingParentKey{}).(codexRoutingParent); ok && parent.id == responseID && parent.account > 0 {
+		requireAccountContinuation = true
+	}
 	groupIDValue := derefGroupID(groupID)
 	store := s.getOpenAIWSStateStore()
 	if store == nil {
@@ -836,7 +841,13 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
 	}
 
-	accountID, err := store.GetResponseAccount(ctx, derefGroupID(groupID), responseID)
+	var accountID int64
+	var err error
+	if parent, ok := receiptRoute(ctx, derefGroupID(groupID), responseID); ok {
+		accountID = parent.account
+	} else {
+		accountID, err = store.GetResponseAccount(ctx, derefGroupID(groupID), responseID)
+	}
 	if err != nil || accountID <= 0 {
 		return 0, nil, "", nil
 	}
@@ -851,11 +862,17 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 		clearRoutingFence()
 		return 0, nil, "", nil
 	}
-	// OAuth/SetupToken continuation state lives on the WSv2 session and cannot
-	// survive an HTTP fallback. Official API-key Responses HTTP requests are
-	// different: previous_response_id is supported by the provider and scoped to
-	// the selected key/project, so the response-id binding must retain that key.
-	if !account.IsOpenAIApiKey() && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
+	// A receipt binds its owner's response to the account that served the turn.
+	// Legacy OAuth continuations still require their original WS transport.
+	if parent, ok := ctx.Value(codexRoutingParentKey{}).(codexRoutingParent); ok {
+		eligible := account.IsOpenAIApiKey()
+		if !parent.apiKey {
+			eligible = s.CodexOAuthUpstreamEligible(ctx, account)
+		}
+		if parent.id != responseID || parent.account != account.ID || !eligible {
+			return 0, nil, "", nil
+		}
+	} else if !account.IsOpenAIApiKey() && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
 		return 0, nil, "", nil
 	}
 	if shouldClearStickySession(account, requestedModel) || !account.IsOpenAI() || !account.IsSchedulable() {

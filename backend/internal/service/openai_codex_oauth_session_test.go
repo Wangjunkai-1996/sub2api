@@ -320,6 +320,11 @@ func TestCodexOAuthUnavailableStateStandaloneDelivery(t *testing.T) {
 	require.NoError(t, s.BeginCodexOAuthTurn(ctx, c, key, key.UserID, body, false))
 	_, err = s.codexOAuthHTTPFallback(ctx, c, account)
 	require.ErrorIs(t, err, errCodexState)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	cache.readErr = context.Canceled
+	_, err = s.codexOAuthHTTPFallback(canceled, c, account)
+	require.ErrorIs(t, err, context.Canceled)
 	settingsUnavailable := context.WithValue(ctx, codexOAuthSettingKey{}, codexOAuthUnavailable)
 	require.NoError(t, s.BeginCodexOAuthTurn(settingsUnavailable, c, key, key.UserID, body, false))
 	require.NoError(t, s.CheckCodexOAuthSelected(settingsUnavailable, c, account))
@@ -380,4 +385,19 @@ func TestCodexOAuthOutputItemPrefixMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexOAuthUnsignedSharedAPIKeyResponseHasNoOwner(t *testing.T) {
+	s, key, _ := newCodexSessionTest()
+	c := codexTestRequest(0, "window")
+	ctx := c.Request.Context()
+	c.Set("api_key", key)
+	SetOpenAIHTTPResponseOwner(c, key.UserID, key.ID)
+	require.NoError(t, s.BeginCodexOAuthTurn(ctx, c, key, key.UserID, []byte(`{"input":"first"}`), false))
+	account := &Account{ID: 31, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	s.bindHTTPResponseAccount(ctx, c, account, "resp_unsigned")
+	owned, err := s.ValidateOpenAIHTTPResponseOwner(ctx, *key.GroupID, "resp_unsigned", key.UserID, key.ID)
+	require.NoError(t, err)
+	require.False(t, owned)
+	require.Empty(t, s.cache.(*codexSessionTestCache).state)
 }
