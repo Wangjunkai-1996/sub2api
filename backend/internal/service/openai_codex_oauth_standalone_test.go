@@ -26,7 +26,7 @@ func TestCodexOAuthStandaloneHistory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"input":[%s]}`, tc.item))
-			require.Equal(t, !tc.standalone, codexInputNeedsPriorState(body))
+			require.Equal(t, !tc.standalone, codexInputDependency(body) != "")
 			items, _, err := openAIWSExtractNormalizedInputSequence(body)
 			require.NoError(t, err)
 			var prefix codexPrefix

@@ -61,11 +61,23 @@ func (l codexRouteLoopback) RoundTrip(req *http.Request) (*http.Response, error)
 
 type codexRouteHTTP struct {
 	service.HTTPUpstream
-	calls atomic.Int32
+	calls    atomic.Int32
+	requests chan []byte
 }
 
-func (u *codexRouteHTTP) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+func (u *codexRouteHTTP) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.calls.Add(1)
+	if u.requests != nil {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case u.requests <- body:
+		default:
+			return nil, fmt.Errorf("unexpected extra business dispatch")
+		}
+	}
 	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + `{"type":"response.completed","response":{"id":"resp_http","model":"gpt-5.1","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"))}, nil
 }
 
@@ -407,6 +419,59 @@ func TestCodexOAuthResponsesToolResultAcrossInstances(t *testing.T) {
 	require.Equal(t, callID, cold.Get("input.2.call_id").String())
 	require.Equal(t, callID, cold.Get("input.3.call_id").String())
 	require.Equal(t, "resp_tools_3", gjson.GetBytes(resp.Body.Bytes(), "id").String())
+}
+
+func TestCodexOAuthDisabledPreservesInlineShellContinuation(t *testing.T) {
+	cache := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = cache.Close() })
+	settings := &codexRouteSettings{}
+	settings.disabled.Store(true)
+	account := service.Account{
+		ID: 91, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Concurrency: 1,
+		Status: service.StatusActive, Schedulable: true,
+		Credentials: map[string]any{"access_token": "fixture", "chatgpt_account_id": "example"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": service.OpenAIWSIngressModeOff},
+	}
+	upstream := &codexRouteHTTP{requests: make(chan []byte, 2)}
+	_, router := continuationTestGatewayWithSettings(t, account, upstream, cache, settings)
+	const ordinary = `{"type":"function_call","call_id":"call_fixture","name":"read_local","arguments":"{}"}`
+	const ordinaryOutput = `{"type":"function_call_output","call_id":"call_fixture","output":"fixture"}`
+	const localShell = `{"type":"local_shell_call","id":"call_shell","call_id":null,"status":"completed","action":{"type":"exec","command":["true"]}}`
+	const shellOutput = `{"type":"function_call_output","call_id":"call_shell","output":"shell fixture"}`
+	for _, tc := range []struct {
+		name, input string
+		success     bool
+	}{
+		{"inline legacy shell", ordinary + "," + ordinaryOutput + "," + localShell + "," + shellOutput, true},
+		{"unknown item reference", `{"type":"item_reference","id":"item_unknown"}`, false},
+		{"unmatched result", ordinary + "," + shellOutput, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := upstream.calls.Load()
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-sol","input":[`+tc.input+`]}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if !tc.success {
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "require their matching conversation history")
+				require.Equal(t, start, upstream.calls.Load())
+				require.Empty(t, upstream.requests)
+				return
+			}
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, start+1, upstream.calls.Load())
+			require.Len(t, upstream.requests, 1)
+			body := <-upstream.requests
+			items := gjson.GetBytes(body, "input").Array()
+			require.Len(t, items, 4)
+			require.Equal(t, "local_shell_call", items[2].Get("type").String())
+			require.Equal(t, "function_call_output", items[3].Get("type").String())
+			require.NotEmpty(t, items[2].Get("call_id").String())
+			require.Equal(t, items[2].Get("call_id").String(), items[3].Get("call_id").String())
+			require.Equal(t, "shell fixture", items[3].Get("output").String())
+		})
+	}
 }
 
 type legacyAPIKeyToolUpstream struct {

@@ -35,9 +35,10 @@ type CodexSessionError struct {
 func (e *CodexSessionError) Error() string { return e.Message }
 
 var (
-	errCodexState   = &CodexSessionError{http.StatusServiceUnavailable, "session_state_unavailable", "Conversation session state is temporarily unavailable"}
-	errCodexHidden  = &CodexSessionError{http.StatusBadRequest, "invalid_request_error", "previous_response_id is not available for this user"}
-	errCodexExpired = &CodexSessionError{http.StatusConflict, "conversation_session_expired", OpenAIConversationSessionExpiredClientMessage}
+	errCodexState           = &CodexSessionError{http.StatusServiceUnavailable, "session_state_unavailable", "Conversation session state is temporarily unavailable"}
+	errCodexHidden          = &CodexSessionError{http.StatusBadRequest, "invalid_request_error", "previous_response_id is not available for this user"}
+	errCodexUnresolvedInput = &CodexSessionError{http.StatusBadRequest, "invalid_request_error", "Tool results and item references require their matching conversation history."}
+	errCodexExpired         = &CodexSessionError{http.StatusConflict, "conversation_session_expired", OpenAIConversationSessionExpiredClientMessage}
 )
 
 // Keep the public continuation error stable and record only the rejecting branch.
@@ -108,19 +109,20 @@ func (s *codexClientSocket) publish(id string, receipt *codexReceipt, ttl time.D
 }
 
 type codexTurn struct {
-	ownershipOnly                                          bool
-	inputBody                                              []byte
-	turnID, observedRoute, observedState, acceptedEcho     string
-	group                                                  int64
-	owner                                                  string
-	direct, registered, isolate                            bool
-	unresolvedInput, legacySocketParent, recordedToolCalls bool
-	session, scope, previous, head                         string
-	socket                                                 *codexClientSocket
-	physical                                               *openAIWSConn
-	parent                                                 *codexReceipt
-	receipt                                                *codexReceipt
-	httpFallback                                           bool
+	ownershipOnly                                      bool
+	inputBody                                          []byte
+	turnID, observedRoute, observedState, acceptedEcho string
+	group                                              int64
+	owner                                              string
+	direct, registered, isolate                        bool
+	inputDependency                                    string
+	legacySocketParent, recordedToolCalls              bool
+	session, scope, previous, head                     string
+	socket                                             *codexClientSocket
+	physical                                           *openAIWSConn
+	parent                                             *codexReceipt
+	receipt                                            *codexReceipt
+	httpFallback                                       bool
 }
 
 func (t *codexTurn) signedSharedRelay() bool {
@@ -262,7 +264,7 @@ func (s *OpenAIGatewayService) beginCodexOAuthTurn(ctx context.Context, c *gin.C
 		t.scope = codexDigest("private", nonce, lane)
 	}
 	t.previous = strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
-	t.unresolvedInput = codexInputNeedsPriorState(body)
+	t.inputDependency = codexInputDependency(body)
 	// OAuth wire normalization later strips this field. Remember the presence
 	// of a tool observation so implicit shortening still sees the raw input.
 	input := parseRawJSONView(body).Get("input")
@@ -337,12 +339,13 @@ func (s *OpenAIGatewayService) CheckCodexOAuthSelected(ctx context.Context, c *g
 	}
 	eligible := account.IsOpenAIOAuth() && s.CodexOAuthUpstreamEligible(ctx, account)
 	t.isolate = account.IsOpenAIOAuth() && (eligible || t.registered || !t.direct)
-	if account.IsOpenAIOAuth() && !t.direct && !t.legacySocketParent && t.parent == nil && (t.previous != "" || t.unresolvedInput) {
-		reason := "unowned_input_dependency"
+	if account.IsOpenAIOAuth() && !t.direct && !t.legacySocketParent && t.parent == nil {
 		if t.previous != "" {
-			reason = "missing_parent_receipt"
+			return rejectCodexContinuation(ctx, errCodexHidden, "missing_parent_receipt")
 		}
-		return rejectCodexContinuation(ctx, errCodexHidden, reason)
+		if t.inputDependency != "" {
+			return rejectCodexContinuation(ctx, errCodexUnresolvedInput, t.inputDependency)
+		}
 	}
 	if t.legacySocketParent && eligible {
 		return errCodexExpired
@@ -442,31 +445,33 @@ func (s *OpenAIGatewayService) TrackLegacyCodexSocketCompletion(c *gin.Context, 
 	t.socket.publish(result.ResponseID, nil, s.openAIWSResponseStickyTTL())
 }
 
-func codexInputNeedsPriorState(body []byte) bool {
+func codexInputDependency(body []byte) string {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
-		return false
+		return ""
 	}
 	calls := map[string]bool{}
-	unresolved := false
+	reason := ""
 	input.ForEach(func(_, item gjson.Result) bool {
 		typ, id := item.Get("type").String(), item.Get("call_id").String()
 		switch {
 		case typ == "item_reference":
-			unresolved = true
+			reason = "unowned_item_reference"
 		case isCodexToolCallOutputItemType(typ) && !isCodexStandaloneToolOutput(typ, item):
-			if id == "" || !calls[id] {
-				unresolved = true
+			if id == "" {
+				reason = "tool_output_missing_call_id"
+			} else if !calls[id] {
+				reason = "tool_output_without_matching_call"
 			}
 			delete(calls, id)
 		case isCodexToolCallContextItemType(typ):
-			if id != "" {
+			if id := codexReplayCallID(typ, item); id != "" {
 				calls[id] = true
 			}
 		}
-		return !unresolved
+		return reason == ""
 	})
-	return unresolved
+	return reason
 }
 
 func (t *codexTurn) routingID(id string) string {

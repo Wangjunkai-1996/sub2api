@@ -131,6 +131,15 @@ func (p *codexPrefix) appendItems(items []json.RawMessage, live bool) error {
 	return p.recordItems(items, live, false)
 }
 
+// Legacy local shell calls can identify the call by item ID when call_id is null.
+func codexReplayCallID(typ string, item gjson.Result) string {
+	call := item.Get("call_id")
+	if typ == "local_shell_call" && call.Type == gjson.Null {
+		return item.Get("id").Str
+	}
+	return call.String()
+}
+
 func (p *codexPrefix) recordItems(items []json.RawMessage, live, projectOutput bool) error {
 	// Calls beyond the receipt limit can still pair with an output in this batch.
 	// Only the bounded receipt carries dependencies into a later turn.
@@ -151,6 +160,7 @@ func (p *codexPrefix) recordItems(items []json.RawMessage, live, projectOutput b
 			delete(p.Calls, key)
 			delete(overflowCalls, call)
 		case isCodexToolCallContextItemType(typ):
+			call = codexReplayCallID(typ, v)
 			if !p.remember(call, true) && call != "" {
 				overflowCalls[call] = true
 			}
@@ -350,7 +360,7 @@ func (s *OpenAIGatewayService) prepareCodexOAuthTurn(ctx context.Context, c *gin
 		return nil, errCodexHidden
 	}
 	usingLiveParent := live && gjson.GetBytes(body, "previous_response_id").String() != ""
-	if !usingLiveParent && t.unresolvedInput {
+	if !usingLiveParent && t.inputDependency != "" {
 		return nil, rejectCodexContinuation(ctx, errCodexExpired, "cold_input_dependency")
 	}
 	if err = rec.History.appendItems(items, usingLiveParent); err != nil {
