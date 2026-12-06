@@ -109,6 +109,7 @@ func (s *codexClientSocket) publish(id string, receipt *codexReceipt, ttl time.D
 
 type codexTurn struct {
 	apiKeyParent                                           *codexReceipt
+	ownershipOnly                                          bool
 	inputBody                                              []byte
 	turnID, observedRoute, observedState, acceptedEcho     string
 	group                                                  int64
@@ -214,6 +215,16 @@ func (s *OpenAIGatewayService) readCodexReceipt(ctx context.Context, t *codexTur
 // BeginCodexOAuthTurn resolves the caller before any account or physical socket is
 // selected. Legacy responses with no new receipt retain their old account-type gates.
 func (s *OpenAIGatewayService) BeginCodexOAuthTurn(ctx context.Context, c *gin.Context, key *APIKey, userID int64, body []byte, inboundWS bool) error {
+	return s.beginCodexOAuthTurn(ctx, c, key, userID, body, inboundWS, false)
+}
+
+// BeginSharedResponsesOwnership applies the same receipt checks to alternate
+// Responses paths, while their existing transport policy remains in effect.
+func (s *OpenAIGatewayService) BeginSharedResponsesOwnership(ctx context.Context, c *gin.Context, key *APIKey, userID int64, body []byte) error {
+	return s.beginCodexOAuthTurn(ctx, c, key, userID, body, false, true)
+}
+
+func (s *OpenAIGatewayService) beginCodexOAuthTurn(ctx context.Context, c *gin.Context, key *APIKey, userID int64, body []byte, inboundWS, ownershipOnly bool) error {
 	if c == nil || key == nil {
 		return errCodexHidden
 	}
@@ -222,6 +233,10 @@ func (s *OpenAIGatewayService) BeginCodexOAuthTurn(ctx context.Context, c *gin.C
 		t.group = *key.GroupID
 	}
 	t.owner, t.direct, t.registered = s.codexPrincipal(ctx, key, userID, t.group)
+	if ownershipOnly && !t.registered {
+		return nil
+	}
+	t.ownershipOnly = ownershipOnly
 	t.turnID = codexLogicalTurnID(c, body, inboundWS && currentCodexTurn(c) != nil)
 	nonce := uuid.NewString()
 	if inboundWS {
@@ -341,6 +356,9 @@ func (s *OpenAIGatewayService) CheckCodexOAuthSelected(ctx context.Context, c *g
 	if parent != nil && parent.Egress != nil && *parent.Egress != codexEgressForAccount(account) {
 		return rejectCodexContinuation(ctx, errCodexExpired, "parent_egress_changed")
 	}
+	if t.ownershipOnly {
+		return nil
+	}
 	eligible := account.IsOpenAIOAuth() && s.CodexOAuthUpstreamEligible(ctx, account)
 	t.isolate = account.IsOpenAIOAuth() && (eligible || t.registered || !t.direct)
 	if account.IsOpenAIOAuth() && !t.direct && !t.legacySocketParent && t.parent == nil && (t.previous != "" || t.unresolvedInput) {
@@ -419,7 +437,7 @@ func CodexSessionErrorDetails(err error) (int, string, string, bool) {
 // registered relay during preselection). Other protocol handlers retain their
 // existing account-affinity keys.
 func codexScopedSession(c *gin.Context) string {
-	if t := currentCodexTurn(c); t != nil && (t.registered || t.isolate) {
+	if t := currentCodexTurn(c); t != nil && !t.ownershipOnly && (t.registered || t.isolate) {
 		return t.scope
 	}
 	return ""

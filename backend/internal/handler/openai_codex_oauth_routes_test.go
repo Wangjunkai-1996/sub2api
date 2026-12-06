@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/alicebob/miniredis/v2"
 	coderws "github.com/coder/websocket"
@@ -522,4 +523,56 @@ func TestCodexOAuthSharedRelayAPIKeyContinuation(t *testing.T) {
 	require.Equal(t, "response.failed", gjson.GetBytes(frame, "type").String())
 	require.Equal(t, http.StatusBadRequest, post(next, 53, childOf("resp_ws_failed")).Code)
 	require.EqualValues(t, 3, upstream.calls.Load())
+}
+
+func TestCodexOAuthSharedRelayRejectsUnprovenLegacyParent(t *testing.T) {
+	ctx := context.Background()
+	redisServer := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	store := service.NewOpenAIWSStateStore(repository.NewGatewayCache(rdb))
+	require.NoError(t, store.BindHTTPResponseOwner(ctx, 42, "resp_legacy", 1, 101, 30*time.Second))
+	require.NoError(t, store.BindResponseAccount(ctx, 42, "resp_legacy", 83, time.Hour))
+
+	account := service.Account{ID: 83, Concurrency: 1, Status: service.StatusActive, Schedulable: true,
+		Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "test"}, Extra: map[string]any{"openai_passthrough": true}}
+	upstream := &codexRouteHTTP{}
+	settings := &codexRouteSettings{}
+	const origin = "https://sub.example"
+	instance := func() *gin.Engine {
+		handler, router := continuationTestGatewayWithAccounts(t, &openAIWSUsageHandlerAccountRepoStub{account: account},
+			upstream, rdb, settings, func(cfg *config.Config, _ *gin.Engine) {
+				cfg.Gateway.NewAPIAttribution.SharedRelays = []config.NewAPISharedRelay{
+					{Namespace: "main", Origin: origin, UserID: 1, APIKeyIDs: []int64{101}},
+				}
+			})
+		router.POST("/v1/responses/compact", handler.Responses)
+		return router
+	}
+	post := func(router *gin.Engine, path string, userID int64, previous string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"model":"gpt-6.2-sol","input":"fixture","previous_response_id":%q}`, previous)
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if userID > 0 {
+			ctx := context.WithValue(req.Context(), ctxkey.NewAPIUserID, userID)
+			req = req.WithContext(context.WithValue(ctx, ctxkey.NewAPIOrigin, origin))
+		}
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		return out
+	}
+
+	for _, disabled := range []bool{false, true} {
+		settings.disabled.Store(disabled)
+		gateway := instance()
+		for _, path := range []string{"/v1/responses", "/v1/responses/compact"} {
+			for _, id := range []int64{0, 53, 54} {
+				rejected := post(gateway, path, id, "resp_legacy")
+				require.Equal(t, http.StatusBadRequest, rejected.Code, rejected.Body.String())
+				require.Contains(t, rejected.Body.String(), "previous_response_id is not available for this user")
+			}
+		}
+	}
+	require.Zero(t, upstream.calls.Load())
 }

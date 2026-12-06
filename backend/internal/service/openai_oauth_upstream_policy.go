@@ -19,8 +19,8 @@ const (
 )
 
 // WithCodexOAuthUpstreamSetting reads the shared setting once per logical turn.
-// Only a confirmed missing row gets the upgrade default. Storage failures keep
-// this turn on its original route.
+// Existing shared relays collect signed receipts with legacy transport until
+// the operator turns on OAuth forwarding. Fresh installs store true explicitly.
 func (s *OpenAIGatewayService) WithCodexOAuthUpstreamSetting(ctx context.Context, standard bool) context.Context {
 	setting := codexOAuthOff
 	if standard {
@@ -29,7 +29,12 @@ func (s *OpenAIGatewayService) WithCodexOAuthUpstreamSetting(ctx context.Context
 		if s != nil && s.settingService != nil && s.settingService.settingRepo != nil {
 			raw, err := s.settingService.settingRepo.GetValue(ctx, SettingKeyOpenAIOAuthCodexUpstreamEnabled)
 			switch {
-			case errors.Is(err, ErrSettingNotFound), err == nil && raw == "true":
+			case errors.Is(err, ErrSettingNotFound):
+				setting = codexOAuthOff
+				if s.cfg == nil || len(s.cfg.Gateway.NewAPIAttribution.SharedRelays) == 0 {
+					setting = codexOAuthOn
+				}
+			case err == nil && raw == "true":
 				setting = codexOAuthOn
 			case err == nil && raw == "false":
 				setting = codexOAuthOff

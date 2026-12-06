@@ -526,9 +526,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
-	if requestPlatform == service.PlatformOpenAI && isBareOpenAIResponsesPath(c) && !legacyCompact && !nativeV2 {
-		c.Request = c.Request.WithContext(h.gatewayService.WithCodexOAuthUpstreamSetting(c.Request.Context(), true))
-		if err := h.gatewayService.BeginCodexOAuthTurn(c.Request.Context(), c, apiKey, subject.UserID, body, false); err != nil {
+	if requestPlatform == service.PlatformOpenAI {
+		standard := isBareOpenAIResponsesPath(c) && !legacyCompact && !nativeV2
+		ctx := h.gatewayService.WithCodexOAuthUpstreamSetting(c.Request.Context(), standard)
+		c.Request = c.Request.WithContext(ctx)
+		var err error
+		if standard {
+			err = h.gatewayService.BeginCodexOAuthTurn(ctx, c, apiKey, subject.UserID, body, false)
+		} else {
+			err = h.gatewayService.BeginSharedResponsesOwnership(ctx, c, apiKey, subject.UserID, body)
+		}
+		if err != nil {
 			status, code, message, _ := service.CodexSessionErrorDetails(err)
 			h.errorResponse(c, status, code, message)
 			return

@@ -48,6 +48,22 @@ func TestCodexOAuthUpstreamSetting(t *testing.T) {
 	require.True(t, CodexOAuthUpstreamEnabled(second.WithCodexOAuthUpstreamSetting(ctx, true)))
 }
 
+func TestCodexOAuthExistingSharedRelaysRequireExplicitEnable(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.NewAPIAttribution.SharedRelays = []config.NewAPISharedRelay{{Namespace: "shared"}}
+	repo := &codexPolicySettingRepo{err: ErrSettingNotFound}
+	settings := &SettingService{cfg: cfg, settingRepo: repo}
+	gateway := &OpenAIGatewayService{cfg: cfg, settingService: settings}
+	ctx := context.Background()
+	require.False(t, CodexOAuthUpstreamEnabled(gateway.WithCodexOAuthUpstreamSetting(ctx, true)))
+	require.False(t, settings.parseSettings(nil).OpenAIOAuthCodexUpstreamEnabled)
+	repo.err, repo.value = nil, "true"
+	require.True(t, CodexOAuthUpstreamEnabled(gateway.WithCodexOAuthUpstreamSetting(ctx, true)))
+	require.True(t, settings.parseSettings(map[string]string{SettingKeyOpenAIOAuthCodexUpstreamEnabled: "true"}).OpenAIOAuthCodexUpstreamEnabled)
+	repo.value = "false"
+	require.False(t, CodexOAuthUpstreamEnabled(gateway.WithCodexOAuthUpstreamSetting(ctx, true)))
+}
+
 type codexPolicyAccountRepo struct {
 	AccountRepository
 	parent  *Account

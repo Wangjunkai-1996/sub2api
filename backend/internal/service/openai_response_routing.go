@@ -69,6 +69,11 @@ func (s *OpenAIGatewayService) recordSharedAPIKeyCompletion(ctx context.Context,
 	if !t.signedSharedRelay() || account == nil || !account.IsOpenAIApiKey() {
 		return false
 	}
+	// A request signature authenticates the current caller. A legacy parent
+	// lacks that provenance, so its descendants cannot mint signed receipts.
+	if t.previous != "" && t.apiKeyParent == nil {
+		return false
+	}
 	response := gjson.GetBytes(payload, "response")
 	if event == "json" {
 		response = gjson.ParseBytes(payload)
