@@ -186,6 +186,43 @@ func webImageValidationParam(body []byte) string {
 	return ""
 }
 
+// These errors describe a submitted turn. They never certify an admission
+// rejection or allow the gateway to replay the request on another account.
+func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
+	if status != http.StatusUnprocessableEntity && status != http.StatusBadGateway {
+		return nil
+	}
+	if !utf8.Valid(body) || !gjson.ValidBytes(body) || !readUniqueImageFailureJSON(json.NewDecoder(bytes.NewReader(body))) {
+		return nil
+	}
+	fields := gjson.ParseBytes(body).Map()
+	result := fields["error"]
+	if len(fields) != 1 || !result.IsObject() || len(result.Map()) != 4 ||
+		result.Get("message").Type != gjson.String || strings.TrimSpace(result.Get("message").Str) == "" {
+		return nil
+	}
+	code, kind, param := result.Get("code").Str, result.Get("type").Str, result.Get("param")
+	err := &OpenAIImagesUpstreamError{StatusCode: status, ErrorType: kind, Code: code}
+	if status == http.StatusUnprocessableEntity && code == "image_local_file_required" &&
+		kind == "invalid_request_error" && param.Str == "prompt" {
+		err.Param = "prompt"
+		err.Message = "The upstream needs a local file or project to fulfill the prompt. Describe the image directly, upload a reference image through /v1/images/edits, or run the local project and save its output on your device."
+		return err
+	}
+	if status != http.StatusBadGateway || kind != "server_error" || !param.Exists() || param.Type != gjson.Null {
+		return nil
+	}
+	switch code {
+	case "image_text_only":
+		err.Message = "The upstream replied with text and returned no image. Describe the desired image directly and include any required visual references."
+	case "image_result_missing":
+		err.Message = "The upstream signaled an image result or tool activity, but no image was available to return."
+	default:
+		return nil
+	}
+	return err
+}
+
 // Keep the original bounded diagnostic preview even on read failure, but only
 // certify an OAuth admission rejection after the entire HTTP body was read.
 func (s *OpenAIGatewayService) readImageAdmissionError(resp *http.Response, parsed *OpenAIImagesRequest) []byte {

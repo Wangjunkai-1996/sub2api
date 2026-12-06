@@ -850,6 +850,16 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeOpenAIImagesFailureMessage(upstreamMsg, token, account.GetCredential("base_url"), proxyURL)
 		if webImage && !rateRejected {
+			if resultErr := webImageResultError(resp.StatusCode, respBody); resultErr != nil {
+				recordWebImageHTTPError(c, account, resp, resultErr.Message)
+				if c.Writer.Written() && isEventStreamResponse(c.Writer.Header()) {
+					_ = s.writeOpenAIImagesStreamEvent(c, c.Writer, "error", buildOpenAIImagesStreamErrorBodyFromUpstream(resultErr))
+				} else {
+					c.Header("X-Sub2-Retry-Status", "exhausted")
+					writeOpenAIImagesUpstreamErrorResponse(c, resultErr)
+				}
+				return nil, resultErr
+			}
 			if webRejected {
 				clientErr := openAIImagesUpstreamErrorFromHTTP(resp.StatusCode, resp.Header, respBody)
 				clientErr.ErrorType = "invalid_request_error"
