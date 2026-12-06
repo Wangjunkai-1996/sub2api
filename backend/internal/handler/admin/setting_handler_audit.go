@@ -578,9 +578,6 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if !equalNotifyEmailEntries(before.AccountQuotaNotifyEmails, after.AccountQuotaNotifyEmails) {
 		changed = append(changed, "account_quota_notify_emails")
 	}
-	if before.OpenAIOAuthCodexUpstreamEnabled != after.OpenAIOAuthCodexUpstreamEnabled {
-		changed = append(changed, "openai_oauth_codex_upstream_enabled")
-	}
 	if before.ChannelMonitorEnabled != after.ChannelMonitorEnabled {
 		changed = append(changed, "channel_monitor_enabled")
 	}

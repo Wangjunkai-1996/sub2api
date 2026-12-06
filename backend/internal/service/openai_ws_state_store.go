@@ -298,13 +298,10 @@ func (s *defaultOpenAIWSStateStore) GetHTTPResponseOwner(ctx context.Context, gr
 	cacheCtx, cancel := withOpenAIWSStateStoreRedisTimeout(ctx)
 	defer cancel()
 	userID, err := s.cache.GetSessionAccountID(cacheCtx, groupID, openAIHTTPResponseOwnerCacheKey(openAIHTTPResponseOwnerUserPrefix, id))
-	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
+	if err != nil || userID <= 0 {
 		return 0, 0, false, err
 	}
 	apiKeyID, err := s.cache.GetSessionAccountID(cacheCtx, groupID, openAIHTTPResponseOwnerCacheKey(openAIHTTPResponseOwnerKeyPrefix, id))
-	if errors.Is(err, ErrStickySessionNotFound) {
-		return 0, 0, false, nil
-	}
 	if err != nil || apiKeyID <= 0 {
 		return 0, 0, false, err
 	}
@@ -558,9 +555,6 @@ func getOpenAIWSResponseEgressWithError(
 	groupID int64,
 	responseID string,
 ) (string, bool, error) {
-	if p, ok := receiptRoute(ctx, groupID, responseID); ok {
-		return p.egress.Pool, p.egress.Pool != "", nil
-	}
 	if typed, ok := store.(openAIWSStrictContinuationStateStore); ok {
 		return typed.GetResponseEgressWithError(ctx, groupID, responseID)
 	}
@@ -574,9 +568,6 @@ func getOpenAIWSResponseAccountWithError(
 	groupID int64,
 	responseID string,
 ) (int64, bool, error) {
-	if p, ok := receiptRoute(ctx, groupID, responseID); ok {
-		return p.account, true, nil
-	}
 	if typed, ok := store.(openAIWSStrictContinuationStateStore); ok {
 		return typed.GetResponseAccountWithError(ctx, groupID, responseID)
 	}

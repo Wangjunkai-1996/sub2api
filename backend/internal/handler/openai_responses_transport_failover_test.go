@@ -198,12 +198,7 @@ func TestOpenAIResponsesRealHTTPFailover(t *testing.T) {
 				actual := append([]string(nil), calls...)
 				mu.Unlock()
 				if tc.replay {
-					want := []string{"/1", "/2", "/3"}
-					if tc.truncated && !passthrough {
-						// Legacy Forward retries each transport reset once on the same account.
-						want = []string{"/1", "/1", "/2", "/2", "/3"}
-					}
-					require.Equal(t, want, actual, rec.Body.String())
+					require.Equal(t, []string{"/1", "/2", "/3"}, actual, rec.Body.String())
 					require.Contains(t, rec.Body.String(), `"delta":"winner"`)
 					require.NotContains(t, rec.Body.String(), "losing")
 					require.NotContains(t, rec.Body.String(), "stream_read_error")

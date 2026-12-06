@@ -17,13 +17,7 @@ func resolveCredentialAccount(ctx context.Context, repo AccountRepository, accou
 	if account == nil || !account.IsShadow() {
 		return account, nil
 	}
-	var parent *Account
-	var err error
-	if parents, ok := ctx.Value(codexShadowCandidateParentsKey{}).(map[int64]*Account); ok {
-		parent = parents[*account.ParentAccountID]
-	} else {
-		parent, err = repo.GetByID(ctx, *account.ParentAccountID)
-	}
+	parent, err := repo.GetByID(ctx, *account.ParentAccountID)
 	if err != nil {
 		if errors.Is(err, ErrAccountNotFound) {
 			return nil, fmt.Errorf("%w: spark shadow parent %d not found: %w", errCredentialAccountStateChanged, *account.ParentAccountID, err)

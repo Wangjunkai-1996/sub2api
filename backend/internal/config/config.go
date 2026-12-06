@@ -1055,10 +1055,8 @@ const (
 
 // NewAPIAttributionConfig identifies trusted relay origins and their signing key.
 type NewAPIAttributionConfig struct {
-	SharedRelays   []NewAPISharedRelay `mapstructure:"shared_relays"`
-	DirectGroupIDs []int64             `mapstructure:"direct_group_ids"`
-	Origins        []string            `mapstructure:"origins"`
-	Secret         string              `mapstructure:"secret"`
+	Origins []string `mapstructure:"origins"`
+	Secret  string   `mapstructure:"secret"`
 }
 
 // GatewayConfig API网关相关配置
@@ -2469,8 +2467,6 @@ func setDefaults() {
 	// JWT
 	viper.SetDefault("jwt.secret", "")
 	viper.SetDefault("gateway.newapi_attribution.origins", []string{})
-	viper.SetDefault("gateway.newapi_attribution.shared_relays", []NewAPISharedRelay{})
-	viper.SetDefault("gateway.newapi_attribution.direct_group_ids", []int64{})
 	viper.SetDefault("gateway.newapi_attribution.secret", "")
 	viper.SetDefault("jwt.expire_hour", 24)
 	viper.SetDefault("jwt.access_token_expire_minutes", 0) // 0 表示回退到 expire_hour
@@ -2879,9 +2875,6 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
-	if err := c.Gateway.NewAPIAttribution.validateRelayOwnership(); err != nil {
-		return err
-	}
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
 	}

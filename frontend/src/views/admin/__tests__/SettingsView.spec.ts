@@ -793,36 +793,6 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
-  it("hides the Codex upstream switch when settings cannot be loaded", async () => {
-    getSettings.mockRejectedValueOnce(new Error("GET failed"));
-    const wrapper = mountView();
-    await flushPromises();
-    await openFeaturesTab(wrapper);
-    expect(wrapper.find("#openai-oauth-codex-upstream").exists()).toBe(false);
-    expect(showError).toHaveBeenCalled();
-    wrapper.unmount();
-  });
-
-  it("persists the Codex upstream switch from the features tab", async () => {
-    getSettings.mockResolvedValueOnce({
-      ...baseSettingsResponse,
-      openai_oauth_codex_upstream_enabled: true,
-    });
-    const wrapper = mountView();
-    await flushPromises();
-    await openFeaturesTab(wrapper);
-    const toggle = wrapper.get<HTMLInputElement>("#openai-oauth-codex-upstream");
-    expect(toggle.element.checked).toBe(true);
-    expect(wrapper.get('label[for="openai-oauth-codex-upstream"]').isVisible()).toBe(true);
-    await toggle.setValue(false);
-    await wrapper.find("form").trigger("submit.prevent");
-    await flushPromises();
-    expect(updateSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ openai_oauth_codex_upstream_enabled: false }),
-    );
-    wrapper.unmount();
-  });
-
   it("submits the compact home page toggle", async () => {
     const wrapper = mountView();
     await flushPromises();

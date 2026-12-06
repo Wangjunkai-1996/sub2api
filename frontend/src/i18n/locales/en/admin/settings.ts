@@ -14,10 +14,6 @@ export default {
         payment: 'Payment',
       },
       features: {
-        codexUpstream: {
-          title: 'Codex upstream forwarding (OpenAI OAuth)',
-          hint: 'Prefer WebSocket for Responses requests using ChatGPT OAuth. Forced HTTP and plugin settings still apply.',
-        },
         channelMonitor: {
           title: 'Channel Monitor',
           description: 'Choose either V1 active probes or V2 passive usage monitoring. When disabled, both background jobs stop and the user entry is hidden.',

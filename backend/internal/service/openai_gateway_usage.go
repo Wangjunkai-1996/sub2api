@@ -16,7 +16,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
-	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -181,9 +180,6 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	result := input.Result
 	if result == nil {
 		return errors.New("openai usage result is nil")
-	}
-	if result.CodexPrewarm {
-		return nil
 	}
 	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
 		s.rateLimitService.ResetOpenAI403Counter(ctx, input.Account.ID)
@@ -398,7 +394,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		APIKeyID:                 apiKey.ID,
 		AccountID:                account.ID,
 		RequestID:                requestID,
-		UpstreamRequestID:        usageUpstreamRequestIDPtr(account, result.UpstreamHeaders, result.usedUpstreamWS()),
+		UpstreamRequestID:        usageUpstreamRequestIDPtr(account, result.UpstreamHeaders, result.OpenAIWSMode),
 		Model:                    result.Model,
 		RequestedModel:           requestedModel,
 		UpstreamModel:            optionalTrimmedStringPtr(result.UpstreamModel),
@@ -1065,7 +1061,7 @@ func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
 		return nil
 	}
 
-	snapshot.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	snapshot.UpdatedAt = time.Now().Format(time.RFC3339)
 	return snapshot
 }
 
@@ -1125,7 +1121,7 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 	if snapshot.PrimaryOverSecondaryPercent != nil {
 		updates["codex_primary_over_secondary_percent"] = *snapshot.PrimaryOverSecondaryPercent
 	}
-	updates["codex_usage_updated_at"] = baseTime.UTC().Format(time.RFC3339Nano)
+	updates["codex_usage_updated_at"] = baseTime.Format(time.RFC3339)
 
 	// 归一化到 5h/7d 规范字段
 	if normalized := snapshot.Normalize(); normalized != nil {
@@ -1183,80 +1179,10 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	go func() {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if repo, ok := s.accountRepo.(interface {
-			UpdateCodexUsageIfNewer(context.Context, int64, time.Time, map[string]any) (bool, error)
-		}); ok {
-			applied, err := repo.UpdateCodexUsageIfNewer(updateCtx, accountID, codexSnapshotBaseTime(snapshot, now), updates)
-			if err == nil && applied {
-				notifyOpenAIAutoReset(accountID)
-			}
-			return
-		}
 		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
 			notifyOpenAIAutoReset(accountID)
 		}
 	}()
-}
-
-// observeCodexOAuthRateLimitHeaders is called once at the physical response/handshake.
-// A pooled connection may live much longer than the quota sample it carries.
-func (s *OpenAIGatewayService) observeCodexOAuthRateLimitHeaders(ctx context.Context, account *Account, headers http.Header, observedAt time.Time) {
-	if account == nil || account.Type != AccountTypeOAuth || account.IsShadow() || observedAt.IsZero() {
-		return
-	}
-	snapshot := ParseCodexRateLimitHeaders(headers)
-	if snapshot != nil {
-		snapshot.UpdatedAt = observedAt.UTC().Format(time.RFC3339Nano)
-		s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
-	}
-}
-
-// Codex reports fresh quota samples on long-lived sockets as well as in a
-// handshake. Model-specific meters must never replace the account-wide meter.
-func codexQuotaEventSnapshot(data []byte, observed time.Time) *OpenAICodexUsageSnapshot {
-	event := gjson.ParseBytes(data)
-	if event.Get("type").String() != "codex.rate_limits" {
-		return nil
-	}
-	for _, path := range []string{"limit_id", "rate_limits.limit_id", "metered_service", "metered_feature"} {
-		if id := event.Get(path).String(); id != "" && id != "codex" {
-			return nil
-		}
-	}
-	snapshot := &OpenAICodexUsageSnapshot{UpdatedAt: observed.UTC().Format(time.RFC3339Nano)}
-	read := func(path string) (*float64, *int, *int) {
-		window := event.Get(path)
-		used := window.Get("used_percent")
-		if used.Type != gjson.Number || used.Float() < 0 || used.Float() > 100 {
-			return nil, nil, nil
-		}
-		value := used.Float()
-		var minutes, reset *int
-		if span := window.Get("window_minutes"); span.Type == gjson.Number && span.Int() > 0 {
-			n := int(span.Int())
-			minutes = &n
-		}
-		if at := window.Get("resets_at"); at.Type == gjson.Number && at.Int() > 0 {
-			n := max(0, int(at.Int()-observed.Unix()))
-			reset = &n
-		} else if after := window.Get("reset_after_seconds"); after.Type == gjson.Number && after.Int() >= 0 {
-			n := int(after.Int())
-			reset = &n
-		}
-		return &value, minutes, reset
-	}
-	snapshot.PrimaryUsedPercent, snapshot.PrimaryWindowMinutes, snapshot.PrimaryResetAfterSeconds = read("rate_limits.primary")
-	snapshot.SecondaryUsedPercent, snapshot.SecondaryWindowMinutes, snapshot.SecondaryResetAfterSeconds = read("rate_limits.secondary")
-	if snapshot.PrimaryUsedPercent == nil && snapshot.SecondaryUsedPercent == nil {
-		return nil
-	}
-	return snapshot
-}
-
-func (s *OpenAIGatewayService) observeCodexQuotaEvent(ctx context.Context, account *Account, event []byte) {
-	if account != nil && account.IsOpenAIOAuth() && !account.IsShadow() {
-		s.updateCodexUsageSnapshot(ctx, account.ID, codexQuotaEventSnapshot(event, time.Now()))
-	}
 }
 
 func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header) {

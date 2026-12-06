@@ -68,10 +68,9 @@ func (e *openAIWSDialError) Unwrap() error {
 }
 
 type openAIWSAcquireRequest struct {
-	protectCodexTurnState bool
-	Account               *Account
-	WSURL                 string
-	Headers               http.Header
+	Account *Account
+	WSURL   string
+	Headers http.Header
 	// HeadersFactory is evaluated inside dialConn. It exists so credentials
 	// whose authorization is per-dial (Agent Identity) are never cached in
 	// lastAcquire or delayed prewarm state.
@@ -89,15 +88,13 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
-	protectCodexTurnState bool
-	sentCodexStateDigest  string
-	betaFeatures          string
-	codexInstallationID   string
-	sessionIDHyphen       string
-	sessionIDUnderscore   string
-	threadID              string
-	clientRequestID       string
-	codexWindowID         string
+	betaFeatures        string
+	codexInstallationID string
+	sessionIDHyphen     string
+	sessionIDUnderscore string
+	threadID            string
+	clientRequestID     string
+	codexWindowID       string
 	// reportedIdentity 是握手头中由请求头覆写变量（{{user_id}} 等）生成的部分。
 	// 握手头建连后不可变，上报身份不同的请求绝不能共用连接，否则用户会被张冠李戴。
 	reportedIdentity string
@@ -258,12 +255,6 @@ func (l *openAIWSConnLease) ReadMessageContext(ctx context.Context) ([]byte, err
 	return conn.readMessage(ctx)
 }
 
-type openAIWSReadCancellationDrainKey struct{}
-
-func withOpenAIWSReadCancellationDrain(ctx context.Context) context.Context {
-	return context.WithValue(ctx, openAIWSReadCancellationDrainKey{}, true)
-}
-
 func (l *openAIWSConnLease) ReadMessageWithContextTimeout(ctx context.Context, timeout time.Duration) ([]byte, error) {
 	conn, err := l.activeConn()
 	if err != nil {
@@ -321,8 +312,6 @@ func (l *openAIWSConnLease) Release() {
 }
 
 type openAIWSConn struct {
-	// Cleared before every physical write, including legacy traffic and prewarming.
-	codexHead atomic.Pointer[string]
 	id        string
 	ws        openAIWSClientConn
 	bindingID string
@@ -668,7 +657,6 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	if writeCtx == nil {
 		writeCtx = context.Background()
 	}
-	c.codexHead.Store(nil)
 	if err := c.ws.WriteJSON(writeCtx, value); err != nil {
 		return err
 	}
@@ -732,11 +720,9 @@ func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 		c.touch()
 		return payload, nil
 	case <-readCtx.Done():
-		// The reader loop owns the socket. A draining caller can cancel its
-		// wait and resume reading the same response while it still has the lease.
-		if readCtx.Err() != context.Canceled || readCtx.Value(openAIWSReadCancellationDrainKey{}) != true {
-			c.abort()
-		}
+		// 与库在 ctx 取消时切断连接的语义一致：读超时后消息边界已不可信，且对端多半
+		// 已不响应，直接切断而不做关闭握手。
+		c.abort()
 		return nil, readCtx.Err()
 	}
 }
@@ -846,27 +832,7 @@ func (c *openAIWSConn) handshakeHeader(name string) string {
 }
 
 func (c *openAIWSConn) matchesHandshakeCompatibility(compatibility openAIWSHandshakeCompatibilityKey) bool {
-	if c == nil {
-		return false
-	}
-	opened := c.handshakeCompatibility
-	// A reused socket cannot remove an opaque header sent at upgrade. An
-	// initially bare socket can accept an authorized echo of the value the
-	// server minted during that handshake without redialling.
-	if opened.protectCodexTurnState || compatibility.protectCodexTurnState {
-		if opened.sentCodexStateDigest != "" && opened.sentCodexStateDigest != compatibility.sentCodexStateDigest {
-			return false
-		}
-		if compatibility.sentCodexStateDigest != "" && opened.sentCodexStateDigest == "" {
-			state := singleCodexState(c.handshakeHeaders)
-			if state == "" || codexDigest(state) != compatibility.sentCodexStateDigest {
-				return false
-			}
-		}
-	}
-	opened.protectCodexTurnState, compatibility.protectCodexTurnState = false, false
-	opened.sentCodexStateDigest, compatibility.sentCodexStateDigest = "", ""
-	return opened == compatibility
+	return c != nil && c.handshakeCompatibility == compatibility
 }
 
 func (c *openAIWSConn) matchesRoutingAffinity(routingAffinity string) bool {
@@ -1298,7 +1264,7 @@ retryAcquire:
 	}
 	accountID := req.Account.ID
 	bindingID := openAIWSRequestBindingID(req)
-	compatibility := req.handshakeCompatibility()
+	compatibility := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
@@ -2566,7 +2532,7 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	accountID := req.Account.ID
 	evict := func() { p.evictConnForBinding(accountID, bindingID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
-	pooledConn.handshakeCompatibility = req.handshakeCompatibility()
+	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	return pooledConn, nil
 }
@@ -2749,7 +2715,7 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
 		openAIWSRequestBindingID(a) == openAIWSRequestBindingID(b) &&
-		a.handshakeCompatibility() == b.handshakeCompatibility()
+		normalizeOpenAIWSHandshakeCompatibility(a.Account, a.Headers) == normalizeOpenAIWSHandshakeCompatibility(b.Account, b.Headers)
 }
 
 func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
@@ -2775,15 +2741,6 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 	}
 	sort.Strings(normalized)
 	return strings.Join(normalized, ",")
-}
-
-func (r openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
-	key := normalizeOpenAIWSHandshakeCompatibility(r.Account, r.Headers)
-	key.protectCodexTurnState = r.protectCodexTurnState
-	if state := singleCodexState(r.Headers); state != "" {
-		key.sentCodexStateDigest = codexDigest(state)
-	}
-	return key
 }
 
 func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {

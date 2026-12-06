@@ -185,15 +185,9 @@ func TestOpenAIGatewayHandlerSubmitOpenAIUsageRecordTask_ImageResultUsesMandator
 	h.submitOpenAIUsageRecordTask(context.Background(), &service.OpenAIForwardResult{ImageCount: 1}, func(ctx context.Context) {
 		called.Store(true)
 	})
-	var codexWrites atomic.Int32
-	result := &service.OpenAIForwardResult{CodexOAuthTurn: true, Usage: service.OpenAIUsage{InputTokens: 4}}
-	record := func(context.Context) { codexWrites.Add(1) }
-	h.submitOpenAIUsageRecordTask(context.Background(), result, record)
-	h.submitOpenAIUsageRecordTask(context.Background(), &service.OpenAIForwardResult{CodexOAuthTurn: true, CodexPrewarm: true}, record)
 	close(release)
 
 	require.True(t, called.Load(), "image usage task must be mandatory when async submit is dropped")
-	require.EqualValues(t, 1, codexWrites.Load(), "partial usage survives queue overflow and the control turn has no bill")
 }
 
 func TestOpenAIGatewayHandlerSubmitOpenAIUsageRecordTask_SearchCountUsesMandatoryFallback(t *testing.T) {

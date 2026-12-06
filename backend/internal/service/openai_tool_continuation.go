@@ -50,44 +50,6 @@ func isCodexToolCallOutputItemType(typ string) bool {
 	}
 }
 
-// These complete inline items carry no call dependency. A supplied call ID
-// always denotes a paired tool result and must still match its own history.
-func isCodexStandaloneToolOutput(typ string, item gjson.Result) bool {
-	switch typ {
-	case "tool_search_output":
-		return item.Get("call_id").Type == gjson.Null && item.Get("execution").Str == "server" && item.Get("tools").IsArray()
-	case "function_call_output":
-		if item.Get("call_id").Type != gjson.Null || strings.TrimSpace(item.Get("name").Str) == "" {
-			return false
-		}
-		output := item.Get("output")
-		return output.Type == gjson.String || output.IsArray()
-	}
-	return false
-}
-
-// Keep native item IDs distinct from call IDs in the decoded OAuth request.
-func isCodexStandaloneToolItemMap(typ string, item map[string]any) bool {
-	if item["call_id"] != nil {
-		return false
-	}
-	switch typ {
-	case "tool_search_call":
-		_, hasArguments := item["arguments"].(map[string]any)
-		return item["execution"] == "server" && hasArguments
-	case "tool_search_output":
-		_, hasTools := item["tools"].([]any)
-		return item["execution"] == "server" && hasTools
-	case "function_call_output":
-		name, _ := item["name"].(string)
-		switch item["output"].(type) {
-		case string, []any:
-			return strings.TrimSpace(name) != ""
-		}
-	}
-	return false
-}
-
 // NeedsToolContinuation 判定请求是否需要工具调用续链处理。
 // 满足以下任一信号即视为续链：previous_response_id、input 内包含工具输出/item_reference、
 // 或显式声明 tools/tool_choice。

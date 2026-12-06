@@ -3,13 +3,10 @@
 package admin
 
 import (
-	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/gin-gonic/gin"
 
 	"github.com/stretchr/testify/require"
 )
@@ -225,41 +222,4 @@ func TestUpdateSettingsSubscriptionEnabledIsWritableAndKeptWhenOmitted(t *testin
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "false", repo.values[service.SettingKeySubscriptionEnabled],
 		"a payload without subscription_enabled must not flip the stored value back to true")
-}
-
-func TestCodexOAuthUpstreamAdminSettings(t *testing.T) {
-	h, repo := newStepUpSwitchTestHandler(t, map[string]string{})
-	const key = service.SettingKeyOpenAIOAuthCodexUpstreamEnabled
-	get := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(get)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings", nil)
-	h.GetSettings(c)
-	require.Equal(t, http.StatusOK, get.Code)
-	read := func(rec *httptest.ResponseRecorder) bool {
-		t.Helper()
-		var result struct{ Data map[string]json.RawMessage }
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
-		var enabled bool
-		require.NoError(t, json.Unmarshal(result.Data[key], &enabled))
-		return enabled
-	}
-	require.True(t, read(get))
-	for _, enabled := range []bool{false, true} {
-		rec := doUpdateSettings(t, h, map[string]any{key: enabled}, nil)
-		require.Equal(t, http.StatusOK, rec.Code)
-		require.Equal(t, enabled, read(rec))
-		rec = doUpdateSettings(t, h, map[string]any{"site_subtitle": "subtitle"}, nil)
-		require.Equal(t, http.StatusOK, rec.Code)
-		require.Equal(t, enabled, read(rec))
-	}
-	for _, invalid := range []any{nil, "false", 1} {
-		rec := doUpdateSettings(t, h, map[string]any{key: invalid}, nil)
-		require.Equal(t, http.StatusBadRequest, rec.Code)
-		require.Equal(t, "true", repo.values[key])
-	}
-	public, err := h.settingService.GetPublicSettings(c.Request.Context())
-	require.NoError(t, err)
-	payload, err := json.Marshal(public)
-	require.NoError(t, err)
-	require.NotContains(t, string(payload), key)
 }

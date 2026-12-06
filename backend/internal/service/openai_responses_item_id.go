@@ -63,20 +63,15 @@ func shouldStripOpenAIResponsesNonPairCallID(itemType string) bool {
 }
 
 func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
-	return sanitizeOpenAIResponsesInputItemIDsForOAuth(body, false)
-}
-
-func sanitizeOpenAIResponsesInputItemIDsForOAuth(body []byte, oauth bool) ([]byte, bool, error) {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body, false, nil
 	}
 
 	type inputItem struct {
-		raw               string
-		stripID           bool
-		stripCallID       bool
-		legacyShellCallID string
+		raw         string
+		stripID     bool
+		stripCallID bool
 	}
 
 	items := make([]inputItem, 0)
@@ -89,9 +84,6 @@ func sanitizeOpenAIResponsesInputItemIDsForOAuth(body []byte, oauth bool) ([]byt
 			parsed.stripCallID = item.Get("call_id").Exists() && shouldStripOpenAIResponsesNonPairCallID(trimmedItemType)
 			if id.Type == gjson.String {
 				parsed.stripID = shouldStripOpenAIResponsesInputItemID(trimmedItemType, id.String())
-				if oauth && parsed.stripID && trimmedItemType == "local_shell_call" && item.Get("call_id").Type == gjson.Null {
-					parsed.legacyShellCallID = codexReplayCallID(trimmedItemType, item)
-				}
 			}
 		}
 		items = append(items, parsed)
@@ -117,13 +109,6 @@ func sanitizeOpenAIResponsesInputItemIDsForOAuth(body []byte, oauth bool) ([]byt
 		itemBody := []byte(item.raw)
 		if item.stripID {
 			var err error
-			// Carry the legacy call identifier forward before removing its invalid item ID.
-			if item.legacyShellCallID != "" {
-				itemBody, err = sjson.SetBytes(itemBody, "call_id", item.legacyShellCallID)
-				if err != nil {
-					return nil, false, fmt.Errorf("set input.%d.call_id: %w", index, err)
-				}
-			}
 			itemBody, err = sjson.DeleteBytes(itemBody, "id")
 			if err != nil {
 				return nil, false, fmt.Errorf("delete input.%d.id: %w", index, err)

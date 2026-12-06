@@ -14,10 +14,6 @@ export default {
         payment: '支付设置',
       },
       features: {
-        codexUpstream: {
-          title: 'Codex 上游转发（OpenAI OAuth）',
-          hint: '为使用 ChatGPT OAuth 的 Responses 请求优先选择 WebSocket。强制 HTTP 和插件设置仍然生效。',
-        },
         channelMonitor: {
           title: '渠道监控',
           description: '启用后在 V1 主动探测与 V2 被动用量监控中二选一。关闭后两种模式的后台任务均停止，用户端入口隐藏。',

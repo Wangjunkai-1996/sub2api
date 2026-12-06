@@ -7126,22 +7126,6 @@
 	        <!-- Tab: Features (功能开关) -->
         <div v-show="activeTab === 'features'" class="space-y-6">
 
-          <div v-if="!loadFailed" class="card flex items-center justify-between gap-4 px-6 py-4">
-            <div>
-              <label for="openai-oauth-codex-upstream" class="text-sm font-medium text-gray-700 dark:text-gray-300">
-                {{ t('admin.settings.features.codexUpstream.title') }}
-              </label>
-              <p id="openai-oauth-codex-upstream-hint" class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                {{ t('admin.settings.features.codexUpstream.hint') }}
-              </p>
-            </div>
-            <Toggle
-              id="openai-oauth-codex-upstream"
-              v-model="form.openai_oauth_codex_upstream_enabled"
-              aria-describedby="openai-oauth-codex-upstream-hint"
-            />
-          </div>
-
         <div class="card">
           <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
             <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -10191,7 +10175,6 @@ const form = reactive<SettingsForm>({
   account_quota_notify_enabled: false,
   account_quota_notify_emails: [] as NotifyEmailEntry[],
   // Channel Monitor feature switch
-  openai_oauth_codex_upstream_enabled: true,
   channel_monitor_enabled: true,
   channel_monitor_mode: 'v1' as 'v1' | 'v2',
   channel_monitor_default_interval_seconds: 60,
@@ -12003,7 +11986,6 @@ async function saveSettings() {
         form.account_quota_notify_emails || []
       ).filter((e) => e.email.trim() !== ""),
       // Channel Monitor feature switch
-      openai_oauth_codex_upstream_enabled: form.openai_oauth_codex_upstream_enabled,
       channel_monitor_enabled: form.channel_monitor_enabled,
       channel_monitor_mode: form.channel_monitor_mode === 'v1' ? 'v1' : 'v2',
       channel_monitor_default_interval_seconds:

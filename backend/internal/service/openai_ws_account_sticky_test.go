@@ -279,41 +279,6 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_OAuthForceHTTPIg
 	require.Nil(t, selection, "OAuth HTTP fallback cannot preserve WSv2 continuation state")
 }
 
-func TestCodexOAuthPreviousResponseRequiresMatchingReceipt(t *testing.T) {
-	groupID := int64(23)
-	account := Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
-		Status: StatusActive, Schedulable: true, Concurrency: 1,
-		Extra: map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeOff}}
-	cache := &stubGatewayCache{}
-	store := NewOpenAIWSStateStore(cache)
-	svc := &OpenAIGatewayService{
-		accountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}, cfg: newOpenAIWSV2TestConfig(),
-		openaiWSStateStore: store, concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
-	}
-	ctx := context.WithValue(context.Background(), codexOAuthSettingKey{}, codexOAuthOn)
-	const parentID = "codex-route:test"
-	require.NoError(t, store.BindResponseAccount(ctx, groupID, parentID, account.ID, time.Hour))
-	for _, proof := range []codexRoutingParent{
-		{}, {id: parentID, account: account.ID + 1}, {id: "other", account: account.ID},
-	} {
-		proofCtx := context.WithValue(ctx, codexRoutingParentKey{}, proof)
-		selection, err := svc.SelectAccountByPreviousResponseID(proofCtx, &groupID, parentID, "gpt-6.2-sol", nil, false)
-		if proof.id == parentID {
-			require.ErrorIs(t, err, ErrAccountEgressNoRoute)
-		} else {
-			require.NoError(t, err)
-		}
-		require.Nil(t, selection)
-	}
-	// A second replica can read the durable receipt even when the account
-	// routing write was not persisted by the first replica.
-	const missing = "codex-route:missing"
-	proofCtx := context.WithValue(ctx, codexRoutingParentKey{}, codexRoutingParent{id: missing, account: account.ID})
-	selection, err := svc.SelectAccountByPreviousResponseID(proofCtx, &groupID, missing, "gpt-6.2-sol", nil, false)
-	require.Error(t, err)
-	require.Nil(t, selection)
-}
-
 func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_BusyKeepsSticky(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(23)

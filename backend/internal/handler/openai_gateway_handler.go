@@ -525,23 +525,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
-	if requestPlatform == service.PlatformOpenAI {
-		standard := isBareOpenAIResponsesPath(c) && !legacyCompact && !nativeV2
-		ctx := h.gatewayService.WithCodexOAuthUpstreamSetting(c.Request.Context(), standard)
-		c.Request = c.Request.WithContext(ctx)
-		var err error
-		if standard {
-			err = h.gatewayService.BeginCodexOAuthTurn(ctx, c, apiKey, subject.UserID, body, false)
-		} else {
-			err = h.gatewayService.BeginSharedResponsesOwnership(ctx, c, apiKey, subject.UserID, body)
-		}
-		if err != nil {
-			status, code, message, _ := service.CodexSessionErrorDetails(err)
-			h.errorResponse(c, status, code, message)
-			return
-		}
-	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 	previousResponseID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
 	if previousResponseID != "" {
@@ -562,26 +545,22 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if apiKey.GroupID != nil {
 			groupID = *apiKey.GroupID
 		}
-		if !service.CodexOAuthParentAuthorized(c) {
-			owned, ownershipErr := h.gatewayService.ValidateOpenAIHTTPResponseOwner(
-				c.Request.Context(),
-				groupID,
-				previousResponseID,
-				subject.UserID,
-				apiKey.ID,
-			)
-			if ownershipErr != nil {
-				reqLog.Warn("openai.previous_response_owner_lookup_failed", zap.Error(ownershipErr))
-				h.errorResponse(c, http.StatusServiceUnavailable, "session_state_unavailable", "Conversation session state is temporarily unavailable")
-				return
-			}
-			if !owned {
-				reqLog.Warn("openai.request_validation_failed", zap.String("reason", "previous_response_owner_mismatch"))
-				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "previous_response_id is not available for this user")
-				return
-			}
+		owned, ownershipErr := h.gatewayService.ValidateOpenAIHTTPResponseOwner(
+			c.Request.Context(),
+			groupID,
+			previousResponseID,
+			subject.UserID,
+			apiKey.ID,
+		)
+		if ownershipErr != nil {
+			reqLog.Warn("openai.previous_response_owner_lookup_failed", zap.Error(ownershipErr))
 		}
-		reason, stateErr := h.gatewayService.GetOpenAIHTTPContinuationInvalidReason(c.Request.Context(), groupID, service.CodexOAuthRoutingParent(c, previousResponseID))
+		if !owned {
+			reqLog.Warn("openai.request_validation_failed", zap.String("reason", "previous_response_owner_mismatch"))
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "previous_response_id is not available for this user")
+			return
+		}
+		reason, stateErr := h.gatewayService.GetOpenAIHTTPContinuationInvalidReason(c.Request.Context(), groupID, previousResponseID)
 		if stateErr != nil {
 			reqLog.Warn("openai.previous_response_invalid_state_lookup_failed", zap.Error(stateErr))
 			h.errorResponse(c, http.StatusServiceUnavailable, "session_state_unavailable", "Conversation session state is temporarily unavailable")
@@ -645,6 +624,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	// Get subscription info (may be nil)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
+	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 	if requestPlatform == service.PlatformOpenAI {
 		c.Request = c.Request.WithContext(service.WithOpenAIModelDispatchBudget(c.Request.Context()))
 	}
@@ -744,11 +724,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selectionCtx, parent := service.CodexOAuthSelectionParent(c.Request.Context(), c, previousResponseID)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
+			c.Request.Context(),
 			apiKey.GroupID,
-			parent,
+			previousResponseID,
 			sessionHash,
 			forwardModel,
 			failedAccountIDs,
@@ -823,7 +802,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			zap.Float64("load_skew", scheduleDecision.LoadSkew),
 		)
 		account := selection.Account
-		if previousResponseID != "" && requestPlatform == service.PlatformOpenAI && !account.IsOpenAIApiKey() && !service.CodexOAuthParentAuthorized(c) {
+		if previousResponseID != "" && requestPlatform == service.PlatformOpenAI && !account.IsOpenAIApiKey() {
 			// The public Responses HTTP API supports previous_response_id on API-key
 			// accounts. OAuth/SetupToken upstreams do not, so keep searching instead
 			// of silently deleting continuation state from a mixed account pool.
@@ -871,14 +850,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		account = selection.Account
-		if err := h.gatewayService.CheckCodexOAuthSelected(c.Request.Context(), c, account); err != nil {
-			if accountReleaseFunc != nil {
-				accountReleaseFunc()
-			}
-			status, code, message, _ := service.CodexSessionErrorDetails(err)
-			h.handleStreamingAwareError(c, status, code, message, streamStarted)
-			return
-		}
 		releaseAccount := func() {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
@@ -983,7 +954,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if apiKey.GroupID != nil {
 				groupID = *apiKey.GroupID
 			}
-			stateErr := h.gatewayService.InvalidateOpenAIHTTPContinuation(c.Request.Context(), c, groupID, service.CodexOAuthRoutingParent(c, previousResponseID), sessionHash, account.ID)
+			stateErr := h.gatewayService.InvalidateOpenAIHTTPContinuation(c.Request.Context(), c, groupID, previousResponseID, sessionHash, account.ID)
 			submitResponsesUsage(result)
 			if stateErr != nil {
 				reqLog.Warn("openai.session_blocked_state_write_failed", zap.Int64("account_id", account.ID), zap.Error(stateErr))
@@ -996,20 +967,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					h.handleStreamingAwareError(c, http.StatusConflict, "conversation_session_expired", service.OpenAIConversationSessionExpiredClientMessage, streamStarted || c.Writer.Written())
 				}
 			}
-			return
-		}
-		if errors.Is(err, service.ErrCodexUpstreamExecutionUncertain) {
-			if result.HasPartialCodexUsage() && service.GetOpsCyberPolicy(c) == nil {
-				submitResponsesUsage(result)
-			}
-			h.handleStreamingAwareErrorWithCode(c, http.StatusConflict, "upstream_error", "upstream_execution_uncertain", codexUncertainMessage, streamStarted || c.Writer.Written(), true)
-			return
-		}
-		if status, code, message, ok := service.CodexSessionErrorDetails(err); ok {
-			if result.HasPartialCodexUsage() && service.GetOpsCyberPolicy(c) == nil {
-				submitResponsesUsage(result)
-			}
-			h.handleStreamingAwareErrorWithCode(c, status, code, code, message, streamStarted || c.Writer.Written(), true)
 			return
 		}
 		if err != nil {
@@ -1159,7 +1116,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		if result != nil {
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
-			if !result.CodexOAuthTurn && account.Type == service.AccountTypeOAuth && !account.IsShadow() {
+			if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 			}
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
@@ -2971,8 +2928,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			wsRouteModel = decision.UpstreamModel
 		}
 	}
-	standardCodexRoute := isBareOpenAIResponsesPath(c) && openAICompatibleRequestPlatform(c.Request.Context(), apiKey) == service.PlatformOpenAI
-	c.Request = c.Request.WithContext(h.gatewayService.WithCodexOAuthUpstreamSetting(c.Request.Context(), standardCodexRoute && !service.HasCompactionTriggerInInput(firstMessage)))
 	ctx = c.Request.Context()
 	if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
 		platform, ok := service.ResolvedTargetPlatformFromContext(ctx)
@@ -2987,45 +2942,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "previous_response_id must be a response.id (resp_*), not a message id")
 		return
 	}
-	// Legacy parents need an HTTP owner or a completed response on this socket.
-	// Codex parents are authorized by the receipt lookup for the current turn.
-	var lastCompleted atomic.Pointer[string]
-	openAIIngress := openAICompatibleRequestPlatform(ctx, apiKey) == service.PlatformOpenAI
-	validateLegacyParent := func(id string) error {
-		if !openAIIngress || id == "" || service.CodexOAuthParentAuthorized(c) {
-			return nil
-		}
-		if last := lastCompleted.Load(); last != nil && *last == id {
-			return nil
-		}
-		groupID := int64(0)
-		if apiKey.GroupID != nil {
-			groupID = *apiKey.GroupID
-		}
-		owned, err := h.gatewayService.ValidateOpenAIHTTPResponseOwner(ctx, groupID, id, subject.UserID, apiKey.ID)
-		if err != nil && !errors.Is(err, service.ErrStickySessionNotFound) {
-			return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "session_state_unavailable", err)
-		}
-		if !owned {
-			return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "conversation_session_expired", nil)
-		}
-		return nil
-	}
-	if standardCodexRoute {
-		if err := h.gatewayService.BeginCodexOAuthTurn(ctx, c, apiKey, subject.UserID, firstMessage, true); err != nil {
-			closeCodexSessionWS(ctx, wsConn, err)
-			return
-		}
-	}
-	if err := validateLegacyParent(previousResponseID); err != nil {
-		var closeErr *service.OpenAIWSClientCloseError
-		if errors.As(err, &closeErr) {
-			closeOpenAIClientWS(wsConn, closeErr.StatusCode(), closeErr.Reason())
-		}
-		return
-	}
 	firstMessageToolCoverage := service.AnalyzeToolCallOutputContextCoverageBytes(firstMessage)
-	previousResponseCanMove := !service.CodexOAuthParentAuthorized(c) && (!firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs)
+	previousResponseCanMove := !firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs
 	reqLog = reqLog.With(
 		zap.Bool("ws_ingress", true),
 		zap.String("session_initial_model", reqModel),
@@ -3180,18 +3098,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
-	type turnBillingIdentity struct {
-		payloadHash string
-		fallbackID  string
-	}
-	var billingIdentity atomic.Pointer[turnBillingIdentity]
-	freezeBillingIdentity := func(payload []byte) {
-		billingIdentity.Store(&turnBillingIdentity{
-			payloadHash: service.HashUsageRequestPayload(payload),
-			fallbackID:  "ws-turn:" + uuid.NewString(),
-		})
-	}
-	freezeBillingIdentity(firstMessage)
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		if account == nil || failoverErr == nil || failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero() {
@@ -3276,11 +3182,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selectionCtx, parent := service.CodexOAuthSelectionParent(ctx, c, previousResponseID)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
+			ctx,
 			apiKey.GroupID,
-			parent,
+			previousResponseID,
 			sessionHash,
 			wsForwardModel,
 			failedAccountIDs,
@@ -3313,13 +3218,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		account := selection.Account
-		if err := h.gatewayService.CheckCodexOAuthSelected(ctx, c, account); err != nil {
-			if selection.ReleaseFunc != nil {
-				selection.ReleaseFunc()
-			}
-			closeCodexSessionWS(ctx, wsConn, err)
-			return
-		}
 		accountMaxConcurrency := account.Concurrency
 		if selection.WaitPlan != nil && selection.WaitPlan.MaxConcurrency > 0 {
 			accountMaxConcurrency = selection.WaitPlan.MaxConcurrency
@@ -3430,6 +3328,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		)
 
 		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, _ := openAIReasoningEffortPolicyForRequest(c, apiKey)
+		var requestPayloadHash string
 		var turnStartsMu sync.Mutex
 		turnStarts := make(map[int]time.Time, 4)
 		recordTurnStart := func(turn int, startedAt time.Time) {
@@ -3462,7 +3361,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
 			return
 		}
-		initialCodexUpstream := h.gatewayService.CodexOAuthUpstreamEligible(ctx, account)
 		hooks := &service.OpenAIWSIngressHooks{
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         reqModel,
@@ -3472,24 +3370,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			ReasoningEffortMappings:     reasoningEffortMappings,
 			TurnStarted:                 recordTurnStart,
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
-				if turn > 1 {
-					freezeBillingIdentity(payload)
-					next := h.gatewayService.WithCodexOAuthUpstreamSetting(ctx, standardCodexRoute && !service.HasCompactionTriggerInInput(payload))
-					if standardCodexRoute {
-						if err := h.gatewayService.BeginCodexOAuthTurn(next, c, apiKey, subject.UserID, payload, true); err != nil {
-							return codexSessionWSError(ctx, wsConn, err)
-						}
-						if err := h.gatewayService.CheckCodexOAuthSelected(next, c, account); err != nil {
-							return codexSessionWSError(ctx, wsConn, err)
-						}
-					}
-					if err := validateLegacyParent(strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())); err != nil {
-						return err
-					}
-					if !h.gatewayService.CodexOAuthWSAdmissionCurrent(next, account, initialCodexUpstream) {
-						return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "Upstream transport changed; reconnect to continue", nil)
-					}
-				}
 				c.Set(securityAuditWSTurnContextKey, turn)
 				service.BeginOpsStreamTurn(c, turn)
 				setCyberTurnBody(turn, payload)
@@ -3620,16 +3500,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return checkSimpleModeTurnBilling()
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
-				if turnErr == nil && result != nil && (result.UpstreamTerminalEvent == "response.completed" || result.UpstreamTerminalEvent == "response.done") && result.ResponseID != "" {
-					id := result.ResponseID
-					lastCompleted.Store(&id)
-				}
-				h.gatewayService.TrackLegacyCodexSocketCompletion(c, account, result, turnErr)
-				identity := billingIdentity.Load()
-				requestPayloadHash := identity.payloadHash
-				if result != nil && result.CodexOAuthTurn && result.RequestID == "" {
-					result.RequestID = identity.fallbackID
-				}
 				turnStart := getTurnStart(turn)
 				cyberBlockBody := takeCyberTurnBody(turn)
 				// 每次 attempt 都清 cyber mark；failover 链结束前保留 recorded guard，
@@ -3670,11 +3540,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					cyberMarked && !h.cyberPolicyLogOnly(c, apiKey) && cyberBlockEligible,
 					turnErr,
 				)
-				if result != nil && result.CodexPrewarm {
-					return
-				}
 				if turnErr != nil {
-					if result == nil || (result.ImageCount <= 0 && !result.HasPartialCodexUsage()) {
+					if result == nil || result.ImageCount <= 0 {
 						return
 					}
 					// cyber 命中时该 turn 的用量已由 recordCyberPolicyIfMarked(forwardErrored=true)
@@ -3682,7 +3549,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					if service.GetOpsCyberPolicy(c) != nil {
 						return
 					}
-					reqLog.Warn("openai.websocket_partial_usage",
+					reqLog.Warn("openai.websocket_partial_error_with_image_result",
 						zap.Int64("account_id", account.ID),
 						zap.Int("image_count", result.ImageCount),
 						zap.Error(turnErr),
@@ -3699,7 +3566,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					zap.String("billing_model", result.BillingModel),
 				)
 				// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
-				if !result.CodexOAuthTurn && account.Type == service.AccountTypeOAuth && !account.IsShadow() {
+				if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
 					h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, result.ResponseHeaders)
 				}
 				scheduleModel := turnUpstreamModel
@@ -3748,20 +3615,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// 说明该会话链不属于本次调度到的账号，原样转发会触发上游会话链鉴权失败（“鉴权失败，请检查 API Key”）。
 		// 故剥离首包里的 previous_response_id，改用首包内 input 重建上下文；带 function_call_output 的
 		// 工具续链无法重建，保持原样。仅作用于首轮首包，后续 turn 的续链由 WS 转发层既有逻辑处理。
-		if previousResponseID != "" && !scheduleDecision.StickyPreviousHit && !service.CodexOAuthParentAuthorized(c) {
-			if openAIIngress {
-				closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "conversation_session_expired")
-				return
-			}
-			if previousResponseCanMove {
-				wsFirstMessage = service.RemovePreviousResponseIDFromBody(wsFirstMessage)
-				reqLog.Debug("openai.websocket_previous_response_id_stripped_cross_group",
-					zap.Int64("account_id", account.ID),
-					zap.String("schedule_layer", scheduleDecision.Layer),
-				)
-			}
+		if previousResponseID != "" && !scheduleDecision.StickyPreviousHit && previousResponseCanMove {
+			wsFirstMessage = service.RemovePreviousResponseIDFromBody(wsFirstMessage)
+			reqLog.Debug("openai.websocket_previous_response_id_stripped_cross_group",
+				zap.Int64("account_id", account.ID),
+				zap.String("schedule_layer", scheduleDecision.Layer),
+			)
 		}
 
+		// WebSocket 首包可能很大，hash 必须在 hooks 外算成字符串，避免 AfterTurn 闭包保活请求体。
+		requestPayloadHash = service.HashUsageRequestPayload(wsFirstMessage)
 		if preemptCtx, cleanupPreempt, armed := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(ctx, c, account, wsFirstMessage, wsConn); armed {
 			ctx = preemptCtx
 			defer cleanupPreempt()
@@ -3771,20 +3634,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(ctx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if err == nil {
 				reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
-				return
-			}
-			if errors.Is(err, service.ErrCodexUpstreamExecutionUncertain) {
-				writeCodexUncertainWSError(ctx, wsConn)
-				closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, codexUncertainMessage)
-				return
-			}
-			if _, _, _, ok := service.CodexSessionErrorDetails(err); ok {
-				var alreadyReported *service.OpenAIWSClientCloseError
-				if errors.As(err, &alreadyReported) {
-					closeOpenAIClientWS(wsConn, alreadyReported.StatusCode(), alreadyReported.Reason())
-				} else {
-					closeCodexSessionWS(ctx, wsConn, err)
-				}
 				return
 			}
 			if service.IsOpenAIWSSessionPreemptedError(err) {
@@ -3797,13 +3646,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				retryPayload, retryCurrentTurn := service.OpenAIWSCurrentTurnRetryPayload(err)
 				nextAttemptMessage, retrySafe := openAIWSNextAttemptMessage(wsAttemptMessage, retryPayload, retryCurrentTurn)
 				if !retrySafe {
-					if initialCodexUpstream && retryCurrentTurn {
-						if failoverErr.ShouldReportAccountScheduleFailure() {
-							h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, wsForwardModel, false, nil), false, nil, err)
-						}
-						closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
-						return
-					}
 					if retryCurrentTurn {
 						const reason = "cannot be safely replayed; please restart the conversation"
 						service.MarkOpsUpstreamFinalOutcome(c, failoverErr, http.StatusServiceUnavailable, "current_turn_replay_blocked")
@@ -4076,11 +3918,8 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 }
 
 func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
-	if result != nil && result.CodexPrewarm {
-		return
-	}
-	// Keep confirmed Codex turn usage on queue overflow, including partial text usage.
-	if result != nil && (result.CodexOAuthTurn || result.ImageCount > 0 || result.VideoCount > 0 ||
+	// Money-critical bills never drop on pool overflow: media, search surcharge, voice.
+	if result != nil && (result.ImageCount > 0 || result.VideoCount > 0 ||
 		result.SearchCount > 0 || result.WebSearchCalls > 0 || result.AudioUsage != nil) {
 		h.submitMandatoryUsageRecordTask(parent, task)
 		return
@@ -4818,39 +4657,6 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 
 	service.MarkOpsStreamFailure(c, errorType, errorCode, message, intendedStatus)
 	closeOpenAIClientWS(conn, closeStatus, message)
-}
-
-const codexUncertainMessage = "The upstream may already have executed this turn. Automatic replay stopped."
-
-func codexSessionWSError(ctx context.Context, conn *coderws.Conn, err error) error {
-	status, code, message, _ := service.CodexSessionErrorDetails(err)
-	payload, _ := json.Marshal(gin.H{"type": "error", "status": status, "error": gin.H{"type": code, "code": code, "message": message}})
-	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	_ = conn.Write(writeCtx, coderws.MessageText, payload)
-	closeCode := coderws.StatusPolicyViolation
-	if status == http.StatusServiceUnavailable {
-		closeCode = coderws.StatusTryAgainLater
-	}
-	return service.NewOpenAIWSClientCloseError(closeCode, message, err)
-}
-
-func closeCodexSessionWS(ctx context.Context, conn *coderws.Conn, err error) {
-	wsErr := codexSessionWSError(ctx, conn, err)
-	var closeErr *service.OpenAIWSClientCloseError
-	if errors.As(wsErr, &closeErr) {
-		closeOpenAIClientWS(conn, closeErr.StatusCode(), closeErr.Reason())
-	}
-}
-
-func writeCodexUncertainWSError(ctx context.Context, conn *coderws.Conn) {
-	payload, _ := json.Marshal(gin.H{
-		"type": "error", "status": http.StatusConflict,
-		"error": gin.H{"type": "server_error", "code": "upstream_execution_uncertain", "message": codexUncertainMessage},
-	})
-	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	_ = conn.Write(writeCtx, coderws.MessageText, payload)
 }
 
 func writeContentModerationWSError(ctx context.Context, conn *coderws.Conn, decision *service.ContentModerationDecision) {
