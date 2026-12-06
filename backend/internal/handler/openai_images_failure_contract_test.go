@@ -192,6 +192,72 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 	}
 }
 
+func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
+	const privateMessage = "private upstream prompt and path"
+	const localFile = `{"error":{"type":"invalid_request_error","code":"image_local_file_required","param":"prompt","message":"` + privateMessage + `"}}`
+	const textOnly = `{"error":{"type":"server_error","code":"image_text_only","param":null,"message":"` + privateMessage + `"}}`
+	const resultMissing = `{"error":{"type":"server_error","code":"image_result_missing","param":null,"message":"` + privateMessage + `"}}`
+	for _, tc := range []struct {
+		name          string
+		provider      imageFailureHTTPReply
+		requestStream bool
+		committed     bool
+		status        int
+		code          string
+		param         string
+	}{
+		{"local file", imageFailureHTTPReply{status: 422, body: localFile}, false, false, 422, "image_local_file_required", "prompt"},
+		{"text only", imageFailureHTTPReply{status: 502, body: textOnly}, true, false, 502, "image_text_only", ""},
+		{"image result missing", imageFailureHTTPReply{status: 502, body: resultMissing}, false, false, 502, "image_result_missing", ""},
+		{"committed stream", imageFailureHTTPReply{status: 422, body: localFile}, true, true, 200, "image_local_file_required", "prompt"},
+		{"malformed lookalike", imageFailureHTTPReply{status: 422, body: strings.Replace(localFile, `"prompt"`, `"model"`, 1)}, false, false, 502, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var accounts []service.Account
+			for i, baseURL := range []string{"http://kkai-chatgpt-web-image:8080/v1", "https://image.example/v1"} {
+				credentials := map[string]any{"api_key": "key", "base_url": baseURL, "pool_mode": true, "pool_mode_retry_status_codes": []any{422, 502}}
+				accounts = append(accounts, service.Account{ID: int64(i + 1), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: i, Credentials: credentials})
+			}
+			upstream := &imageFailureSequenceUpstream{replies: []imageFailureHTTPReply{tc.provider}}
+			h := newOpenAIImagesFailureHandler(t, accounts, upstream)
+			c, rec := newOpenAIResponsesFailoverTestContext(t, t.Context())
+			body := fmt.Sprintf(`{"model":"gpt-image-2.6-sunburst","prompt":"draw","stream":%t}`, tc.requestStream)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(body)).WithContext(t.Context())
+			c.Request.Header.Set("Content-Type", "application/json")
+			key, ok := middleware2.GetAPIKeyFromContext(c)
+			require.True(t, ok)
+			key.Group.AllowImageGeneration = true
+			if tc.committed {
+				c.Header("Content-Type", "text/event-stream")
+				c.Writer.Flush()
+				_, err := c.Writer.WriteString(": ping\n\n")
+				require.NoError(t, err)
+			}
+
+			h.Images(c)
+
+			require.Equal(t, []int64{1}, upstream.accountIDs)
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			require.Empty(t, rec.Result().Header.Get("Retry-After"))
+			response := rec.Body.String()
+			if tc.committed {
+				payload, ok := strings.CutPrefix(response, ": ping\n\nevent: error\ndata: ")
+				require.True(t, ok, response)
+				response = strings.TrimSpace(payload)
+			} else {
+				require.Equal(t, "exhausted", rec.Result().Header.Get("X-Sub2-Retry-Status"))
+			}
+			require.True(t, gjson.Valid(response), response)
+			require.Equal(t, tc.code, gjson.Get(response, "error.code").Str)
+			require.Equal(t, tc.param, gjson.Get(response, "error.param").Str)
+			require.False(t, gjson.Get(response, "error.metadata.kkai_image_outcome").Exists())
+			if tc.code != "" {
+				require.NotContains(t, response, privateMessage)
+			}
+		})
+	}
+}
+
 func TestOpenAIGatewayHandlerImages_WebImageAdmissionRetry(t *testing.T) {
 	const busy = `{"error":{"param":null,"type":"invalid_request_error","code":"server_busy","message":"Image workers or eligible accounts are busy."}}`
 	const success = `{"data":[{"b64_json":"AA=="}]}`
