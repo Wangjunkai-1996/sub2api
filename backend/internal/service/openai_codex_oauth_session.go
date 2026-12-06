@@ -108,7 +108,6 @@ func (s *codexClientSocket) publish(id string, receipt *codexReceipt, ttl time.D
 }
 
 type codexTurn struct {
-	apiKeyParent                                           *codexReceipt
 	ownershipOnly                                          bool
 	inputBody                                              []byte
 	turnID, observedRoute, observedState, acceptedEcho     string
@@ -282,9 +281,6 @@ func (s *OpenAIGatewayService) beginCodexOAuthTurn(ctx context.Context, c *gin.C
 		t.legacySocketParent = true
 		return nil
 	}
-	if t.owner == "" && t.registered && !known {
-		return rejectCodexContinuation(ctx, errCodexHidden, "relay_parent_unverified")
-	}
 	// Production always supplies the Redis adapter. Older isolated callers with
 	// no Codex setting or registered relay retain legacy-only authorization.
 	if s.codexState() == nil && !t.registered && !CodexOAuthUpstreamEnabled(ctx) {
@@ -295,20 +291,14 @@ func (s *OpenAIGatewayService) beginCodexOAuthTurn(ctx context.Context, c *gin.C
 		return err
 	}
 	if node == nil {
-		if t.registered {
-			return rejectCodexContinuation(ctx, errCodexHidden, "missing_parent_receipt")
-		}
+		// Only the original handler may authorize a legacy response ID.
+		// A miss supplies neither a signed parent nor an OAuth routing key.
 		return nil
 	}
-	switch node.AccountType {
-	case AccountTypeAPIKey:
-		t.apiKeyParent = node
-		return nil
-	case "", AccountTypeOAuth: // Original OAuth receipts omitted the account type.
-		t.parent = node
-	default:
+	if node.AccountType != "" && node.AccountType != AccountTypeOAuth {
 		return rejectCodexContinuation(ctx, errCodexHidden, "unsupported_parent_receipt")
 	}
+	t.parent = node
 	if !CodexOAuthUpstreamEnabled(ctx) {
 		if CodexOAuthUpstreamSettingUnavailable(ctx) {
 			return errCodexState
@@ -320,13 +310,6 @@ func (s *OpenAIGatewayService) beginCodexOAuthTurn(ctx context.Context, c *gin.C
 		t.scope = node.Session
 	}
 	return nil
-}
-
-// Shared API-key continuations keep the provider's raw routing ID. The
-// signed user's receipt authorizes only the API-key account that issued it.
-func OpenAIResponseParentAuthorized(c *gin.Context) bool {
-	t := currentCodexTurn(c)
-	return t != nil && (t.parent != nil || t.apiKeyParent != nil)
 }
 
 func CodexOAuthParentAuthorized(c *gin.Context) bool {
@@ -346,14 +329,7 @@ func (s *OpenAIGatewayService) CheckCodexOAuthSelected(ctx context.Context, c *g
 	if t == nil || account == nil {
 		return nil
 	}
-	if t.apiKeyParent != nil && (!account.IsOpenAIApiKey() || account.ID != t.apiKeyParent.Account) {
-		return errCodexExpired
-	}
-	parent := t.parent
-	if t.apiKeyParent != nil {
-		parent = t.apiKeyParent
-	}
-	if parent != nil && parent.Egress != nil && *parent.Egress != codexEgressForAccount(account) {
+	if t.parent != nil && t.parent.Egress != nil && *t.parent.Egress != codexEgressForAccount(account) {
 		return rejectCodexContinuation(ctx, errCodexExpired, "parent_egress_changed")
 	}
 	if t.ownershipOnly {
@@ -433,11 +409,9 @@ func CodexSessionErrorDetails(err error) (int, string, string, bool) {
 	return stateErr.Status, stateErr.Code, stateErr.Message, true
 }
 
-// Use the ownership-scoped session only for the OAuth state paths (or for a
-// registered relay during preselection). Other protocol handlers retain their
-// existing account-affinity keys.
+// Scope the upstream session after the selected account is known.
 func codexScopedSession(c *gin.Context) string {
-	if t := currentCodexTurn(c); t != nil && !t.ownershipOnly && (t.registered || t.isolate) {
+	if t := currentCodexTurn(c); t != nil && t.isolate {
 		return t.scope
 	}
 	return ""
@@ -518,7 +492,6 @@ type codexRoutingParent struct {
 	id      string
 	account int64
 	group   int64
-	apiKey  bool
 	egress  *codexReceiptEgress
 }
 
@@ -529,9 +502,6 @@ func verifiedCodexRoutingParent(c *gin.Context, id string) (codexRoutingParent, 
 	}
 	if t.parent != nil {
 		return codexRoutingParent{id: t.routingID(id), account: t.parent.Account, group: t.group, egress: t.parent.Egress}, true
-	}
-	if t.apiKeyParent != nil {
-		return codexRoutingParent{id: id, account: t.apiKeyParent.Account, group: t.group, egress: t.apiKeyParent.Egress, apiKey: true}, true
 	}
 	return codexRoutingParent{}, false
 }

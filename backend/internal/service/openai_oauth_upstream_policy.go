@@ -19,8 +19,8 @@ const (
 )
 
 // WithCodexOAuthUpstreamSetting reads the shared setting once per logical turn.
-// Existing shared relays collect signed receipts with legacy transport until
-// the operator turns on OAuth forwarding. Fresh installs store true explicitly.
+// Existing shared relays keep legacy transport until both slots can read OAuth
+// receipts and the operator enables forwarding. Fresh installs store true.
 func (s *OpenAIGatewayService) WithCodexOAuthUpstreamSetting(ctx context.Context, standard bool) context.Context {
 	setting := codexOAuthOff
 	if standard {

@@ -562,7 +562,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if apiKey.GroupID != nil {
 			groupID = *apiKey.GroupID
 		}
-		if !service.OpenAIResponseParentAuthorized(c) {
+		if !service.CodexOAuthParentAuthorized(c) {
 			owned, ownershipErr := h.gatewayService.ValidateOpenAIHTTPResponseOwner(
 				c.Request.Context(),
 				groupID,
@@ -2992,7 +2992,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	var lastCompleted atomic.Pointer[string]
 	openAIIngress := openAICompatibleRequestPlatform(ctx, apiKey) == service.PlatformOpenAI
 	validateLegacyParent := func(id string) error {
-		if !openAIIngress || id == "" || service.OpenAIResponseParentAuthorized(c) {
+		if !openAIIngress || id == "" || service.CodexOAuthParentAuthorized(c) {
 			return nil
 		}
 		if last := lastCompleted.Load(); last != nil && *last == id {
@@ -3025,7 +3025,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	firstMessageToolCoverage := service.AnalyzeToolCallOutputContextCoverageBytes(firstMessage)
-	previousResponseCanMove := !service.OpenAIResponseParentAuthorized(c) && (!firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs)
+	previousResponseCanMove := !service.CodexOAuthParentAuthorized(c) && (!firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs)
 	reqLog = reqLog.With(
 		zap.Bool("ws_ingress", true),
 		zap.String("session_initial_model", reqModel),

@@ -1316,10 +1316,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					observeOpenAI429RecoveryOutput(ctx, account, payload, "")
 				}
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
-					eventType, responseID, _ := parseOpenAIWSEventEnvelope(payload)
-					if s.recordSharedAPIKeyCompletion(ctx, c, account, eventType, payload) {
-						bindResponseRouting(responseID)
-					}
 					turnLifecycle.beginTerminalWrite()
 				}
 			},

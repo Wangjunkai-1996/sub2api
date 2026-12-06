@@ -2742,9 +2742,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				return resultWithUsage(), newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
 			}
-			if !suppressCurrentEvent && !sawFailedEvent {
-				s.recordSharedAPIKeyCompletion(ctx, c, account, eventType, dataBytes)
-			}
 			if firstTokenMs == nil && openAIStreamDataStartsTTFT(trimmedData, eventType, forceFlushFailedEvent, ttftMode) {
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
@@ -2974,7 +2971,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		s.noteStagedOpenAICodexTurnStateCommitted(c, account, c.Writer.Header())
 	}
-	s.writeOpenAIFinalResponse(ctx, c, account, resp.StatusCode, contentType, body, "json", body, false)
+	writeOpenAIFinalResponse(c, resp.StatusCode, contentType, body, false)
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
 		usage:            usage,
@@ -3057,7 +3054,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		s.noteStagedOpenAICodexTurnStateCommitted(c, account, c.Writer.Header())
 	}
-	s.writeOpenAIFinalResponse(c.Request.Context(), c, account, resp.StatusCode, contentType, body, terminalType, terminalPayload, true)
+	writeOpenAIFinalResponse(c, resp.StatusCode, contentType, body, true)
 
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,

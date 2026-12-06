@@ -132,8 +132,9 @@ func TestCodexInterprojectSub2(t *testing.T) {
 		Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "test-only", "chatgpt_account_id": "example"},
 		Extra: map[string]any{"openai_oauth_responses_websockets_v2_mode": service.OpenAIWSIngressModeOff}}
 	fallback := &codexRouteHTTP{}
+	settings := &contentModerationHandlerSettingRepo{values: map[string]string{service.SettingKeyOpenAIOAuthCodexUpstreamEnabled: "true"}}
 	instance := func() *gin.Engine {
-		_, router := continuationTestGatewayWithAccounts(t, &openAIWSUsageHandlerAccountRepoStub{account: account}, fallback, cache, &codexRouteSettings{}, attribution)
+		_, router := continuationTestGatewayWithAccounts(t, &openAIWSUsageHandlerAccountRepoStub{account: account}, fallback, cache, settings, attribution)
 		return router
 	}
 	first, second := instance(), instance()

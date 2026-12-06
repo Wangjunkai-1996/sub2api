@@ -196,7 +196,9 @@ func TestCodexOAuthAnonymousSocketAndFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	other := codexTestRequest(0, "spoofed")
-	require.ErrorIs(t, s.BeginCodexOAuthTurn(ctx, other, key, key.UserID, child, true), errCodexHidden)
+	require.NoError(t, s.BeginCodexOAuthTurn(ctx, other, key, key.UserID, child, true))
+	require.False(t, CodexOAuthParentAuthorized(other))
+	require.ErrorIs(t, s.CheckCodexOAuthSelected(ctx, other, a), errCodexHidden)
 	require.Empty(t, s.cache.(*codexSessionTestCache).state)
 }
 
@@ -387,7 +389,7 @@ func TestCodexOAuthOutputItemPrefixMetadata(t *testing.T) {
 	}
 }
 
-func TestCodexOAuthUnsignedSharedAPIKeyResponseHasNoOwner(t *testing.T) {
+func TestCodexOAuthUnsignedSharedAPIKeyRetainsLegacyOwner(t *testing.T) {
 	s, key, _ := newCodexSessionTest()
 	c := codexTestRequest(0, "window")
 	ctx := c.Request.Context()
@@ -398,6 +400,6 @@ func TestCodexOAuthUnsignedSharedAPIKeyResponseHasNoOwner(t *testing.T) {
 	s.bindHTTPResponseAccount(ctx, c, account, "resp_unsigned")
 	owned, err := s.ValidateOpenAIHTTPResponseOwner(ctx, *key.GroupID, "resp_unsigned", key.UserID, key.ID)
 	require.NoError(t, err)
-	require.False(t, owned)
+	require.True(t, owned)
 	require.Empty(t, s.cache.(*codexSessionTestCache).state)
 }

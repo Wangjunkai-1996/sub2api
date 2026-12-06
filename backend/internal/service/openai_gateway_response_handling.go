@@ -983,9 +983,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				streamEarlyErr = markPreOutputFailoverSafe(newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID))
 				return
 			}
-			if !suppressCurrentEvent && !sawFailedEvent {
-				s.recordSharedAPIKeyCompletion(ctx, c, account, eventType, dataBytes)
-			}
 			if oversizedFirstSemanticLine {
 				// The complete data line has already been parsed as non-replayable.
 				// Commit only the bounded preamble, then stream this large semantic line
@@ -1786,8 +1783,7 @@ func mergeHostedImageGenToolUsage(imageGen gjson.Result, usage *OpenAIUsage) {
 
 // A buffered SSE response has been converted to JSON and needs its content
 // type replaced. Plain JSON preserves the response headers used by its caller.
-func (s *OpenAIGatewayService) writeOpenAIFinalResponse(ctx context.Context, c *gin.Context, account *Account, status int, contentType string, body []byte, terminal string, terminalPayload []byte, convertedSSE bool) {
-	s.recordSharedAPIKeyCompletion(ctx, c, account, terminal, terminalPayload)
+func writeOpenAIFinalResponse(c *gin.Context, status int, contentType string, body []byte, convertedSSE bool) {
 	if writeOpenAICompactSSEBridge(c, status, body) {
 		return
 	}
@@ -1890,12 +1886,10 @@ func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *g
 		bindingID = strings.TrimSpace(account.SelectedEgress.BindingID)
 	}
 	s.bindOpenAIResponseRouting(bindCtx, c, account, responseID, bindingID, "")
-	// Shared-channel users have separate ownership even when their Sub2 key is identical.
-	// Older processes must never receive a broader legacy owner for this response.
-	if turn := currentCodexTurn(c); turn != nil {
-		if (account.IsOpenAIApiKey() && turn.registered) || (account.IsOpenAIOAuth() && (turn.receipt != nil || turn.registered || !turn.direct)) {
-			return
-		}
+	// OAuth responses confined to a user or socket have no raw legacy owner.
+	if turn := currentCodexTurn(c); turn != nil && account.IsOpenAIOAuth() &&
+		(turn.receipt != nil || turn.registered || !turn.direct) {
+		return
 	}
 	if rawOwner, ok := c.Get(openAIHTTPResponseOwnerContextKey); ok {
 		if owner, ok := rawOwner.(openAIHTTPResponseOwner); ok && owner.userID > 0 && owner.apiKeyID > 0 {
@@ -2135,7 +2129,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponseWithGuard(ctx context.C
 	responseID := strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(body))
 	s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
-	s.writeOpenAIFinalResponse(ctx, c, account, resp.StatusCode, contentType, body, "json", body, false)
+	writeOpenAIFinalResponse(c, resp.StatusCode, contentType, body, false)
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
@@ -2284,7 +2278,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	}
 	responseID := strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(body))
 	s.bindHTTPResponseAccount(c.Request.Context(), c, account, responseID)
-	s.writeOpenAIFinalResponse(c.Request.Context(), c, account, resp.StatusCode, contentType, body, terminalType, terminalPayload, true)
+	writeOpenAIFinalResponse(c, resp.StatusCode, contentType, body, true)
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,

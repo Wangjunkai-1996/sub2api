@@ -865,11 +865,7 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	// A receipt binds its owner's response to the account that served the turn.
 	// Legacy OAuth continuations still require their original WS transport.
 	if parent, ok := ctx.Value(codexRoutingParentKey{}).(codexRoutingParent); ok {
-		eligible := account.IsOpenAIApiKey()
-		if !parent.apiKey {
-			eligible = s.CodexOAuthUpstreamEligible(ctx, account)
-		}
-		if parent.id != responseID || parent.account != account.ID || !eligible {
+		if parent.id != responseID || parent.account != account.ID || !s.CodexOAuthUpstreamEligible(ctx, account) {
 			return 0, nil, "", nil
 		}
 	} else if !account.IsOpenAIApiKey() && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
