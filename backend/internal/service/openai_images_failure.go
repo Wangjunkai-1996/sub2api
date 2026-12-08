@@ -197,11 +197,18 @@ func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
 	}
 	fields := gjson.ParseBytes(body).Map()
 	result := fields["error"]
-	if len(fields) != 1 || !result.IsObject() || len(result.Map()) != 4 ||
+	if len(fields) != 1 || !result.IsObject() ||
 		result.Get("message").Type != gjson.String || strings.TrimSpace(result.Get("message").Str) == "" {
 		return nil
 	}
 	code, kind, param := result.Get("code").Str, result.Get("type").Str, result.Get("param")
+	expectedFields := 4
+	if code == "image_upstream_quota_exhausted" && !param.Exists() {
+		expectedFields = 3
+	}
+	if len(result.Map()) != expectedFields {
+		return nil
+	}
 	err := &OpenAIImagesUpstreamError{StatusCode: status, ErrorType: kind, Code: code}
 	if status == http.StatusUnprocessableEntity && code == "image_local_file_required" &&
 		kind == "invalid_request_error" && param.Str == "prompt" {
@@ -209,7 +216,8 @@ func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
 		err.Message = "The upstream needs a local file or project to fulfill the prompt. Describe the image directly, upload a reference image through /v1/images/edits, or run the local project and save its output on your device."
 		return err
 	}
-	if status != http.StatusBadGateway || kind != "server_error" || !param.Exists() || param.Type != gjson.Null {
+	if status != http.StatusBadGateway || kind != "server_error" || param.Type != gjson.Null ||
+		(!param.Exists() && code != "image_upstream_quota_exhausted") {
 		return nil
 	}
 	switch code {
@@ -217,6 +225,8 @@ func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
 		err.Message = "The upstream replied with text and returned no image. Describe the desired image directly and include any required visual references."
 	case "image_result_missing":
 		err.Message = "The upstream signaled an image result or tool activity, but no image was available to return."
+	case "image_upstream_quota_exhausted":
+		err.Message = "The upstream account reported insufficient image generation quota."
 	default:
 		return nil
 	}
