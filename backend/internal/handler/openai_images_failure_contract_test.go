@@ -197,6 +197,7 @@ func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 	const localFile = `{"error":{"type":"invalid_request_error","code":"image_local_file_required","param":"prompt","message":"` + privateMessage + `"}}`
 	const textOnly = `{"error":{"type":"server_error","code":"image_text_only","param":null,"message":"` + privateMessage + `"}}`
 	const resultMissing = `{"error":{"type":"server_error","code":"image_result_missing","param":null,"message":"` + privateMessage + `"}}`
+	const quotaExhausted = `{"error":{"type":"server_error","code":"image_upstream_quota_exhausted","param":null,"message":"` + privateMessage + `"}}`
 	for _, tc := range []struct {
 		name          string
 		provider      imageFailureHTTPReply
@@ -209,6 +210,10 @@ func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 		{"local file", imageFailureHTTPReply{status: 422, body: localFile}, false, false, 422, "image_local_file_required", "prompt"},
 		{"text only", imageFailureHTTPReply{status: 502, body: textOnly}, true, false, 502, "image_text_only", ""},
 		{"image result missing", imageFailureHTTPReply{status: 502, body: resultMissing}, false, false, 502, "image_result_missing", ""},
+		{"upstream quota exhausted", imageFailureHTTPReply{status: 502, body: quotaExhausted}, false, false, 502, "image_upstream_quota_exhausted", ""},
+		{"upstream quota exhausted without param", imageFailureHTTPReply{status: 502, body: strings.Replace(quotaExhausted, `"param":null,`, "", 1)}, false, false, 502, "image_upstream_quota_exhausted", ""},
+		{"upstream quota exhausted committed stream", imageFailureHTTPReply{status: 502, body: quotaExhausted}, true, true, 200, "image_upstream_quota_exhausted", ""},
+		{"upstream quota exhausted unexpected field", imageFailureHTTPReply{status: 502, body: strings.Replace(quotaExhausted, `"param":null`, `"unknown":null`, 1)}, false, false, 502, "", ""},
 		{"committed stream", imageFailureHTTPReply{status: 422, body: localFile}, true, true, 200, "image_local_file_required", "prompt"},
 		{"malformed lookalike", imageFailureHTTPReply{status: 422, body: strings.Replace(localFile, `"prompt"`, `"model"`, 1)}, false, false, 502, "", ""},
 	} {
