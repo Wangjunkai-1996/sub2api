@@ -83,6 +83,10 @@ func isImageSafetyRefusalMessage(message string) bool {
 // ImageSafetyRecordInput 是一次图像上游安全拒绝的风控记录入参。
 type ImageSafetyRecordInput struct {
 	RequestID         string
+	NewAPIRequestID   string
+	NewAPIOrigin      string
+	NewAPIUserID      int64
+	NewAPITokenID     int64
 	UserID            int64
 	UserEmail         string
 	APIKeyID          int64
@@ -180,5 +184,5 @@ func formatImageSafetyUpstreamDetail(in ImageSafetyRecordInput) string {
 		}
 		detail += msg
 	}
-	return detail
+	return withVerifiedNewAPIAttribution(detail, in.NewAPIOrigin, in.NewAPIUserID, in.NewAPITokenID, in.NewAPIRequestID)
 }

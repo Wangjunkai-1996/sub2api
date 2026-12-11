@@ -164,7 +164,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnStripsSafetyReviewDetailsForClient(t *testin
 		t.Run(tt.name, func(t *testing.T) {
 			upstream := &httpUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK, Header: make(http.Header),
-				Body: io.NopCloser(strings.NewReader("data: " + tt.frame + "\n\n")),
+				Body: io.NopCloser(strings.NewReader("data: " + `{"type":"response.output_text.delta","delta":"ok"}` + "\n\ndata: " + tt.frame + "\n\n")),
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 			account := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
@@ -182,12 +182,13 @@ func TestProxyOpenAIWSHTTPBridgeTurnStripsSafetyReviewDetailsForClient(t *testin
 					return nil
 				},
 			)
-			require.Len(t, writes, 1)
+			require.Len(t, writes, 2)
+			require.Contains(t, string(writes[0]), "response.output_text.delta")
 			if tt.clean {
-				require.Equal(t, tt.frame, string(writes[0]))
+				require.Equal(t, tt.frame, string(writes[1]))
 				return
 			}
-			requireSafetyReviewStripped(t, writes[0])
+			requireSafetyReviewStripped(t, writes[1])
 		})
 	}
 }

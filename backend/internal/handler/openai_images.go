@@ -17,6 +17,24 @@ import (
 	"go.uber.org/zap"
 )
 
+// Once this request encounters the private dispatcher's admission limit, an
+// outer gateway must not reset its budget on a later terminal failure. A
+// successful fallback and an already-committed response keep their wire headers.
+type webImageRetryResponseWriter struct {
+	gin.ResponseWriter
+}
+
+func (w webImageRetryResponseWriter) WriteHeader(status int) {
+	if !w.Written() {
+		if status >= 400 && status <= 599 {
+			w.Header().Set("X-Sub2-Retry-Status", "exhausted")
+		} else if status >= 200 {
+			w.Header().Del("X-Sub2-Retry-Status")
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
 // Images handles OpenAI Images API requests.
 // POST /v1/images/generations
 // POST /v1/images/edits
@@ -73,6 +91,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	parsed.TrackRateLimitRejections(c)
+	effectiveStream := parsed.EffectiveStream()
 	requestModel := parsed.Model
 	ensureCompositeTargetPlatform(c, apiKey, requestModel)
 	clientRequestModel := clientRequestedModel(c, requestModel)
@@ -88,7 +108,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	reqLog = reqLog.With(
 		zap.String("model", clientRequestModel),
 		zap.String("routing_model", routingModel),
-		zap.Bool("stream", parsed.Stream),
+		zap.Bool("stream", effectiveStream),
 		zap.Bool("multipart", parsed.Multipart),
 		zap.String("capability", string(parsed.RequiredCapability)),
 		zap.String("img_quality", parsed.Quality),
@@ -111,8 +131,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		defer imageReleaseFunc()
 	}
 
-	setOpsRequestContext(c, clientRequestModel, parsed.Stream)
-	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(parsed.Stream, false)))
+	setOpsRequestContext(c, clientRequestModel, effectiveStream)
+	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(effectiveStream, false)))
 
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, routingModel)
 
@@ -125,7 +145,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
-	userReleaseFunc, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, parsed.Stream, &streamStarted, reqLog)
+	userReleaseFunc, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, effectiveStream, &streamStarted, reqLog)
 	if !acquired {
 		return
 	}
@@ -157,6 +177,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
 	requestCtx := service.WithOpenAIImageSizeRouting(service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context())), parsed.Size)
+	c.Request = c.Request.WithContext(requestCtx)
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -164,6 +185,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
+	// All private web-image accounts point at one dispatcher. After an admission
+	// rejection only the authorized retry may send another POST to that resource.
+	webImageBusy := false
+	var webImageRetryAccount int64
 	stopJSONKeepalive := func() {}
 	jsonKeepaliveStarted := false
 	defer func() { stopJSONKeepalive() }()
@@ -184,6 +209,16 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				reqLog.Info("openai.images.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if lastFailoverErr != nil && lastFailoverErr.Reason == service.ChatGPTWebImageAdmissionBusy && errors.Is(err, service.ErrNoAvailableAccounts) {
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+				return
+			}
+			if waitForOpenAI429Selection(c, err, len(failedAccountIDs)) {
+				continue
+			}
+			if h.handleOpenAIDeferredSelection(c, err, streamStarted, false) {
+				return
+			}
 			reqLog.Warn("openai.images.account_select_failed",
 				zap.Error(err),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
@@ -195,14 +230,14 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					return
 				}
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, clientRequestModel, routingModel, service.PlatformOpenAI)
+				cls = classifySelectionFailureError(err, cls)
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
-				message := cls.Message
 				if !cls.ModelNotFound {
-					message = "No available compatible accounts"
+					cls.Message = "No available compatible accounts"
 				}
-				h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
+				h.handleSelectionFailure(c, cls, streamStarted)
 				return
 			}
 			if lastFailoverErr != nil {
@@ -213,15 +248,18 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if lastFailoverErr != nil && lastFailoverErr.Reason == service.ChatGPTWebImageAdmissionBusy {
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+				return
+			}
 			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, clientRequestModel, routingModel, service.PlatformOpenAI)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
-			message := cls.Message
 			if !cls.ModelNotFound {
-				message = "No available compatible accounts"
+				cls.Message = "No available compatible accounts"
 			}
-			h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
+			h.handleSelectionFailure(c, cls, streamStarted)
 			return
 		}
 
@@ -235,14 +273,31 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		)
 
 		account := selection.Account
-		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
-			return
+		if webImageBusy && service.IsChatGPTWebImageAccount(account) && account.ID != webImageRetryAccount {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			failedAccountIDs[account.ID] = struct{}{}
+			continue
 		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai.images.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
-		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, parsed.Stream, &streamStarted, reqLog)
+		var slotError openAISlotErrorWriter
+		if lastFailoverErr != nil && lastFailoverErr.Reason == service.ChatGPTWebImageAdmissionBusy {
+			// A local slot failure has not dispatched another image attempt.
+			slotError = func(int, string, string, string) {
+				if !failoverClientGone(c) {
+					h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+				}
+			}
+		}
+		accountReleaseFunc, slotResult := h.acquireOpenAIAccountSlot(c, apiKey.GroupID, sessionHash, selection, effectiveStream, &streamStarted, reqLog, slotError)
+		if slotResult == openAISlotAcquireReselect {
+			failedAccountIDs[account.ID] = struct{}{}
+			continue
+		}
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// Images 调度不装利润门，此分支实际不可达；防御性排除重选并受同一否决上限约束。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
@@ -254,9 +309,38 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		if slotResult != openAISlotAcquireOK {
 			return
 		}
-
+		account = selection.Account
+		if rejectSelectedAccountIfModerated(c, account.ID, accountReleaseFunc, h.openAISecurityAuditError) {
+			return
+		}
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
-		if !parsed.Stream && !jsonKeepaliveStarted {
+		if service.IsChatGPTWebImageAccount(account) {
+			if webImageBusy {
+				if account.ID != webImageRetryAccount || !account.IsPoolMode() || account.GetPoolModeRetryCount() == 0 || !account.IsPoolModeRetryableStatus(http.StatusTooManyRequests) {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					failedAccountIDs[account.ID] = struct{}{}
+					continue
+				}
+				webImageRetryAccount = 0
+				if failoverClientGone(c) {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					return
+				}
+			}
+			// An uncertain response needs its retry-exhausted header before the
+			// wire status is committed. A previous account may have sent a beat.
+			if service.StopOpenAIImagesJSONKeepaliveCommitted(c) || (webImageBusy && c.Writer.Written()) {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+				return
+			}
+		} else if !effectiveStream && !jsonKeepaliveStarted {
 			stopJSONKeepalive = service.StartOpenAIImagesJSONKeepalive(c, h.openAIImagesJSONKeepaliveInterval())
 			jsonKeepaliveStarted = true
 		}
@@ -328,6 +412,28 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						)
 						return
 					}
+					if !failoverErr.ShouldRetryNextAccount() {
+						if failoverErr.Reason == service.ChatGPTWebImageUncertainOutcome {
+							c.Header("X-Sub2-Retry-Status", "exhausted")
+							h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", failoverErr.ImageFailureMessage, streamStarted)
+							return
+						}
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
+					if failoverErr.Reason == service.ChatGPTWebImageAdmissionBusy {
+						lastFailoverErr = failoverErr
+						deadline, limited := requestCtx.Deadline()
+						if webImageBusy || c.Writer.Written() || (limited && !time.Now().Add(failoverErr.SameAccountRetryDelay).Before(deadline)) {
+							failoverErr.RetryableOnSameAccount = false
+						}
+						if !webImageBusy {
+							webImageBusy = true
+							if !c.Writer.Written() {
+								c.Writer = webImageRetryResponseWriter{c.Writer}
+							}
+						}
+					}
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
@@ -339,15 +445,18 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
-								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 							}, failoverErr)
-							reqLog.Warn("openai.images.pool_mode_same_account_retry", retryFields...)
-							select {
-							case <-requestCtx.Done():
+							reqLog.Warn("openai.images.same_account_retry", retryFields...)
+							sleepWithContext(requestCtx, retryDelay)
+							if failoverClientGone(c) {
 								return
-							case <-time.After(retryDelay):
 							}
-							continue
+							if sameAccountRetryDeadlineAllows(failoverErr) {
+								if failoverErr.Reason == service.ChatGPTWebImageAdmissionBusy {
+									webImageRetryAccount = account.ID
+								}
+								continue
+							}
 						}
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()

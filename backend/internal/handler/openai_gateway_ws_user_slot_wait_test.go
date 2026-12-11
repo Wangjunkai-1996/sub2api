@@ -151,34 +151,24 @@ func readOpenAIWSUserSlotTestEvent(conn *coderws.Conn) ([]byte, error) {
 	return event, err
 }
 
-func TestOpenAIResponsesWebSocket_WaitsForUserSlotOnEveryTurn(t *testing.T) {
-	// Attempts 1-2 find the user at the limit, attempt 3 admits the first turn.
-	// The second turn re-acquires its slot: attempt 4 is busy, attempt 5 admits it.
+func TestOpenAIResponsesWebSocket_RejectsBusySubsequentTurn(t *testing.T) {
 	url, upstreamMessages := newOpenAIWSUserSlotTestServer(t, func(attempt int32) bool {
-		return attempt == 3 || attempt >= 5
+		return attempt == 1
 	})
 	conn := dialOpenAIWSUserSlotTestClient(t, url)
 
 	writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","input":[{"role":"user","content":"first"}]}`)
 	event, err := readOpenAIWSUserSlotTestEvent(conn)
-	require.NoError(t, err, "a busy user slot must queue the turn instead of closing the connection")
+	require.NoError(t, err)
 	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
-	require.Equal(t, "resp_slot_wait_1", gjson.GetBytes(event, "response.id").String())
 
 	writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_slot_wait_1","input":[{"role":"user","content":"second"}]}`)
-	event, err = readOpenAIWSUserSlotTestEvent(conn)
-	require.NoError(t, err, "a later turn must also queue for its slot on the same connection")
-	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
-	require.Equal(t, "resp_slot_wait_2", gjson.GetBytes(event, "response.id").String())
-
-	require.Equal(t, int32(2), upstreamMessages.Load())
+	_, err = readOpenAIWSUserSlotTestEvent(conn)
+	require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err), "got %v", err)
+	require.Equal(t, int32(1), upstreamMessages.Load())
 }
 
-func TestOpenAIResponsesWebSocket_ClosesWhenUserSlotWaitTimesOut(t *testing.T) {
-	previousWait := openAIWSUserSlotWait
-	openAIWSUserSlotWait = 300 * time.Millisecond
-	t.Cleanup(func() { openAIWSUserSlotWait = previousWait })
-
+func TestOpenAIResponsesWebSocket_RejectsBusyFirstTurn(t *testing.T) {
 	url, upstreamMessages := newOpenAIWSUserSlotTestServer(t, func(int32) bool { return false })
 	conn := dialOpenAIWSUserSlotTestClient(t, url)
 

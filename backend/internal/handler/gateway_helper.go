@@ -234,6 +234,14 @@ func (h *ConcurrencyHelper) TryAcquireUserSlot(ctx context.Context, userID int64
 	return result.ReleaseFunc, true, nil
 }
 
+func (h *ConcurrencyHelper) TryAcquireUserSlotForAPIKey(ctx context.Context, userID int64, maxConcurrency int, apiKeyID int64) (func(), bool, error) {
+	release, acquired, err := h.TryAcquireUserSlot(ctx, userID, maxConcurrency)
+	if err != nil || !acquired {
+		return release, acquired, err
+	}
+	return h.withAPIKeySlot(ctx, apiKeyID, release), true, nil
+}
+
 // AcquireUserSlotForAPIKeyWithWait acquires a user concurrency slot for a
 // connection that cannot carry SSE pings, such as a WebSocket turn. Like the
 // HTTP path, it waits in the bounded per-user queue for up to timeout instead

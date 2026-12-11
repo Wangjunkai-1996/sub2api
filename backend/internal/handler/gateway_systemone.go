@@ -142,6 +142,7 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
 				reqLog.Warn("systemone.select_account_no_available", zap.Bool("model_not_found", cls.ModelNotFound), zap.Error(err))
+				cls.applyRetryAfter(c)
 				h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
 				return
 			}

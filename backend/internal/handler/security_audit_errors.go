@@ -264,39 +264,6 @@ func googleSecurityAuditError(c *gin.Context, decision *securityaudit.Decision) 
 	}})
 }
 
-func writeSecurityAuditWSError(ctx context.Context, conn *coderws.Conn, decision *securityaudit.Decision) {
-	if conn == nil || decision == nil {
-		return
-	}
-	if decision.Legacy != nil && decision.Legacy.Blocked {
-		legacy := decision.Legacy
-		writeContentModerationWSError(ctx, conn, (legacyContentModerationDecision{legacy}).toService())
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	payload, err := json.Marshal(gin.H{
-		"event_id": "evt_prompt_guard_rejected", "type": "error",
-		"error": gin.H{"type": "invalid_request_error", "code": securityAuditErrorCode(decision), "message": securityAuditMessage(decision)},
-	})
-	if err != nil {
-		return
-	}
-	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	_ = conn.Write(writeCtx, coderws.MessageText, payload)
-}
-
-type legacyContentModerationDecision struct{ value *securityaudit.LegacyDecision }
-
-func (d legacyContentModerationDecision) toService() *service.ContentModerationDecision {
-	if d.value == nil {
-		return nil
-	}
-	return &service.ContentModerationDecision{Allowed: d.value.Allowed, Blocked: d.value.Blocked, Flagged: d.value.Flagged, Message: d.value.Message, StatusCode: d.value.StatusCode, Action: d.value.Action}
-}
-
 func securityAuditWSCloseStatus(decision *securityaudit.Decision) coderws.StatusCode {
 	if decision == nil {
 		return coderws.StatusInternalError
@@ -326,4 +293,22 @@ func securityAuditWSCloseReason(decision *securityaudit.Decision) string {
 		return securityaudit.ErrorCodeUnavailable
 	}
 	return code
+}
+
+func writeSecurityAuditWSError(ctx context.Context, conn *coderws.Conn, decision *securityaudit.Decision) {
+	if conn == nil || decision == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	payload, err := json.Marshal(gin.H{"event_id": "evt_prompt_guard_rejected", "type": "error", "error": gin.H{
+		"type": "invalid_request_error", "code": securityAuditErrorCode(decision), "message": securityAuditMessage(decision),
+	}})
+	if err != nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = conn.Write(writeCtx, coderws.MessageText, payload)
 }

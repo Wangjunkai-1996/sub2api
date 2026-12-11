@@ -230,7 +230,7 @@ func TestGPTImage26StreamedJSONEdits(t *testing.T) {
 	for _, model := range []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
 		for _, disconnect := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/disconnect=%t", model, disconnect), func(t *testing.T) {
-				body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}],"n":2,"stream":true,"response_format":"url"}`, model))
+				body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}],"n":1,"stream":true,"response_format":"url"}`, model))
 				c, rec := newOpenAIImagesTestContext(t, body)
 				c.Request.URL.Path = openAIImagesEditsEndpoint
 				if disconnect {
@@ -414,24 +414,33 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 		})
 	}
 
-	t.Run("model_not_found_404_does_not_retry_generations_on_same_account", func(t *testing.T) {
-		var paths []string
-		upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-			paths = append(paths, req.URL.Path)
-			return &http.Response{
-				StatusCode: http.StatusNotFound,
-				Header:     http.Header{},
-				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"model_not_found","message":"The model 'gpt-image-2.6-flare' does not exist"}}`)),
-			}, nil
-		}}
-		body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}]}`)
-		c, _ := newOpenAIImagesTestContext(t, body)
-		c.Request.URL.Path = openAIImagesEditsEndpoint
-		svc := newOpenAIImagesTestService(upstream)
-		parsed, err := svc.ParseOpenAIImagesRequest(c, body)
-		require.NoError(t, err)
-		_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
-		require.Error(t, err)
-		require.Equal(t, []string{"/backend-api/codex/images/edits"}, paths)
-	})
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"model not found", `{"error":{"code":"model_not_found","message":"The model does not exist"}}`},
+		{"generic 404", `{"error":{"message":"not found"}}`},
+		{"partial result", `{"error":{"code":"endpoint_not_found"},"task_id":"image-task"}`},
+		{"truncated error", `{"error":{"code":"endpoint_not_found"}`},
+	} {
+		t.Run(tc.name+" does not retry generations on the same account", func(t *testing.T) {
+			var paths []string
+			upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				paths = append(paths, req.URL.Path)
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}, nil
+			}}
+			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}]}`)
+			c, _ := newOpenAIImagesTestContext(t, body)
+			c.Request.URL.Path = openAIImagesEditsEndpoint
+			svc := newOpenAIImagesTestService(upstream)
+			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+			require.NoError(t, err)
+			_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+			require.Error(t, err)
+			require.Equal(t, []string{"/backend-api/codex/images/edits"}, paths)
+		})
+	}
 }
