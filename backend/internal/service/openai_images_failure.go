@@ -329,7 +329,7 @@ func webImageValidationParam(body []byte) string {
 // These errors describe a submitted turn. They never certify an admission
 // rejection or allow the gateway to replay the request on another account.
 func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
-	if status != http.StatusUnprocessableEntity && status != http.StatusBadGateway {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity && status != http.StatusBadGateway {
 		return nil
 	}
 	if !utf8.Valid(body) || !gjson.ValidBytes(body) || !readUniqueImageFailureJSON(json.NewDecoder(bytes.NewReader(body))) {
@@ -350,6 +350,11 @@ func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
 		return nil
 	}
 	err := &OpenAIImagesUpstreamError{StatusCode: status, ErrorType: kind, Code: code}
+	if status == http.StatusBadRequest && code == "content_policy_violation" &&
+		kind == "invalid_request_error" && param.Exists() && param.Type == gjson.Null {
+		err.Message = "The image request was blocked by upstream content policy."
+		return err
+	}
 	if status == http.StatusUnprocessableEntity && code == "image_local_file_required" &&
 		kind == "invalid_request_error" && param.Str == "prompt" {
 		err.Param = "prompt"

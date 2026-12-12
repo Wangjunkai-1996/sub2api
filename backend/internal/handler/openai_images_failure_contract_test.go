@@ -222,6 +222,7 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 
 func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 	const privateMessage = "private upstream prompt and path"
+	const contentPolicy = `{"error":{"type":"invalid_request_error","code":"content_policy_violation","param":null,"message":"` + privateMessage + `"}}`
 	const localFile = `{"error":{"type":"invalid_request_error","code":"image_local_file_required","param":"prompt","message":"` + privateMessage + `"}}`
 	const textOnly = `{"error":{"type":"server_error","code":"image_text_only","param":null,"message":"` + privateMessage + `"}}`
 	const resultMissing = `{"error":{"type":"server_error","code":"image_result_missing","param":null,"message":"` + privateMessage + `"}}`
@@ -236,6 +237,10 @@ func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 		code          string
 		param         string
 	}{
+		{"content policy", imageFailureHTTPReply{status: 400, body: contentPolicy}, false, false, 400, "content_policy_violation", ""},
+		{"content policy before stream", imageFailureHTTPReply{status: 400, body: contentPolicy}, true, false, 400, "content_policy_violation", ""},
+		{"content policy committed stream", imageFailureHTTPReply{status: 400, body: contentPolicy}, true, true, 200, "content_policy_violation", ""},
+		{"content policy without param", imageFailureHTTPReply{status: 400, body: strings.Replace(contentPolicy, `"param":null,`, "", 1)}, false, false, 502, "upstream_outcome_unknown", ""},
 		{"local file", imageFailureHTTPReply{status: 422, body: localFile}, false, false, 422, "image_local_file_required", "prompt"},
 		{"text only", imageFailureHTTPReply{status: 502, body: textOnly}, true, false, 502, "image_text_only", ""},
 		{"image result missing", imageFailureHTTPReply{status: 502, body: resultMissing}, false, false, 502, "image_result_missing", ""},
@@ -286,6 +291,10 @@ func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 			require.True(t, gjson.Valid(response), response)
 			require.Equal(t, tc.code, gjson.Get(response, "error.code").Str)
 			require.Equal(t, tc.param, gjson.Get(response, "error.param").Str)
+			if tc.code == "content_policy_violation" {
+				require.Equal(t, "invalid_request_error", gjson.Get(response, "error.type").Str)
+				require.Equal(t, "The image request was blocked by upstream content policy.", gjson.Get(response, "error.message").Str)
+			}
 			require.False(t, gjson.Get(response, "error.metadata.kkai_image_outcome").Exists())
 			if tc.committed {
 				require.Equal(t, "exhausted", gjson.Get(response, "error.metadata.kkai_image_retry_status").Str)
