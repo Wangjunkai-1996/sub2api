@@ -178,6 +178,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
 	requestCtx := service.WithOpenAIImageSizeRouting(service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context())), parsed.Size)
 	c.Request = c.Request.WithContext(requestCtx)
+	h.gatewayService.SetImageRetryScope(requestCtx, apiKey.GroupID, routingModel, parsed)
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -331,15 +332,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					return
 				}
 			}
-			// An uncertain response needs its retry-exhausted header before the
-			// wire status is committed. A previous account may have sent a beat.
-			if service.StopOpenAIImagesJSONKeepaliveCommitted(c) || (webImageBusy && c.Writer.Written()) {
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
-				return
-			}
+			service.StopOpenAIImagesJSONKeepaliveCommitted(c)
 		} else if !effectiveStream && !jsonKeepaliveStarted {
 			stopJSONKeepalive = service.StartOpenAIImagesJSONKeepalive(c, h.openAIImagesJSONKeepaliveInterval())
 			jsonKeepaliveStarted = true
@@ -397,14 +390,6 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), false, nil, err)
-					if service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
-						reqLog.Warn("openai.images.upstream_failover_skipped_after_flush",
-							zap.Int64("account_id", account.ID),
-							zap.Int("upstream_status", failoverErr.StatusCode),
-						)
-						h.handleFailoverExhausted(c, failoverErr, true)
-						return
-					}
 					if failoverClientGone(c) {
 						reqLog.Info("openai.images.failover_aborted_client_disconnected",
 							zap.Int64("account_id", account.ID),
@@ -412,13 +397,33 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						)
 						return
 					}
+					if failoverErr.Reason == service.ChatGPTWebImageUncertainOutcome {
+						h.handleImageUnconfirmedOutcome(c, streamStarted)
+						return
+					}
 					if !failoverErr.ShouldRetryNextAccount() {
-						if failoverErr.Reason == service.ChatGPTWebImageUncertainOutcome {
-							c.Header("X-Sub2-Retry-Status", "exhausted")
-							h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", failoverErr.ImageFailureMessage, streamStarted)
-							return
-						}
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
+					if blocked, unknown := parsed.ImageRetryBlocked(); blocked {
+						reqLog.Warn("openai.images.upstream_retry_stopped",
+							zap.Int64("account_id", account.ID),
+							zap.Int("upstream_status", failoverErr.StatusCode),
+							zap.Bool("outcome_unknown", unknown),
+						)
+						if unknown {
+							h.handleImageUnconfirmedOutcome(c, streamStarted)
+						} else {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						}
+						return
+					}
+					if service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
+						reqLog.Warn("openai.images.upstream_failover_skipped_after_flush",
+							zap.Int64("account_id", account.ID),
+							zap.Int("upstream_status", failoverErr.StatusCode),
+						)
+						h.handleFailoverExhausted(c, failoverErr, openAIImagesErrorStreamStarted(c, streamStarted))
 						return
 					}
 					if failoverErr.Reason == service.ChatGPTWebImageAdmissionBusy {
@@ -560,6 +565,18 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		)
 		return
 	}
+}
+
+func (h *OpenAIGatewayHandler) handleImageUnconfirmedOutcome(c *gin.Context, streamStarted bool) {
+	service.MarkOpenAIImagesRetryExhausted(c)
+	h.handleStreamingAwareErrorWithCode(c, http.StatusBadGateway, "upstream_error", "upstream_outcome_unknown", "The image provider did not return a confirmed outcome", openAIImagesErrorStreamStarted(c, streamStarted), false)
+}
+
+func openAIImagesErrorStreamStarted(c *gin.Context, streamStarted bool) bool {
+	if c.Writer.Written() {
+		return strings.HasPrefix(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream")
+	}
+	return streamStarted
 }
 
 func (h *OpenAIGatewayHandler) openAIImagesJSONKeepaliveInterval() time.Duration {

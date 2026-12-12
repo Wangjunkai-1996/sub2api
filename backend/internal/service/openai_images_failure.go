@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -65,8 +67,14 @@ var (
 // or the transport proves it never sent the request. Account and batch retries
 // share the same counter, even when the parsed request is copied.
 type imageRejectionEvidence struct {
-	outstanding     int
-	lastRateLimited bool
+	outstanding              int
+	lastRateLimited          bool
+	possiblySubmitted        int
+	dispatches               map[int]int
+	currentSlot              int
+	currentOutstanding       bool
+	currentPossiblySubmitted bool
+	requiresProof            func() bool
 }
 
 const imageRejectionEvidenceKey = "openai_images_rejection_evidence"
@@ -76,18 +84,150 @@ func (r *OpenAIImagesRequest) TrackRateLimitRejections(c *gin.Context) {
 	c.Set(imageRejectionEvidenceKey, r.rejectionEvidence)
 }
 
-func (e *imageRejectionEvidence) dispatch() {
-	if e != nil {
-		e.outstanding++
-		e.lastRateLimited = false
+func (e *imageRejectionEvidence) dispatch(slot int) {
+	if e == nil {
+		return
 	}
+	if e.dispatches == nil {
+		e.dispatches = make(map[int]int)
+	}
+	e.currentSlot = slot
+	e.currentOutstanding = true
+	e.currentPossiblySubmitted = true
+	e.outstanding++
+	e.possiblySubmitted++
+	e.dispatches[slot]++
+	e.lastRateLimited = false
 }
 
 func (e *imageRejectionEvidence) rejected(rateLimited bool) {
-	if e != nil && e.outstanding > 0 {
+	if e != nil && e.currentOutstanding {
+		e.currentOutstanding = false
 		e.outstanding--
 		e.lastRateLimited = rateLimited
 	}
+}
+
+// A legacy terminal error can finish an Images failure without proving that
+// the provider declined to start work. Only admission evidence clears both.
+func (e *imageRejectionEvidence) notSubmitted(rateLimited bool) {
+	if e != nil && e.currentPossiblySubmitted {
+		e.rejected(rateLimited)
+		e.currentPossiblySubmitted = false
+		e.possiblySubmitted--
+	}
+}
+
+func (e *imageRejectionEvidence) notSent() {
+	if e != nil && e.currentPossiblySubmitted {
+		e.notSubmitted(false)
+		e.dispatches[e.currentSlot]--
+	}
+}
+
+// SetImageRetryScope resolves the configured route on the first retry decision.
+// The result is request-local and includes paused bindings.
+func (s *OpenAIGatewayService) SetImageRetryScope(ctx context.Context, groupID *int64, model string, parsed *OpenAIImagesRequest) {
+	parsed.rejectionEvidence.requiresProof = sync.OnceValue(func() bool {
+		if s.accountRepo == nil {
+			return true
+		}
+		id := AccountListGroupUngrouped
+		if s.cfg.UsesSharedSimpleModePool() {
+			id = 0
+		} else if groupID != nil {
+			id = *groupID
+		}
+		accounts, err := s.accountRepo.ListAllWithFilters(ctx, PlatformOpenAI, AccountTypeAPIKey, "", "", id, "")
+		if err != nil {
+			return true
+		}
+		for i := range accounts {
+			account := &accounts[i]
+			if IsChatGPTWebImageAccount(account) && account.IsModelSupported(model) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// ImageRetryBlocked distinguishes an unconfirmed submission from a spent
+// alternate budget on a mixed route.
+func (r *OpenAIImagesRequest) ImageRetryBlocked() (blocked, outcomeUnknown bool) {
+	if !r.requiresImageAdmissionProof() {
+		return false, false
+	}
+	e := r.rejectionEvidence
+	if e.possiblySubmitted > 0 {
+		return true, true
+	}
+	for _, attempts := range e.dispatches {
+		if attempts > 1 {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func (r *OpenAIImagesRequest) requiresImageAdmissionProof() bool {
+	e := r.rejectionEvidence
+	return e != nil && e.requiresProof != nil && e.requiresProof()
+}
+
+func imageRequestRequiresAdmissionProof(c *gin.Context) bool {
+	if v, ok := c.Get(imageRejectionEvidenceKey); ok {
+		e, _ := v.(*imageRejectionEvidence)
+		return e != nil && e.requiresProof != nil && e.requiresProof()
+	}
+	return false
+}
+
+func trustedOpenAIImageHTTPResponse(outbound *http.Request, resp *http.Response, oauth bool) bool {
+	if outbound == nil || outbound.URL == nil || outbound.Method != http.MethodPost ||
+		resp == nil || resp.Request == nil || resp.Request.URL == nil || resp.Request.Method != http.MethodPost ||
+		resp.Request.Response != nil || resp.Request.URL.String() != outbound.URL.String() {
+		return false
+	}
+	u := resp.Request.URL
+	if u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	switch u.Host {
+	case "api.openai.com":
+		return !oauth && (u.Path == openAIImagesGenerationsEndpoint || u.Path == openAIImagesEditsEndpoint)
+	case "chatgpt.com":
+		return oauth && (u.Path == "/backend-api/codex/responses" || u.Path == "/backend-api/codex/images/generations" || u.Path == "/backend-api/codex/images/edits")
+	default:
+		return false
+	}
+}
+
+const imageRetryExhaustedKey = "openai_images_retry_exhausted"
+
+func MarkOpenAIImagesRetryExhausted(c *gin.Context) {
+	StopOpenAIImagesJSONKeepaliveCommitted(c)
+	if !c.Writer.Written() {
+		c.Header("X-Sub2-Retry-Status", "exhausted")
+	}
+	c.Set(imageRetryExhaustedKey, true)
+}
+
+// OpenAIImagesErrorMetadata preserves the original JSON financial condition.
+// The stop-only marker can also travel on committed JSON or SSE responses.
+// The legacy provider failure keeps its established settlement envelope.
+func OpenAIImagesErrorMetadata(c *gin.Context, status int, errType, code string, stream bool) gin.H {
+	var metadata gin.H
+	if !stream {
+		metadata = ImageRateLimitRejectionMetadata(c, status, errType)
+	}
+	if code != "image_provider_error" && c != nil && c.Writer.Written() && c.GetBool(imageRetryExhaustedKey) {
+		if metadata == nil {
+			metadata = gin.H{}
+		}
+		metadata["kkai_image_retry_status"] = "exhausted"
+	}
+	return metadata
 }
 
 // An HTTP response must contain exactly one error envelope, without task IDs,
@@ -225,6 +365,8 @@ func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
 		err.Message = "The upstream replied with text and returned no image. Describe the desired image directly and include any required visual references."
 	case "image_result_missing":
 		err.Message = "The upstream signaled an image result or tool activity, but no image was available to return."
+	case "image_request_timeout":
+		err.Message = "The image provider did not return a result before the deadline."
 	case "image_upstream_quota_exhausted":
 		err.Message = "The upstream account reported insufficient image generation quota."
 	default:
@@ -235,7 +377,7 @@ func webImageResultError(status int, body []byte) *OpenAIImagesUpstreamError {
 
 // Keep the original bounded diagnostic preview even on read failure, but only
 // certify an OAuth admission rejection after the entire HTTP body was read.
-func (s *OpenAIGatewayService) readImageAdmissionError(resp *http.Response, parsed *OpenAIImagesRequest) ([]byte, bool) {
+func (s *OpenAIGatewayService) readImageAdmissionError(req *http.Request, resp *http.Response, parsed *OpenAIImagesRequest, pluginBound bool) ([]byte, bool) {
 	if resp == nil || resp.Body == nil {
 		return nil, false
 	}
@@ -245,7 +387,11 @@ func (s *OpenAIGatewayService) readImageAdmissionError(resp *http.Response, pars
 		return body[:limit], false
 	}
 	if err == nil && resp.StatusCode == http.StatusTooManyRequests && explicitImageRateLimit(resp.StatusCode, body) {
-		parsed.rejectionEvidence.rejected(true)
+		if !pluginBound && trustedOpenAIImageHTTPResponse(req, resp, true) {
+			parsed.rejectionEvidence.notSubmitted(true)
+		} else {
+			parsed.rejectionEvidence.rejected(true)
+		}
 	}
 	return body, err == nil
 }
@@ -289,7 +435,9 @@ func ImageRateLimitRejectionMetadata(c *gin.Context, status int, errType string)
 	}
 	value, _ := c.Get(imageRejectionEvidenceKey)
 	evidence, _ := value.(*imageRejectionEvidence)
-	if evidence == nil || evidence.outstanding != 0 || (errType != "rate_limit_error" && !evidence.lastRateLimited) {
+	if evidence == nil || evidence.outstanding != 0 ||
+		(evidence.possiblySubmitted > 0 && imageRequestRequiresAdmissionProof(c)) ||
+		(errType != "rate_limit_error" && !evidence.lastRateLimited) {
 		return nil
 	}
 	return gin.H{"kkai_image_outcome": "rejected", "kkai_image_reason": "rate_limit"}
@@ -386,7 +534,7 @@ func stripUnprovenImageFailureCode(body []byte) ([]byte, bool) {
 		changed = true
 	}
 	for _, prefix := range []string{"error.metadata.", "response.error.metadata.", "metadata."} {
-		for _, field := range []string{"kkai_image_outcome", "kkai_image_reason"} {
+		for _, field := range []string{"kkai_image_outcome", "kkai_image_reason", "kkai_image_retry_status"} {
 			path := prefix + field
 			if gjson.GetBytes(body, path).Exists() {
 				body, _ = sjson.DeleteBytes(body, path)

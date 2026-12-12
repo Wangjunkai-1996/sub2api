@@ -4441,7 +4441,11 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		return
 	}
 	if failoverErr.ShouldRetryNextAccount() {
-		markOpenAIRequestRetryExhausted(c)
+		if endpoint := GetInboundEndpoint(c); endpoint == EndpointImagesGenerations || endpoint == EndpointImagesEdits {
+			service.MarkOpenAIImagesRetryExhausted(c)
+		} else {
+			markOpenAIRequestRetryExhausted(c)
+		}
 	}
 	if failoverErr.Reason != service.ChatGPTWebImageAdmissionBusy {
 		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
@@ -4738,6 +4742,9 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 			if code != "" {
 				errorObject["code"] = code
 			}
+			if metadata := service.OpenAIImagesErrorMetadata(c, status, errType, code, true); metadata != nil {
+				errorObject["metadata"] = metadata
+			}
 			payload, err := json.Marshal(gin.H{"error": errorObject})
 			if err != nil {
 				payload = []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`)
@@ -4752,7 +4759,7 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 	}
 
 	// Preserve the existing error type/code and JSON framing after an image heartbeat.
-	if metadata := service.ImageRateLimitRejectionMetadata(c, status, errType); metadata != nil {
+	if metadata := service.OpenAIImagesErrorMetadata(c, status, errType, code, false); metadata != nil {
 		errorObject := gin.H{"type": errType, "message": message, "metadata": metadata}
 		if code != "" {
 			errorObject["code"] = code

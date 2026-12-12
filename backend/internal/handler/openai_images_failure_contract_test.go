@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,10 +38,11 @@ type imageFailureHTTPReply struct {
 
 type imageFailureSequenceUpstream struct {
 	service.HTTPUpstream
-	replies    []imageFailureHTTPReply
-	retryAfter [][]string
-	accountIDs []int64
-	requests   []*http.Request
+	contentType string
+	replies     []imageFailureHTTPReply
+	retryAfter  [][]string
+	accountIDs  []int64
+	requests    []*http.Request
 }
 
 func (u *imageFailureSequenceUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
@@ -55,6 +57,9 @@ func (u *imageFailureSequenceUpstream) Do(req *http.Request, _ string, accountID
 		return nil, reply.err
 	}
 	header := http.Header{"Content-Type": {"application/json"}}
+	if u.contentType != "" {
+		header.Set("Content-Type", u.contentType)
+	}
 	if index < len(u.retryAfter) {
 		header["Retry-After"] = u.retryAfter[index]
 	}
@@ -62,12 +67,15 @@ func (u *imageFailureSequenceUpstream) Do(req *http.Request, _ string, accountID
 		StatusCode: reply.status,
 		Header:     header,
 		Body:       io.NopCloser(strings.NewReader(reply.body)),
+		Request:    req,
 	}, nil
 }
 
 func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 	const privateBase = "http://kkai-chatgpt-web-image:8080/v1"
 	const otherBase = "https://image.example/v1"
+	const officialBase = "https://api.openai.com/v1"
+	const rateLimit = `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Image request rate limited"}}`
 	const requestID = "7855ba90-dae3-47c3-a719-5b112fe3a58a"
 	const success = `{"data":[{"b64_json":"AA=="}]}`
 	const busy = `{"error":{"param":null,"type":"invalid_request_error","code":"server_busy","message":"Image workers or eligible accounts are busy."}}`
@@ -97,6 +105,13 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 		{"unsent transport permits failover", []string{privateBase, otherBase}, []imageFailureHTTPReply{{err: &service.PluginTransportError{RequestSent: false, Message: "not sent"}}, {200, success, nil}}, 200, []int64{1, 2}, false, false, false, ""},
 		{"earlier unconfirmed account cannot replay into private service", []string{otherBase, privateBase}, []imageFailureHTTPReply{{502, "<html>unavailable</html>", nil}}, 502, []int64{1}, true, false, false, ""},
 		{"earlier unconfirmed edit remains uncertain", []string{otherBase, privateBase}, []imageFailureHTTPReply{{502, "<html>unavailable</html>", nil}}, 502, []int64{1}, true, false, true, ""},
+		{"bare edit 403", []string{otherBase, privateBase}, []imageFailureHTTPReply{{403, "Forbidden", nil}}, 502, []int64{1}, true, false, true, ""},
+		{"HTML edit 403", []string{otherBase, privateBase}, []imageFailureHTTPReply{{403, "<html>Forbidden</html>", nil}}, 502, []int64{1}, true, false, true, ""},
+		{"truncated edit 403", []string{otherBase, privateBase}, []imageFailureHTTPReply{{403, `{"error":{"type":"upstream_error"`, nil}}, 502, []int64{1}, true, false, true, ""},
+		{"paused private binding still protects two external routes", []string{otherBase, otherBase, privateBase}, []imageFailureHTTPReply{{403, "Forbidden", nil}}, 502, []int64{1}, true, false, true, ""},
+		{"official admission limit permits alternate", []string{officialBase, otherBase, privateBase}, []imageFailureHTTPReply{{429, rateLimit, nil}, {200, success, nil}}, 200, []int64{1, 2}, false, false, false, ""},
+		{"external lookalike does not permit alternate", []string{otherBase, otherBase, privateBase}, []imageFailureHTTPReply{{429, rateLimit, nil}}, 502, []int64{1}, true, false, false, ""},
+		{"official limit then uncertain alternate", []string{officialBase, otherBase, privateBase}, []imageFailureHTTPReply{{429, rateLimit, nil}, {403, "Forbidden", nil}}, 502, []int64{1, 2}, true, false, false, ""},
 		{"unrelated account keeps legacy failover", []string{otherBase, otherBase}, []imageFailureHTTPReply{{502, failure, nil}, {200, success, nil}}, 200, []int64{1, 2}, false, false, false, ""},
 		{"valid JSON edit rejected before dispatch", []string{privateBase, otherBase}, nil, 400, nil, false, false, true, ""},
 		{"other service accepts valid JSON edit", []string{otherBase}, []imageFailureHTTPReply{{200, success, nil}}, 200, []int64{1}, false, false, true, ""},
@@ -113,7 +128,7 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 					credentials["pool_mode"] = true
 					credentials["pool_mode_retry_status_codes"] = []any{429, 502}
 				}
-				accounts = append(accounts, service.Account{ID: int64(i + 1), Name: fmt.Sprint(i), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: i, Credentials: credentials})
+				accounts = append(accounts, service.Account{ID: int64(i + 1), Name: fmt.Sprint(i), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: !(baseURL == privateBase && strings.HasPrefix(tc.name, "paused private")), Priority: i, Credentials: credentials})
 			}
 			upstream := &imageFailureSequenceUpstream{replies: tc.replies}
 			if tc.name == "busy then independent uncertain failure" {
@@ -131,6 +146,19 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 			}
 			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
 			c.Request.Header.Set("Content-Type", "application/json")
+			if tc.editJSON && len(tc.replies) > 0 && tc.replies[0].status == http.StatusForbidden {
+				var form bytes.Buffer
+				writer := multipart.NewWriter(&form)
+				require.NoError(t, writer.WriteField("model", "gpt-image-2.6-sunburst"))
+				require.NoError(t, writer.WriteField("prompt", "edit"))
+				imageField, err := writer.CreateFormFile("image", "reference.png")
+				require.NoError(t, err)
+				_, err = imageField.Write([]byte("image fixture"))
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				c.Request = httptest.NewRequest(http.MethodPost, path, &form).WithContext(ctx)
+				c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+			}
 			c.Request.Header.Set("X-KKai-Image-Request-Id", "untrusted")
 			if tc.spoofID {
 				c.Request.Header.Set("X-Request-ID", requestID)
@@ -145,7 +173,7 @@ func TestOpenAIGatewayHandlerImages_WebImageReplayBoundary(t *testing.T) {
 			require.Equal(t, tc.status, rec.Code, rec.Body.String())
 			if tc.terminal {
 				require.Equal(t, "exhausted", rec.Result().Header.Get("X-Sub2-Retry-Status"))
-				require.Empty(t, gjson.GetBytes(rec.Body.Bytes(), "error.code").Str)
+				require.Equal(t, "upstream_outcome_unknown", gjson.GetBytes(rec.Body.Bytes(), "error.code").Str)
 			} else {
 				require.Empty(t, rec.Result().Header.Get("X-Sub2-Retry-Status"))
 			}
@@ -197,6 +225,7 @@ func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 	const localFile = `{"error":{"type":"invalid_request_error","code":"image_local_file_required","param":"prompt","message":"` + privateMessage + `"}}`
 	const textOnly = `{"error":{"type":"server_error","code":"image_text_only","param":null,"message":"` + privateMessage + `"}}`
 	const resultMissing = `{"error":{"type":"server_error","code":"image_result_missing","param":null,"message":"` + privateMessage + `"}}`
+	const requestTimeout = `{"error":{"type":"server_error","code":"image_request_timeout","param":null,"message":"` + privateMessage + `"}}`
 	const quotaExhausted = `{"error":{"type":"server_error","code":"image_upstream_quota_exhausted","param":null,"message":"` + privateMessage + `"}}`
 	for _, tc := range []struct {
 		name          string
@@ -211,11 +240,13 @@ func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 		{"text only", imageFailureHTTPReply{status: 502, body: textOnly}, true, false, 502, "image_text_only", ""},
 		{"image result missing", imageFailureHTTPReply{status: 502, body: resultMissing}, false, false, 502, "image_result_missing", ""},
 		{"upstream quota exhausted", imageFailureHTTPReply{status: 502, body: quotaExhausted}, false, false, 502, "image_upstream_quota_exhausted", ""},
+		{"request timeout", imageFailureHTTPReply{status: 502, body: requestTimeout}, false, false, 502, "image_request_timeout", ""},
+		{"request timeout committed stream", imageFailureHTTPReply{status: 502, body: requestTimeout}, true, true, 200, "image_request_timeout", ""},
 		{"upstream quota exhausted without param", imageFailureHTTPReply{status: 502, body: strings.Replace(quotaExhausted, `"param":null,`, "", 1)}, false, false, 502, "image_upstream_quota_exhausted", ""},
 		{"upstream quota exhausted committed stream", imageFailureHTTPReply{status: 502, body: quotaExhausted}, true, true, 200, "image_upstream_quota_exhausted", ""},
-		{"upstream quota exhausted unexpected field", imageFailureHTTPReply{status: 502, body: strings.Replace(quotaExhausted, `"param":null`, `"unknown":null`, 1)}, false, false, 502, "", ""},
+		{"upstream quota exhausted unexpected field", imageFailureHTTPReply{status: 502, body: strings.Replace(quotaExhausted, `"param":null`, `"unknown":null`, 1)}, false, false, 502, "upstream_outcome_unknown", ""},
 		{"committed stream", imageFailureHTTPReply{status: 422, body: localFile}, true, true, 200, "image_local_file_required", "prompt"},
-		{"malformed lookalike", imageFailureHTTPReply{status: 422, body: strings.Replace(localFile, `"prompt"`, `"model"`, 1)}, false, false, 502, "", ""},
+		{"malformed lookalike", imageFailureHTTPReply{status: 422, body: strings.Replace(localFile, `"prompt"`, `"model"`, 1)}, false, false, 502, "upstream_outcome_unknown", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var accounts []service.Account
@@ -256,6 +287,9 @@ func TestOpenAIGatewayHandlerImages_WebImageResultErrors(t *testing.T) {
 			require.Equal(t, tc.code, gjson.Get(response, "error.code").Str)
 			require.Equal(t, tc.param, gjson.Get(response, "error.param").Str)
 			require.False(t, gjson.Get(response, "error.metadata.kkai_image_outcome").Exists())
+			if tc.committed {
+				require.Equal(t, "exhausted", gjson.Get(response, "error.metadata.kkai_image_retry_status").Str)
+			}
 			if tc.code != "" {
 				require.NotContains(t, response, privateMessage)
 			}
@@ -401,7 +435,7 @@ func TestOpenAIGatewayHandlerImages_WebImageAdmissionAfterKeepalive(t *testing.T
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Empty(t, rec.Result().Header.Get("X-Sub2-Retry-Status"))
 	assert.Empty(t, rec.Result().Header.Get("Retry-After"))
-	assert.JSONEq(t, `{"error":{"type":"upstream_error","message":"Image service busy"}}`, rec.Body.String())
+	assert.JSONEq(t, `{"error":{"type":"upstream_error","message":"Image service busy","metadata":{"kkai_image_retry_status":"exhausted"}}}`, rec.Body.String())
 }
 
 func newOpenAIImagesFailureHandler(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
@@ -591,7 +625,40 @@ func TestOpenAIGatewayHandlerImages_FailureMarkerAfterCommittedJSONWhitespace(t 
 	assert.Equal(t, http.StatusOK, rec.Code, "JSON whitespace already committed the wire status")
 	require.True(t, gjson.ValidBytes(rec.Body.Bytes()), "there must be exactly one final JSON document")
 	assert.Equal(t, "image_provider_error", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+	assert.False(t, gjson.GetBytes(rec.Body.Bytes(), "error.metadata.kkai_image_retry_status").Exists())
 	assert.Equal(t, imageFailureContractMessage, gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+}
+
+func TestOpenAIGatewayHandlerImages_MixedRouteNativeStreamStopMarker(t *testing.T) {
+	accounts := []service.Account{
+		{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "test", "base_url": "https://image.example/v1"}},
+		{ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 1, Credentials: map[string]any{"api_key": "test", "base_url": "http://kkai-chatgpt-web-image:8080/v1"}},
+	}
+	const preview = "event: image_generation.partial_image\ndata: " + `{"type":"image_generation.partial_image","b64_json":"AA=="}` + "\n\n"
+	const failure = "event: error\ndata: " + `{"type":"error","error":{"type":"server_error","message":"upstream stream failed","metadata":{"kkai_image_outcome":"rejected"}}}` + "\n\n"
+	upstream := &imageFailureSequenceUpstream{
+		contentType: "text/event-stream",
+		replies:     []imageFailureHTTPReply{{status: http.StatusOK, body: preview + failure}},
+	}
+	h := newOpenAIImagesFailureHandler(t, accounts, upstream)
+	c, rec := newOpenAIResponsesFailoverTestContext(t, t.Context())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-2.6-sunburst","prompt":"draw","stream":true}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	key, ok := middleware2.GetAPIKeyFromContext(c)
+	require.True(t, ok)
+	key.Group.AllowImageGeneration = true
+
+	h.Images(c)
+
+	require.Equal(t, []int64{1}, upstream.accountIDs)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Empty(t, rec.Result().Header.Get("X-Sub2-Retry-Status"))
+	payload, ok := strings.CutPrefix(rec.Body.String(), preview+"event: error\ndata: ")
+	require.True(t, ok, rec.Body.String())
+	payload = strings.TrimSpace(payload)
+	require.True(t, gjson.Valid(payload))
+	assert.Equal(t, "exhausted", gjson.Get(payload, "error.metadata.kkai_image_retry_status").Str)
+	assert.False(t, gjson.Get(payload, "error.metadata.kkai_image_outcome").Exists())
 }
 
 func TestOpenAIGatewayHandlerImages_UnknownOutcomeRetainsSafeDiagnosticWithoutMarker(t *testing.T) {

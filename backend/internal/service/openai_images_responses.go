@@ -1161,7 +1161,7 @@ func writeOpenAIImagesUpstreamErrorResponse(c *gin.Context, err *OpenAIImagesUps
 	if param := strings.TrimSpace(err.Param); param != "" {
 		errorObj["param"] = param
 	}
-	if metadata := ImageRateLimitRejectionMetadata(c, err.clientStatusCode(), err.clientErrorType()); metadata != nil {
+	if metadata := OpenAIImagesErrorMetadata(c, err.clientStatusCode(), err.clientErrorType(), err.Code, false); metadata != nil {
 		errorObj["metadata"] = metadata
 	}
 	c.JSON(err.clientStatusCode(), gin.H{
@@ -1171,6 +1171,15 @@ func writeOpenAIImagesUpstreamErrorResponse(c *gin.Context, err *OpenAIImagesUps
 }
 
 func (s *OpenAIGatewayService) writeOpenAIImagesStreamEvent(c *gin.Context, flusher http.Flusher, eventName string, payload []byte) error {
+	if eventName == "error" {
+		if imageRequestRequiresAdmissionProof(c) {
+			MarkOpenAIImagesRetryExhausted(c)
+		}
+		if metadata := OpenAIImagesErrorMetadata(c, http.StatusBadGateway, "upstream_error", gjson.GetBytes(payload, "error.code").Str, true); metadata != nil &&
+			gjson.GetBytes(payload, "error").IsObject() {
+			payload, _ = sjson.SetBytes(payload, "error.metadata", metadata)
+		}
+	}
 	if strings.TrimSpace(eventName) != "" {
 		if _, err := fmt.Fprintf(c.Writer, "event: %s\n", eventName); err != nil {
 			return err
@@ -2032,13 +2041,16 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthBatch(
 		upstreamURL := safeUpstreamURL(upstreamReq.URL.String())
 
 		upstreamStart := time.Now()
+		if parsed.requiresImageAdmissionProof() {
+			upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamRedirectsDisabled(upstreamReq.Context()))
+		}
 		upstreamReq, sendState := trackOpenAIUpstreamSend(upstreamReq)
-		parsed.rejectionEvidence.dispatch()
+		parsed.rejectionEvidence.dispatch(attempt)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		upstreamDuration += time.Since(upstreamStart)
 		if err != nil {
 			if attempt == 0 && resp == nil && sendState.mayFailover(requestCtx, c, err) {
-				parsed.rejectionEvidence.rejected(false)
+				parsed.rejectionEvidence.notSent()
 				return nil, s.handleOpenAIUpstreamTransportError(requestCtx, c, account, err, false)
 			}
 			parsed.hasUnprovenOutcome = true
@@ -2055,10 +2067,13 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthBatch(
 		}
 
 		if resp.StatusCode >= http.StatusBadRequest {
-			respBody, _ := s.readImageAdmissionError(resp, parsed)
+			respBody, _ := s.readImageAdmissionError(upstreamReq, resp, parsed, s.pluginManager.ShouldRouteOpenAIOAuth(account))
 			_ = resp.Body.Close()
 			respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
 			if len(results) == 0 && !agentIdentityTaskRecoveryWasTried(upstreamCtx) && s.isAgentIdentityAccount(upstreamCtx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
+				if blocked, _ := parsed.ImageRetryBlocked(); blocked {
+					return nil, webImageUncertainFailure("Image service did not return a confirmed outcome")
+				}
 				expectedTaskID := account.GetCredential("task_id")
 				if err := s.recoverAgentIdentityTask(upstreamCtx, account, expectedTaskID); err != nil {
 					return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
@@ -2363,26 +2378,39 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	}
 
 	upstreamStart := time.Now()
+	if parsed.requiresImageAdmissionProof() {
+		upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamRedirectsDisabled(upstreamReq.Context()))
+	}
 	upstreamReq, sendState := trackOpenAIUpstreamSend(upstreamReq)
-	parsed.rejectionEvidence.dispatch()
+	parsed.rejectionEvidence.dispatch(0)
 	pluginBound := s.pluginManager.ShouldRouteOpenAIOAuth(account)
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		if resp == nil && sendState.mayFailover(ctx, c, err) {
-			parsed.rejectionEvidence.rejected(false)
+			parsed.rejectionEvidence.notSent()
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
 		parsed.hasUnprovenOutcome = true
 		return nil, s.handleOpenAIImagesOAuthTransportError(c, account, safeUpstreamURL(upstreamReq.URL.String()), err)
 	}
 	if resp.StatusCode >= 400 {
-		respBody, complete := s.readImageAdmissionError(resp, parsed)
+		respBody, complete := s.readImageAdmissionError(upstreamReq, resp, parsed, pluginBound)
 		_ = resp.Body.Close()
 		endpointUnavailable := direct && complete && !pluginBound &&
 			explicitCodexImageEndpointRejection(resp.StatusCode, respBody)
 		if endpointUnavailable {
-			parsed.rejectionEvidence.rejected(false)
+			if trustedOpenAIImageHTTPResponse(upstreamReq, resp, true) {
+				parsed.rejectionEvidence.notSubmitted(false)
+			} else {
+				parsed.rejectionEvidence.rejected(false)
+			}
+			if blocked, unknown := parsed.ImageRetryBlocked(); blocked {
+				if unknown {
+					return nil, webImageUncertainFailure("Image service did not return a confirmed outcome")
+				}
+				endpointUnavailable = false
+			}
 		} else {
 			parsed.hasUnprovenOutcome = true
 		}
@@ -2394,6 +2422,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 			return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceResponses(ctx), c, account, parsed, channelMappedModel)
 		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
+			if blocked, _ := parsed.ImageRetryBlocked(); blocked {
+				return nil, webImageUncertainFailure("Image service did not return a confirmed outcome")
+			}
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)

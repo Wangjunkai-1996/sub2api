@@ -850,8 +850,11 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	if forceNonStreamingBatch {
 		upstreamReq.Header.Set("Accept", "application/json")
 	}
-	if webImage {
+	mixedRoute := parsed.requiresImageAdmissionProof()
+	if webImage || mixedRoute {
 		upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamRedirectsDisabled(upstreamReq.Context()))
+	}
+	if webImage {
 		upstreamReq.Header.Set("X-KKai-Image-Request-Id", webImageRequestID(c))
 	}
 
@@ -861,12 +864,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	}
 	upstreamStart := time.Now()
 	upstreamReq, sendState := trackOpenAIUpstreamSend(upstreamReq)
-	parsed.rejectionEvidence.dispatch()
+	parsed.rejectionEvidence.dispatch(0)
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		if resp == nil && sendState.mayFailover(ctx, c, err) {
-			parsed.rejectionEvidence.rejected(false)
+			parsed.rejectionEvidence.notSent()
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
 		parsed.hasUnprovenOutcome = true
@@ -883,10 +886,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
-		if webImage {
+		if webImage || mixedRoute {
 			return nil, webImageUncertainFailure("Image service did not return a completed result")
 		}
 		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
+	}
+	if mixedRoute && !webImage && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_ = resp.Body.Close()
+		setOpsUpstreamError(c, resp.StatusCode, "Image provider returned a redirect", "")
+		return nil, webImageUncertainFailure("The image provider did not return a confirmed outcome")
 	}
 	if resp.StatusCode >= 400 || (webImage && resp.StatusCode >= 300) {
 		respBody, readErr := readUpstreamResponseBodyLimited(resp.Body, openAIUpstreamErrorBodyReadLimitForConfig(s.cfg))
@@ -894,7 +902,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		if readErr != nil {
 			parsed.hasUnprovenOutcome = true
 			setOpsUpstreamError(c, resp.StatusCode, "Image provider error response could not be read completely", "")
-			if webImage {
+			if webImage || mixedRoute {
 				return nil, webImageUncertainFailure("Image service did not return a completed result")
 			}
 			return nil, fmt.Errorf("image provider error response incomplete: %w", readErr)
@@ -903,9 +911,11 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		webRejected := webImage && webImageAdmissionRejection(resp.StatusCode, respBody)
 		rateRejected := resp.StatusCode == http.StatusTooManyRequests &&
 			(webRejected || (!webImage && explicitImageRateLimit(resp.StatusCode, respBody)))
-		if rateRejected {
+		if webRejected || rateRejected && trustedOpenAIImageHTTPResponse(upstreamReq, resp, false) {
+			parsed.rejectionEvidence.notSubmitted(rateRejected)
+		} else if rateRejected {
 			parsed.rejectionEvidence.rejected(true)
-		} else if webRejected || (definitive && resp.StatusCode == http.StatusBadGateway) {
+		} else if definitive && resp.StatusCode == http.StatusBadGateway {
 			parsed.rejectionEvidence.rejected(false)
 		}
 		if !definitive && !webRejected {
@@ -918,10 +928,10 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		if webImage && !rateRejected {
 			if resultErr := webImageResultError(resp.StatusCode, respBody); resultErr != nil {
 				recordWebImageHTTPError(c, account, resp, resultErr.Message)
+				MarkOpenAIImagesRetryExhausted(c)
 				if c.Writer.Written() && isEventStreamResponse(c.Writer.Header()) {
 					_ = s.writeOpenAIImagesStreamEvent(c, c.Writer, "error", buildOpenAIImagesStreamErrorBodyFromUpstream(resultErr))
 				} else {
-					c.Header("X-Sub2-Retry-Status", "exhausted")
 					writeOpenAIImagesUpstreamErrorResponse(c, resultErr)
 				}
 				return nil, resultErr
@@ -1406,6 +1416,10 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 				clientError.ErrorType = "image_generation_user_error"
 				clientError.Code = "content_policy_violation"
 			}
+			if parsed.requiresImageAdmissionProof() && clientError.StatusCode >= http.StatusInternalServerError {
+				MarkOpenAIImagesRetryExhausted(c)
+				clientError.Code = "upstream_outcome_unknown"
+			}
 			responseAlreadyCommitted := c != nil && c.Writer != nil && c.Writer.Written()
 			writeOpenAIImagesUpstreamErrorResponse(c, clientError)
 			if responseAlreadyCommitted {
@@ -1531,11 +1545,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	defer discardRawEvent()
 	var streamErr error
 	finish := func() error {
-		if direct == nil {
-			return nil
-		}
 		if streamErr != nil {
 			return streamErr
+		}
+		if direct == nil {
+			return nil
 		}
 		if !seenSSEData || imageCounter.Count() == 0 {
 			return newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
@@ -1573,6 +1587,15 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		mergeOpenAIUsage(&usage, dataBytes)
 		imageCounter.AddSSEData(dataBytes)
+		if direct == nil && imageCounter.Count() == 0 && imageRequestRequiresAdmissionProof(c) {
+			if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
+				discardRawEvent()
+				streamErr = upstreamErr
+				upstreamErr.Message = sanitizeOpenAIImagesFailureMessage(upstreamErr.clientMessage())
+				s.tryWriteOpenAIImagesStreamEvent(c, flusher, &clientDisconnected, &lastDownstreamWriteAt, "error", buildOpenAIImagesStreamErrorBodyFromUpstream(upstreamErr))
+				return
+			}
+		}
 		if direct == nil || string(dataBytes) == "[DONE]" {
 			return
 		}
