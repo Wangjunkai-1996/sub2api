@@ -245,6 +245,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				if !cls.ModelNotFound {
 					message = "No available accounts: " + err.Error()
 				}
+				cls.applyRetryAfter(c)
 				h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, message)
 				return
 			}

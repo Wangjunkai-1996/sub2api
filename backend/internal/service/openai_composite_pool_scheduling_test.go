@@ -734,7 +734,7 @@ func TestOpenAICompositePool_ExplicitForcePlatformOverridesPool(t *testing.T) {
 	require.EqualValues(t, 36001, accounts[0].ID)
 
 	// 选号结果同样只落在 resolved 平台账号上。
-	selected, err := svc.selectAccountForModelWithExclusions(resolvedCtx, &groupID, PlatformDeepseek, "", "my-model", nil, false, 0, "", false)
+	selected, err := svc.selectAccountForModelWithExclusions(resolvedCtx, &groupID, PlatformDeepseek, "", "my-model", nil, false, 0, "", false, true)
 	require.NoError(t, err)
 	require.EqualValues(t, 36001, selected.ID)
 }

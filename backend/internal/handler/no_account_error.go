@@ -2,11 +2,13 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -28,23 +30,67 @@ import (
 //     after a backoff can plausibly succeed (or, in the empty-pool case, the
 //     operator may be in the middle of adding accounts).
 type noAccountErrorClassification struct {
-	Status        int
-	ErrType       string
-	Message       string
-	ModelNotFound bool // true when this is a 404 model_not_found classification
-	// RetryAfterSeconds carries the earliest recovery time the gateway could
-	// determine for a temporary availability failure. Zero means unknown; no
-	// Retry-After header is emitted in that case.
+	Status            int
+	ErrType           string
+	ErrCode           string
+	Message           string
 	RetryAfterSeconds int
+	ModelNotFound     bool // true when this is a 404 model_not_found classification
 }
 
 var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
 
-// classifySelectionFailureError preserves the scheduler's compact reason when
-// every model-capable account is temporarily rate limited.
+// classifySelectionFailureError preserves typed admission failures before the
+// generic no-account diagnosis can collapse them into a model/pool response.
 func classifySelectionFailureError(err error, fallback noAccountErrorClassification) noAccountErrorClassification {
 	if err == nil {
 		return fallback
+	}
+	var cooldown *service.OpenAI429CooldownError
+	if errors.As(err, &cooldown) {
+		retryAfter := int(cooldown.RetryAfter / time.Second)
+		if cooldown.RetryAfter%time.Second > 0 {
+			retryAfter++
+		}
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		return noAccountErrorClassification{
+			Status:            http.StatusTooManyRequests,
+			ErrType:           "rate_limit_error",
+			ErrCode:           "account_pool_rate_limited",
+			Message:           "Account capacity is recovering from an upstream rate limit. Please retry later.",
+			RetryAfterSeconds: retryAfter,
+		}
+	}
+	if errors.Is(err, service.ErrOpenAI429RecoveryUnavailable) {
+		return noAccountErrorClassification{
+			Status:            http.StatusServiceUnavailable,
+			ErrType:           "api_error",
+			ErrCode:           "account_recovery_unavailable",
+			Message:           "Account recovery state is temporarily unavailable. Please retry later.",
+			RetryAfterSeconds: 2,
+		}
+	}
+	if errors.Is(err, service.ErrAccountEgressCapacityFull) {
+		return noAccountErrorClassification{
+			Status:            http.StatusTooManyRequests,
+			ErrType:           "rate_limit_error",
+			ErrCode:           "egress_capacity_exhausted",
+			Message:           "Account egress capacity is full. Please retry later.",
+			RetryAfterSeconds: 2,
+		}
+	}
+	if errors.Is(err, service.ErrAccountEgressUnavailable) ||
+		errors.Is(err, service.ErrAccountEgressNoRoute) ||
+		errors.Is(err, service.ErrAccountEgressConfigStale) {
+		return noAccountErrorClassification{
+			Status:            http.StatusServiceUnavailable,
+			ErrType:           "api_error",
+			ErrCode:           "egress_unavailable",
+			Message:           "Account egress is temporarily unavailable. Please retry later.",
+			RetryAfterSeconds: 2,
+		}
 	}
 	// A 404 model_not_found fallback is authoritative and must not be downgraded
 	// to a rate-limit verdict. classifyNoAccountError only reaches it through
@@ -64,6 +110,11 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 		return fallback
 	}
 	match := selectionModelRateLimitedPattern.FindStringSubmatch(strings.ToLower(err.Error()))
+	if !errors.Is(err, service.ErrNoAvailableAccounts) && len(match) != 2 {
+		// Do not turn a repository/transport failure into a pool health signal.
+		fallback.ErrCode = ""
+		fallback.RetryAfterSeconds = 0
+	}
 	if len(match) != 2 {
 		return fallback
 	}
@@ -74,6 +125,7 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 	return noAccountErrorClassification{
 		Status:            http.StatusTooManyRequests,
 		ErrType:           "rate_limit_error",
+		ErrCode:           fallback.ErrCode,
 		Message:           "All available accounts are currently rate-limited. Please retry later.",
 		RetryAfterSeconds: fallback.RetryAfterSeconds,
 	}
@@ -114,6 +166,7 @@ func classifyNoAccountError(
 	fallback := noAccountErrorClassification{
 		Status:  http.StatusServiceUnavailable,
 		ErrType: "api_error",
+		ErrCode: "account_pool_exhausted",
 		Message: "Service temporarily unavailable",
 	}
 
@@ -143,6 +196,57 @@ func classifyNoAccountError(
 	return fallback
 }
 
+func (h *OpenAIGatewayHandler) handleSelectionFailure(c *gin.Context, classification noAccountErrorClassification, streamStarted bool) {
+	classification = openAIDeferredSelectionFailure(c, classification)
+	// Stop the compact heartbeat before inspecting or changing response headers.
+	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+		streamStarted = true
+	}
+	if !streamStarted {
+		classification.RetryAfterSeconds = min(classification.RetryAfterSeconds, service.DownstreamRetryAfterMaxSeconds(h.cfg))
+		classification.applyRetryAfter(c)
+	}
+	h.handleStreamingAwareErrorWithCode(c, classification.Status, classification.ErrType,
+		classification.ErrCode, classification.Message, streamStarted, false)
+}
+
+func (h *OpenAIGatewayHandler) handleAnthropicSelectionFailure(c *gin.Context, classification noAccountErrorClassification, streamStarted bool) {
+	classification = openAIDeferredSelectionFailure(c, classification)
+	if !streamStarted {
+		classification.RetryAfterSeconds = min(classification.RetryAfterSeconds, service.DownstreamRetryAfterMaxSeconds(h.cfg))
+		classification.applyRetryAfter(c)
+	}
+	h.anthropicStreamingAwareError(c, classification.Status, classification.ErrType,
+		classification.Message, streamStarted, classification.ErrCode)
+}
+
+// Only a shared admission decision with a near recovery time permits one
+// selection retry. Empty pools, unknown failures and long quota resets do not.
+func waitForOpenAI429Selection(c *gin.Context, err error, excludedAccounts int) bool {
+	const waitedKey = "openai_429_selection_waited"
+	const maxWait = 3 * time.Second
+	if c == nil || c.Request == nil || excludedAccounts != 0 ||
+		service.OpenAICompactKeepaliveAdjustedWrittenSize(c) > 0 || c.GetBool(waitedKey) {
+		return false
+	}
+	var cooldown *service.OpenAI429CooldownError
+	if !errors.As(err, &cooldown) || cooldown.RetryAfter <= 0 || cooldown.RetryAfter > maxWait {
+		return false
+	}
+	ctx := c.Request.Context()
+	if ctx.Err() != nil {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= cooldown.RetryAfter {
+		return false
+	}
+	if deadline, ok := openAIRequestBudgetDeadline(c); ok && time.Until(deadline) <= cooldown.RetryAfter {
+		return false
+	}
+	c.Set(waitedKey, true)
+	return sleepWithContext(ctx, cooldown.RetryAfter)
+}
+
 // classifyNoAccountErrorFromGin is a thin wrapper that forwards the gin
 // context's underlying request context. Most call sites already have a
 // *gin.Context handy, so this keeps the call sites uncluttered.
@@ -159,7 +263,6 @@ func classifyNoAccountErrorFromGin(
 		ctx = c.Request.Context()
 	}
 	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
-	classification.applyRetryAfter(c)
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}
@@ -170,7 +273,7 @@ func classifyNoAccountErrorFromGin(
 // availability failures. It never adds the header to a 404 model_not_found or
 // when the recovery time is unknown.
 func (classification noAccountErrorClassification) applyRetryAfter(c *gin.Context) {
-	if c == nil || classification.RetryAfterSeconds <= 0 {
+	if c == nil || c.Writer == nil || c.Writer.Written() || classification.RetryAfterSeconds <= 0 {
 		return
 	}
 	switch classification.Status {
