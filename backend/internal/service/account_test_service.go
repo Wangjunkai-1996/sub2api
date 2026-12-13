@@ -3117,6 +3117,7 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		return s.sendErrorAndEnd(c, "No API key available")
 	}
 
+	privateV2 := privateImageAPIVersion(account) == 2
 	baseURL := account.GetOpenAIBaseURL()
 	if baseURL == "" {
 		baseURL = "https://api.openai.com"
@@ -3137,10 +3138,11 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: modelID})
 
 	// GPT Image models return base64 images by default and reject response_format.
+	const requestedImages = 1
 	payload := map[string]any{
 		"model":  modelID,
 		"prompt": prompt,
-		"n":      1,
+		"n":      requestedImages,
 	}
 	if size := account.OpenAIImageTestSize(); size != "" {
 		payload["size"] = size
@@ -3152,6 +3154,9 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+	if privateV2 {
+		req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(req.Context()))
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
@@ -3165,9 +3170,42 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
+		if privateV2 {
+			return s.sendErrorAndEnd(c, "Image service did not return a completed result")
+		}
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if privateV2 {
+		if !isPrivateImageV2JSON(resp) || (resp.StatusCode != http.StatusOK && resp.StatusCode < http.StatusBadRequest) {
+			return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+		}
+		limit := resolveUpstreamResponseReadLimit(s.cfg)
+		if resp.StatusCode != http.StatusOK {
+			limit = openAIUpstreamErrorBodyReadLimitForConfig(s.cfg)
+		}
+		body, readErr := readUpstreamResponseBodyLimited(resp.Body, limit)
+		if readErr != nil {
+			return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, protocolErr := privateImageV2ErrorBody(body, requestedImages)
+			if protocolErr != nil {
+				return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+			}
+			message := sanitizeOpenAIImagesFailureMessage(extractUpstreamErrorMessage(body), authToken, baseURL, proxyURL)
+			return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, message))
+		}
+		output, _, protocolErr := privateImageV2JSONBody(body, requestedImages)
+		for _, item := range output.Data {
+			s.sendEvent(c, TestEvent{Type: "image", ImageURL: "data:image/png;base64," + item.Base64, MimeType: "image/png"})
+		}
+		if protocolErr != nil {
+			return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+		}
+		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+		return nil
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

@@ -805,7 +805,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
-	webImage := IsChatGPTWebImageAccount(account)
+	webImageVersion := privateImageAPIVersion(account)
+	webImage := webImageVersion != 0
 	if webImage && parsed.rejectionEvidence != nil && parsed.rejectionEvidence.outstanding != 0 {
 		return nil, webImageUncertainFailure("A previous image attempt did not return a confirmed outcome")
 	}
@@ -906,6 +907,14 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 				return nil, webImageUncertainFailure("Image service did not return a completed result")
 			}
 			return nil, fmt.Errorf("image provider error response incomplete: %w", readErr)
+		}
+		if webImageVersion == 2 {
+			var protocolErr error
+			respBody, protocolErr = privateImageV2ErrorBody(respBody, parsed.N)
+			if protocolErr != nil || !isPrivateImageV2JSON(resp) {
+				parsed.hasUnprovenOutcome = true
+				return nil, stopWebImageFailover(c, account, resp, "")
+			}
 		}
 		definitive := !webImage && openAIImagesDefinitiveFailure(respBody)
 		webRejected := webImage && webImageAdmissionRejection(resp.StatusCode, respBody)
@@ -1011,11 +1020,25 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	var firstTokenMs *int
 	upstreamStream := parsed.Stream && !forceNonStreamingBatch
 	if upstreamStream && isEventStreamResponse(resp.Header) {
-		if webImage {
+		if webImageVersion == 1 {
 			return nil, stopWebImageFailover(c, account, resp, "")
 		}
-		parsed.hasUnprovenOutcome = true
-		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, nil)
+		var streamUsage OpenAIUsage
+		var streamCount int
+		var streamSizes []string
+		var ttft *int
+		if webImageVersion == 2 {
+			streamUsage, streamCount, streamSizes, ttft, err = s.handlePrivateImageV2SSE(resp, c, startTime, parsed)
+			if err != nil {
+				parsed.hasUnprovenOutcome = true
+				if streamCount == 0 {
+					return nil, stopWebImageFailover(c, account, resp, "")
+				}
+			}
+		} else {
+			parsed.hasUnprovenOutcome = true
+			streamUsage, streamCount, streamSizes, ttft, err = s.handleOpenAIImagesStreamingResponse(resp, c, startTime, nil)
+		}
 		if err != nil {
 			if streamCount > 0 {
 				return &OpenAIForwardResult{
@@ -1058,11 +1081,16 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			ImageOutputSizes: imageOutputSizes,
 		}, nil
 	} else {
-		nonStreamUsage, nonStreamCount, nonStreamSizes, err := s.handleOpenAIImagesNonStreamingResponse(upstreamCtx, resp, c, account, parsed, token, proxyURL, webImage)
-		if err != nil {
+		var nonStreamCount int
+		var nonStreamSizes []string
+		if webImageVersion == 2 {
+			nonStreamCount, err = s.handlePrivateImageV2JSON(ctx, resp, c, account, parsed)
+		} else {
+			usage, nonStreamCount, nonStreamSizes, err = s.handleOpenAIImagesNonStreamingResponse(upstreamCtx, resp, c, account, parsed, token, proxyURL, webImage)
+		}
+		if err != nil && nonStreamCount == 0 {
 			return nil, err
 		}
-		usage = nonStreamUsage
 		imageCount = resolveBillableImageCount(nonStreamCount)
 		return &OpenAIForwardResult{
 			RequestID:        resp.Header.Get("x-request-id"),
@@ -1079,14 +1107,26 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			ImageSize:        parsed.SizeTier,
 			ImageInputSize:   parsed.Size,
 			ImageOutputSizes: nonStreamSizes,
-		}, nil
+		}, err
 	}
 }
 
 // IsChatGPTWebImageAccount identifies the authenticated private image service.
 func IsChatGPTWebImageAccount(account *Account) bool {
-	return account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
-		strings.TrimRight(account.GetOpenAIBaseURL(), "/") == "http://kkai-chatgpt-web-image:8080/v1"
+	return privateImageAPIVersion(account) != 0
+}
+
+func privateImageAPIVersion(account *Account) int {
+	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
+		return 0
+	}
+	switch strings.TrimRight(account.GetOpenAIBaseURL(), "/") {
+	case "http://kkai-chatgpt-web-image:8080/v1":
+		return 1
+	case "http://kkai-chatgpt-web-image:8080/v2":
+		return 2
+	}
+	return 0
 }
 
 func webImageRequestID(c *gin.Context) string {

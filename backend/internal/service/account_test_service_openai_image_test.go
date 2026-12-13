@@ -139,3 +139,89 @@ func TestAccountTestService_OpenAIImageAPIKeyOmitsUnsupportedResponseFormat(t *t
 		})
 	}
 }
+
+func TestPrivateImageProtocolAdminAccountTest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const baseURL = "http://kkai-chatgpt-web-image:8080"
+	const validFailure = `{"error":{"code":"server_busy","message":"Please retry later.","param":null,"type":"server_error"},"summary":{"outcome":"failed","requested_images":1,"response_images":0,"reason":"server_busy"}}`
+	for _, tc := range []struct {
+		name       string
+		version    string
+		status     int
+		body       string
+		wantImage  bool
+		wantErr    string
+		wantHidden string
+	}{
+		{
+			name: "complete", version: "v2", status: http.StatusOK, wantImage: true,
+			body: `{"created":1710000000,"data":[{"b64_json":"aGVsbG8="}],"summary":{"outcome":"complete","requested_images":1,"response_images":1,"reason":null}}`,
+		},
+		{
+			name: "controlled failure", version: "v2", status: http.StatusTooManyRequests,
+			body: validFailure, wantErr: "API returned 429: Please retry later.",
+		},
+		{
+			name: "contradictory error", version: "v2", status: http.StatusTooManyRequests,
+			body:       strings.Replace(validFailure, `"response_images":0`, `"response_images":1`, 1),
+			wantErr:    errPrivateImageV2Protocol.Error(),
+			wantHidden: "Please retry later.",
+		},
+		{
+			name: "contradictory success", version: "v2", status: http.StatusOK, wantImage: true,
+			body:    `{"created":1710000000,"data":[{"b64_json":"aGVsbG8="}],"summary":{"outcome":"complete","requested_images":1,"response_images":0,"reason":null}}`,
+			wantErr: errPrivateImageV2Protocol.Error(),
+		},
+		{
+			name: "unsupported image data", version: "v2", status: http.StatusOK,
+			body:    `{"created":1710000000,"data":[{"b64_json":"not valid base64"}],"summary":{"outcome":"complete","requested_images":1,"response_images":1,"reason":null}}`,
+			wantErr: errPrivateImageV2Protocol.Error(),
+		},
+		{
+			name: "v1 error", version: "v1", status: http.StatusTooManyRequests,
+			body:    `{"error":{"code":"server_busy","message":"Please retry later."}}`,
+			wantErr: `API returned 429: {"error":{"code":"server_busy","message":"Please retry later."}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/1/test", nil)
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: tc.status,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}}
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			svc := &AccountTestService{httpUpstream: upstream, cfg: cfg}
+			account := newCodexModelsAPIKeyTestAccount(baseURL + "/" + tc.version + "/")
+
+			err := svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "draw a cat", AccountTestModeDefault)
+			require.Len(t, upstream.requests, 1)
+			req := upstream.requests[0]
+			require.Equal(t, baseURL+"/"+tc.version+"/images/generations", req.URL.String())
+			require.Equal(t, tc.version == "v2", HTTPUpstreamRedirectsDisabled(req.Context()))
+			result := rec.Body.String()
+			require.NotContains(t, result, "summary")
+			require.NotContains(t, result, "requested_images")
+			require.NotContains(t, result, "response_images")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Contains(t, result, `"success":true`)
+			} else {
+				require.EqualError(t, err, tc.wantErr)
+				require.Contains(t, result, `"type":"error"`)
+				require.NotContains(t, result, `"test_complete"`)
+			}
+			if tc.wantImage {
+				require.Contains(t, result, "data:image/png;base64,aGVsbG8=")
+			} else {
+				require.NotContains(t, result, "data:image/")
+			}
+			if tc.wantHidden != "" {
+				require.NotContains(t, result, tc.wantHidden)
+			}
+		})
+	}
+}

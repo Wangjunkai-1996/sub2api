@@ -724,3 +724,74 @@ func TestOpenAIGatewayHandlerImages_FailureMarkerDoesNotOverrideSpecializedError
 		assert.Equal(t, "Upstream service temporarily unavailable", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
 	})
 }
+
+func TestPrivateImageProtocolNoReplayAcrossVersions(t *testing.T) {
+	const serviceURL = "http://kkai-chatgpt-web-image:8080"
+	const images = `{"created":1797120000,"data":[{"b64_json":"AA=="},{"b64_json":"AQ=="}]}`
+	const partial = `,"summary":{"outcome":"partial","requested_images":4,"response_images":2,"reason":"result_timeout"}}`
+	const invalidBusy = `{"error":{"param":null,"type":"invalid_request_error","code":"server_busy","message":"Image workers or eligible accounts are busy."},"summary":{"outcome":"failed","requested_images":4,"response_images":1,"reason":"server_busy"}}`
+
+	for _, tc := range []struct {
+		name      string
+		reply     imageFailureHTTPReply
+		wantImage bool
+	}{
+		{name: "lost response", reply: imageFailureHTTPReply{err: io.ErrUnexpectedEOF}},
+		{name: "missing v2 route", reply: imageFailureHTTPReply{status: http.StatusNotFound, body: `{"detail":"Not Found"}`}},
+		{name: "contradictory busy summary", reply: imageFailureHTTPReply{status: http.StatusTooManyRequests, body: invalidBusy}},
+		{
+			name: "partial deliverable", wantImage: true,
+			reply: imageFailureHTTPReply{status: http.StatusOK, body: strings.TrimSuffix(images, "}") + partial},
+		},
+		{
+			name: "summary count mismatch", wantImage: true,
+			reply: imageFailureHTTPReply{status: http.StatusOK, body: strings.TrimSuffix(images, "}") +
+				strings.Replace(partial, `"response_images":2`, `"response_images":1`, 1)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := []service.Account{
+				{
+					ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 0,
+					Credentials: map[string]any{"api_key": "key", "base_url": serviceURL + "/v2/", "pool_mode": true, "pool_mode_retry_status_codes": []any{429, 502}},
+				},
+				{
+					ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 1,
+					Credentials: map[string]any{"api_key": "key", "base_url": serviceURL + "/v1"},
+				},
+			}
+			upstream := &imageFailureSequenceUpstream{
+				replies: []imageFailureHTTPReply{tc.reply, {status: http.StatusOK, body: images}},
+			}
+			if tc.reply.status == http.StatusTooManyRequests {
+				upstream.retryAfter = [][]string{{"0"}}
+			}
+			handler := newOpenAIImagesFailureHandler(t, accounts, upstream)
+			ctx := t.Context()
+			c, rec := newOpenAIResponsesFailoverTestContext(t, ctx)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations",
+				strings.NewReader(`{"model":"gpt-image-2.6-sunburst","prompt":"draw","n":4}`)).WithContext(ctx)
+			c.Request.Header.Set("Content-Type", "application/json")
+			key, ok := middleware2.GetAPIKeyFromContext(c)
+			require.True(t, ok)
+			key.Group.AllowImageGeneration = true
+
+			handler.Images(c)
+
+			require.Equal(t, []int64{1}, upstream.accountIDs, "the gateway must dispatch exactly once")
+			require.Equal(t, serviceURL+"/v2/images/generations", upstream.requests[0].URL.String())
+			require.True(t, service.HTTPUpstreamRedirectsDisabled(upstream.requests[0].Context()))
+			require.False(t, gjson.GetBytes(rec.Body.Bytes(), "summary").Exists())
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			if tc.wantImage {
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.JSONEq(t, images, rec.Body.String())
+				require.Empty(t, rec.Header().Get("X-Sub2-Retry-Status"))
+			} else {
+				require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+				require.Equal(t, "upstream_outcome_unknown", gjson.GetBytes(rec.Body.Bytes(), "error.code").Str)
+				require.Equal(t, "exhausted", rec.Header().Get("X-Sub2-Retry-Status"))
+			}
+		})
+	}
+}
