@@ -198,7 +198,12 @@ func TestOpenAIResponsesRealHTTPFailover(t *testing.T) {
 				actual := append([]string(nil), calls...)
 				mu.Unlock()
 				if tc.replay {
-					require.Equal(t, []string{"/1", "/2", "/3"}, actual, rec.Body.String())
+					wantCalls := []string{"/1", "/2", "/3"}
+					if tc.truncated && !passthrough {
+						// Native forwarding already retries a reset before output once per account.
+						wantCalls = []string{"/1", "/1", "/2", "/2", "/3"}
+					}
+					require.Equal(t, wantCalls, actual, rec.Body.String())
 					require.Contains(t, rec.Body.String(), `"delta":"winner"`)
 					require.NotContains(t, rec.Body.String(), "losing")
 					require.NotContains(t, rec.Body.String(), "stream_read_error")

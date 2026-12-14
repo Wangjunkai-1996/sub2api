@@ -297,6 +297,74 @@ func isOpenAIStructuredStreamTransientError(payload []byte) bool {
 	return false
 }
 
+// retryOpenAIResponsesPoolError applies the account's pool retry settings
+// inside Forward so a retry uses the same account, egress, and repaired body.
+func retryOpenAIResponsesPoolError(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	req *http.Request,
+	resp *http.Response,
+	responseBody, clientBody, upstreamBody []byte,
+	retries, outputSizeBefore int,
+	firstOutputDeadline time.Time,
+) bool {
+	status := resp.StatusCode
+	if account.Platform != PlatformOpenAI || !HasOpenAIModelDispatchBudget(ctx) || !account.IsPoolMode() ||
+		retries >= account.GetPoolModeRetryCount() || !account.IsPoolModeRetryableStatus(status) {
+		return false
+	}
+	if status == http.StatusBadRequest && (!isOpenAITransientProcessingError(status, "", responseBody) ||
+		IsOpenAISubscriptionSharingCapabilityError(status, responseBody)) {
+		return false
+	}
+	if hit, _, _ := detectOpenAICyberPolicy(responseBody); hit {
+		return false
+	}
+	switch strings.ToLower(extractUpstreamErrorCode(responseBody)) {
+	case "content_policy_violation", "content_filter", "safety_violation":
+		return false
+	}
+	if status == http.StatusUnauthorized ||
+		(status == http.StatusForbidden && (openAIStreamCredentialAuthFailure(responseBody) ||
+			strings.Contains(strings.ToLower(extractUpstreamErrorMessage(responseBody)), "credential rejected"))) ||
+		isOpenAIHTTPUpstreamAccessStateError(status, "", responseBody) ||
+		len(matchTempUnschedulableRules(account, status, responseBody)) > 0 ||
+		!openAIUpstreamReplayAllowed(c, req, ctx, outputSizeBefore) {
+		return false
+	}
+	for _, body := range [][]byte{clientBody, upstreamBody} {
+		if !openAIResetReplaySafeTools(body) || gjson.GetBytes(body, "previous_response_id").String() != "" ||
+			gjson.GetBytes(body, "conversation").String() != "" {
+			return false
+		}
+	}
+
+	delay, hasRetryAfter := parseUpstreamRetryAfterDelay(resp.Header, responseBody)
+	if !hasRetryAfter {
+		delay = 500 * time.Millisecond
+	}
+	if delay < 0 || !openAICapacityShedAllowsSameAccountRetry(delay) ||
+		(!firstOutputDeadline.IsZero() && delay >= time.Until(firstOutputDeadline)) || OpenAIRetryBudgetExpired(ctx) {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+	}
+	if ctx.Err() != nil || OpenAIRetryBudgetExpired(ctx) ||
+		(!firstOutputDeadline.IsZero() && time.Until(firstOutputDeadline) <= 0) {
+		return false
+	}
+	logger.FromContext(ctx).Info("openai.pool_mode_same_account_retry",
+		zap.Int64("account_id", account.ID), zap.Int("upstream_status", status),
+		zap.Int("retry_count", retries+1), zap.String("upstream_request_id", resp.Header.Get("x-request-id")))
+	return true
+}
+
 func (s *OpenAIGatewayService) shouldFailoverUpstreamError(statusCode int) bool {
 	switch statusCode {
 	case 401, 402, 403, 405, http.StatusRequestTimeout, 429, 529:
@@ -322,23 +390,30 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, upstreamBody) {
 		return true
 	}
-	// A missing model is account/provider availability, not a malformed client
-	// request. Keep this unconditional exception inside the OpenAI-compatible
-	// gateway and require an eligible account so Anthropic/Gemini paths retain
-	// their existing opt-in 400 behavior.
+	// A missing model or an unsupported subscription capability can vary by
+	// account. Keep these exceptions inside the OpenAI-compatible gateway.
 	// A bare forwarding service has no account-selection owner to consume a
 	// failover sentinel. In that mode (used by direct/single-account callers),
 	// preserve the deterministic upstream 400 instead of returning an unwritten
 	// retry signal. Managed gateway instances always have an account repository;
 	// their handler can exclude this account and actually select another one.
-	if s != nil && s.accountRepo != nil && account != nil && account.IsOpenAICompatible() && statusCode == http.StatusBadRequest &&
-		isOpenAICompatibleModelNotFound400(upstreamBody) {
+	if s != nil && s.accountRepo != nil && account.IsOpenAICompatible() && statusCode == http.StatusBadRequest &&
+		(isOpenAICompatibleModelNotFound400(upstreamBody) || IsOpenAISubscriptionSharingCapabilityError(statusCode, upstreamBody)) {
 		return true
 	}
 	if s.shouldFailoverUpstreamError(statusCode) {
 		return true
 	}
 	return isOpenAITransientProcessingError(statusCode, upstreamMsg, upstreamBody)
+}
+
+const openAISubscriptionSharingUnsupportedCapability = "subscription_sharing_unsupported_capability"
+
+// IsOpenAISubscriptionSharingCapabilityError reports a structured HTTP 400
+// rejection specific to an upstream subscription-sharing account.
+func IsOpenAISubscriptionSharingCapabilityError(statusCode int, responseBody []byte) bool {
+	return statusCode == http.StatusBadRequest &&
+		strings.EqualFold(extractUpstreamErrorCode(responseBody), openAISubscriptionSharingUnsupportedCapability)
 }
 
 func isOpenAICompatibleModelNotFound400(respBody []byte) bool {
@@ -384,6 +459,17 @@ func newOpenAIUpstreamFailoverError(
 	upstreamMsg string,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
+	if IsOpenAISubscriptionSharingCapabilityError(statusCode, responseBody) {
+		return &UpstreamFailoverError{
+			StatusCode:        statusCode,
+			ResponseBody:      responseBody,
+			ResponseHeaders:   responseHeaders.Clone(),
+			Stage:             GatewayFailureStageRequestCompatibility,
+			Scope:             GatewayFailureScopeAccount,
+			Reason:            openAISubscriptionSharingUnsupportedCapability,
+			NextAccountAction: NextAccountRetry,
+		}
+	}
 	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody)
 	var upstreamRetryAfter time.Duration
 	if requestScopedCapacity {
@@ -457,6 +543,14 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 		upstreamMsg,
 		retryableOnSameAccount,
 	)
+	if IsOpenAISubscriptionSharingCapabilityError(statusCode, responseBody) {
+		fields := openAIPassthroughStructuredErrorPayload(account, responseBody, openAIUpstreamClientErrorFallbackType, upstreamMsg, openAIUpstreamClientErrorFallbackMessage)
+		fields["code"] = openAISubscriptionSharingUnsupportedCapability
+		if fields["type"] == "error" {
+			fields["type"] = openAIUpstreamClientErrorFallbackType
+		}
+		failoverErr.ResponseBody, _ = json.Marshal(gin.H{"error": fields})
+	}
 	if shouldDisable && account != nil && account.Platform == PlatformOpenAI && failoverErr.RequestScopedTransient {
 		// A configured model cooldown takes precedence over capacity-shed replay.
 		failoverErr.RetryableOnSameAccount = false

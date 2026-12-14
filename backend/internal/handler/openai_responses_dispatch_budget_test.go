@@ -17,6 +17,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const openAIResponsesDispatchBudgetSuccess = `{"id":"resp_dispatch_ok","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`
+
 type openAIResponsesDispatchBudgetUpstream struct {
 	service.HTTPUpstream
 	calls         []int64
@@ -51,7 +53,7 @@ func (u *openAIResponsesDispatchBudgetUpstream) Do(req *http.Request, _ string, 
 	}
 	if accountID == u.successID {
 		status = http.StatusOK
-		payload = `{"id":"resp_dispatch_ok","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`
+		payload = openAIResponsesDispatchBudgetSuccess
 	}
 	return openAIResponsesBudgetHTTPResponse(status, payload), nil
 }
@@ -79,6 +81,70 @@ func newOpenAIResponsesDispatchBudgetContext(t *testing.T, ctx context.Context) 
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.1","stream":false,"input":"hello","max_output_tokens":32,"truncation":"auto"}`)).WithContext(c.Request.Context())
 	c.Request.Header.Set("Content-Type", "application/json")
 	return c, recorder
+}
+
+func TestOpenAIGatewayHandlerResponses_ConfiguredHTTPRetriesBeforeSwitching(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, tc := range []struct {
+			name        string
+			retryCounts []int
+			retryStatus int
+			status      int
+			failures    int
+			errorCode   string
+			retryAfter  string
+			disablePool bool
+			wantCalls   []int64
+		}{
+			{name: "single_account_recovers", retryCounts: []int{1}, retryStatus: http.StatusBadGateway, status: http.StatusBadGateway, failures: 1, retryAfter: "0.001", wantCalls: []int64{1, 1}},
+			{name: "two_retries_then_next_account", retryCounts: []int{2, 1}, retryStatus: http.StatusBadGateway, status: http.StatusBadGateway, failures: 3, retryAfter: "0.001", wantCalls: []int64{1, 1, 1, 2}},
+			{name: "each_account_gets_its_configured_retries", retryCounts: []int{1, 2}, retryStatus: http.StatusBadGateway, status: http.StatusBadGateway, failures: 4, retryAfter: "0.001", wantCalls: []int64{1, 1, 2, 2, 2}},
+			{name: "request_timeout_retries", retryCounts: []int{1}, retryStatus: http.StatusRequestTimeout, status: http.StatusRequestTimeout, failures: 1, retryAfter: "0.001", wantCalls: []int64{1, 1}},
+			{name: "gateway_timeout_retries", retryCounts: []int{1}, retryStatus: http.StatusGatewayTimeout, status: http.StatusGatewayTimeout, failures: 1, retryAfter: "0.001", wantCalls: []int64{1, 1}},
+			{name: "zero_count_switches", retryCounts: []int{0, 1}, retryStatus: http.StatusBadGateway, status: http.StatusBadGateway, failures: 1, wantCalls: []int64{1, 2}},
+			{name: "unlisted_status_switches", retryCounts: []int{2, 1}, retryStatus: http.StatusGatewayTimeout, status: http.StatusBadGateway, failures: 1, wantCalls: []int64{1, 2}},
+			{name: "pool_disabled_switches", retryCounts: []int{2, 1}, retryStatus: http.StatusBadGateway, status: http.StatusBadGateway, failures: 1, disablePool: true, wantCalls: []int64{1, 2}},
+			{name: "short_capacity_retry_after_retries", retryCounts: []int{1}, retryStatus: http.StatusTooManyRequests, status: http.StatusTooManyRequests, failures: 1, errorCode: "server_is_overloaded", retryAfter: "0.001", wantCalls: []int64{1, 1}},
+			{name: "forbidden_switches", retryCounts: []int{2, 1}, retryStatus: http.StatusForbidden, status: http.StatusForbidden, failures: 1, errorCode: "token_revoked", wantCalls: []int64{1, 2}},
+			{name: "configured_rate_limit_retries", retryCounts: []int{1}, retryStatus: http.StatusTooManyRequests, status: http.StatusTooManyRequests, failures: 1, retryAfter: "0.001", wantCalls: []int64{1, 1}},
+			{name: "long_retry_after_switches", retryCounts: []int{2, 1}, retryStatus: http.StatusServiceUnavailable, status: http.StatusServiceUnavailable, failures: 1, retryAfter: "60", wantCalls: []int64{1, 2}},
+		} {
+			t.Run(fmt.Sprintf("passthrough_%t/%s", passthrough, tc.name), func(t *testing.T) {
+				accounts := newOpenAIResponsesDispatchBudgetAccounts(len(tc.retryCounts))
+				for i, retryCount := range tc.retryCounts {
+					accounts[i].Extra["openai_passthrough"] = passthrough
+					accounts[i].Credentials["pool_mode"] = !tc.disablePool
+					accounts[i].Credentials["pool_mode_retry_count"] = retryCount
+					accounts[i].Credentials["pool_mode_retry_status_codes"] = []any{tc.retryStatus}
+					accounts[i].Credentials["api_key"] = fmt.Sprintf("test-%d", i)
+				}
+				var answers []*http.Response
+				for range tc.failures {
+					failure := openAIResponsesBudgetHTTPResponse(tc.status, fmt.Sprintf(`{"error":{"code":%q,"message":"Request failed"}}`, tc.errorCode))
+					if tc.retryAfter != "" {
+						failure.Header.Set("Retry-After", tc.retryAfter)
+					}
+					answers = append(answers, failure)
+				}
+				answers = append(answers, openAIResponsesBudgetHTTPResponse(http.StatusOK, openAIResponsesDispatchBudgetSuccess))
+				upstream := newAstraProCapturedUpstream(answers...)
+				handler := newOpenAIFailoverTestHandlerWithAccounts(t, upstream, accounts)
+				c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
+
+				handler.Responses(c)
+
+				_, accountIDs, bodies := upstream.snapshot()
+				require.Equal(t, tc.wantCalls, accountIDs, rec.Body.String())
+				for i := 1; i < len(accountIDs); i++ {
+					if accountIDs[i] == accountIDs[i-1] {
+						require.JSONEq(t, string(bodies[i-1]), string(bodies[i]))
+					}
+				}
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Equal(t, "resp_dispatch_ok", gjson.GetBytes(rec.Body.Bytes(), "id").String())
+			})
+		}
+	}
 }
 
 func TestOpenAIGatewayHandlerResponses_DispatchBudgetFreshAccountsOnly(t *testing.T) {
@@ -113,15 +179,31 @@ func TestOpenAIGatewayHandlerResponses_DispatchBudgetRepairsThenFreshAccount(t *
 }
 
 func TestOpenAIGatewayHandlerResponses_DispatchBudgetIncludesRepairs(t *testing.T) {
-	upstream := &openAIResponsesDispatchBudgetUpstream{repairFirst: true, failureStatus: http.StatusBadGateway}
-	handler := newOpenAIFailoverTestHandlerWithAccounts(t, upstream, newOpenAIResponsesDispatchBudgetAccounts(12))
-	c, rec := newOpenAIResponsesDispatchBudgetContext(t, context.Background())
-	handler.Responses(c)
-	require.NoError(t, upstream.readErr)
-	require.Equal(t, []int64{1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9}, upstream.calls, rec.Body.String())
-	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "model attempt limit")
-	require.Equal(t, "exhausted", rec.Header().Get("X-Sub2-Retry-Status"))
+	for _, tc := range []struct {
+		name      string
+		retry     bool
+		wantCalls []int64
+	}{
+		{name: "repairs", wantCalls: []int64{1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9}},
+		{name: "repairs_and_configured_retries", retry: true, wantCalls: []int64{1, 1, 1, 1, 1, 2, 3, 4, 5, 6, 7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := newOpenAIResponsesDispatchBudgetAccounts(12)
+			if tc.retry {
+				accounts[0].Credentials["pool_mode_retry_count"] = 2
+				accounts[0].Credentials["pool_mode_retry_status_codes"] = []any{http.StatusBadGateway}
+			}
+			upstream := &openAIResponsesDispatchBudgetUpstream{repairFirst: true, failureStatus: http.StatusBadGateway}
+			handler := newOpenAIFailoverTestHandlerWithAccounts(t, upstream, accounts)
+			c, rec := newOpenAIResponsesDispatchBudgetContext(t, context.Background())
+			handler.Responses(c)
+			require.NoError(t, upstream.readErr)
+			require.Equal(t, tc.wantCalls, upstream.calls, rec.Body.String())
+			require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), "model attempt limit")
+			require.Equal(t, "exhausted", rec.Header().Get("X-Sub2-Retry-Status"))
+		})
+	}
 }
 
 func TestOpenAIGatewayHandlerResponses_DispatchBudgetCancelsCompatibilityRepair(t *testing.T) {

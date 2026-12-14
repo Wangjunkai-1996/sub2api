@@ -176,6 +176,57 @@ func TestOpenAIGatewayHandlerResponses_AstraProBoth403NoDowngrade(t *testing.T) 
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
 }
 
+func TestOpenAIGatewayHandlerResponses_SubscriptionCapabilitySwitchesAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const audioURL = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA=="
+	const request = `{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"` + audioURL + `"}]}]}`
+	const capabilityError = `{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"Subscription sharing does not support audio input"}`
+	const completed = `{"id":"resp_audio","model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":2,"output_tokens":1}}`
+
+	for _, tc := range []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+	}{
+		{"http_400", http.StatusBadRequest, "application/json", `{"error":` + capabilityError + `}`},
+		{"buffered_sse", http.StatusOK, "text/event-stream", "event: response.failed\ndata: " +
+			`{"type":"response.failed","response":{"status":"failed","error":` + capabilityError + `}}` + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newAstraProCapturedUpstream(
+				&http.Response{
+					StatusCode: tc.status,
+					Header:     http.Header{"Content-Type": {tc.contentType}},
+					Body:       io.NopCloser(bytes.NewBufferString(tc.body)),
+				},
+				&http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(bytes.NewBufferString(completed)),
+				},
+			)
+			handler := newOpenAIResponsesFailoverTestHandler(t, upstream)
+			c, rec := newAstraProFailoverContext(t, request)
+
+			handler.Responses(c)
+
+			urls, accountIDs, bodies := upstream.snapshot()
+			require.Equal(t, []int64{1, 2}, accountIDs)
+			require.Equal(t, []string{astraProCodexURL, astraProCodexURL}, urls)
+			require.Len(t, bodies, 2)
+			for _, body := range bodies {
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(body, "model").String())
+				require.JSONEq(t, gjson.Get(request, "input.0.content.0").Raw, gjson.GetBytes(body, "input.0.content.0").Raw)
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "resp_audio", gjson.GetBytes(rec.Body.Bytes(), "id").String())
+			require.Equal(t, "ok", gjson.GetBytes(rec.Body.Bytes(), "output.0.content.0.text").String())
+			require.NotContains(t, rec.Body.String(), "subscription_sharing_unsupported_capability")
+		})
+	}
+}
+
 // passthrough -> non-passthrough drops only the encrypted *input* reasoning item;
 // the official top-level reasoning.mode/effort survive verbatim.
 func TestDeriveOpenAIForwardAttemptBody_AstraCrossModeKeepsTopLevelReasoningMode(t *testing.T) {

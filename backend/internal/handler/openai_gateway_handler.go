@@ -4512,10 +4512,18 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	}
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
-	if statusCode == http.StatusBadRequest && service.IsOpenAICompatibleModelNotFound400(responseBody) && !streamStarted {
+	capabilityRejected := service.IsOpenAISubscriptionSharingCapabilityError(statusCode, responseBody)
+	if capabilityRejected || (!streamStarted && statusCode == http.StatusBadRequest && service.IsOpenAICompatibleModelNotFound400(responseBody)) {
+		if capabilityRejected && h.applyOpenAIFailoverPassthroughRule(c, statusCode, responseBody, streamStarted) {
+			return
+		}
 		upstreamMsg := service.SanitizeUpstreamErrorMessage(service.ExtractUpstreamErrorMessage(responseBody))
 		service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
-		service.WriteOpenAIUpstreamClientError(c, statusCode, responseBody, upstreamMsg)
+		if capabilityRejected && (service.StopOpenAICompactSSEKeepaliveCommitted(c) || streamStarted) {
+			h.handleStreamingAwareErrorWithCode(c, statusCode, "invalid_request_error", "subscription_sharing_unsupported_capability", upstreamMsg, true, false)
+		} else {
+			service.WriteOpenAIUpstreamClientError(c, statusCode, responseBody, upstreamMsg)
+		}
 		return
 	}
 	if service.IsOpenAISilentRefusalErrorBody(responseBody) {

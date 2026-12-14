@@ -1130,6 +1130,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		nonStreamTextTimeout = s.openAITextFirstOutputTimeout()
 	}
 
+	var httpFirstOutputDeadline time.Time
+	if firstOutputTimeout > 0 {
+		httpFirstOutputDeadline = startTime.Add(firstOutputTimeout)
+	} else if nonStreamTextTimeout > 0 {
+		httpFirstOutputDeadline = startTime.Add(nonStreamTextTimeout)
+	}
 	httpInvalidEncryptedContentRetryTried := false
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
@@ -1137,6 +1143,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// connection reset that happened before any byte reached the client. The
 	// retry stays on the same account and is invisible to failover accounting.
 	connectionResetRetryUsed := false
+	poolHTTPRetries := 0
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 && OpenAIRetryBudgetExpired(ctx) {
@@ -1233,9 +1240,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			// request before the first client byte. The same account is still healthy
 			// (the shared connection died), so replay once on a fresh connection
 			// instead of turning the incident into an account failure / 502.
-			if !connectionResetRetryUsed && !explicitImageIntent && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
-				c, upstreamReq, ctx, attemptOutputSizeBefore, isOpenAIUpstreamConnectionResetError(err),
-			) && openAIResetReplaySafeTools(canonicalImageIntentBody) && openAIResetReplaySafeTools(body) {
+			if !connectionResetRetryUsed && !explicitImageIntent && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && isOpenAIUpstreamConnectionResetError(err) &&
+				openAIUpstreamReplayAllowed(c, upstreamReq, ctx, attemptOutputSizeBefore) && openAIResetReplaySafeTools(canonicalImageIntentBody) && openAIResetReplaySafeTools(body) {
 				connectionResetRetryUsed = true
 				if headerGuard == nil {
 					releaseAttemptContext()
@@ -1342,6 +1348,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				continue
 			}
 			if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
+				if !connectionResetRetryUsed && !explicitImageIntent && retryOpenAIResponsesPoolError(
+					ctx, c, account, upstreamReq, resp, respBody, canonicalImageIntentBody, body, poolHTTPRetries, attemptOutputSizeBefore, httpFirstOutputDeadline,
+				) {
+					poolHTTPRetries++
+					_ = resp.Body.Close()
+					releaseAttemptContext()
+					continue
+				}
 				upstreamDetail := ""
 				if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 					maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -1406,9 +1420,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				// the same account; the reset is a transport incident, not an account
 				// failure, so no failover/health bookkeeping is involved.
 				var resetFailoverErr *UpstreamFailoverError
-				if !connectionResetRetryUsed && !explicitImageIntent && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
-					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
-				) && openAIResetReplaySafeTools(canonicalImageIntentBody) && openAIResetReplaySafeTools(body) {
+				if !connectionResetRetryUsed && !explicitImageIntent && errors.As(err, &resetFailoverErr) && resetFailoverErr.ConnectionResetBeforeOutput &&
+					openAIUpstreamReplayAllowed(c, upstreamReq, ctx, attemptOutputSizeBefore) && openAIResetReplaySafeTools(canonicalImageIntentBody) && openAIResetReplaySafeTools(body) {
 					connectionResetRetryUsed = true
 					if headerGuard == nil {
 						releaseAttemptContext()

@@ -169,6 +169,26 @@ func TestOpenAIManagedSingleAccountModelNotFoundExhaustionPreservesStructured400
 	require.Equal(t, "The requested model is unavailable on this account", gjson.Get(recorder.Body.String(), "error.message").String())
 }
 
+func TestOpenAISubscriptionSharingCapabilityExhaustionPreservesStructured400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	message := "This subscription account does not support audio input. Select an account that supports audio."
+	body := []byte(`{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","param":"input","message":"` + message + `","account_id":"internal-account"}}`)
+
+	(&OpenAIGatewayHandler{}).handleFailoverExhausted(c, &service.UpstreamFailoverError{
+		StatusCode:   http.StatusBadRequest,
+		ResponseBody: body,
+	}, false)
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Equal(t, "invalid_request_error", gjson.Get(recorder.Body.String(), "error.type").String())
+	require.Equal(t, "subscription_sharing_unsupported_capability", gjson.Get(recorder.Body.String(), "error.code").String())
+	require.Equal(t, "input", gjson.Get(recorder.Body.String(), "error.param").String())
+	require.Equal(t, message, gjson.Get(recorder.Body.String(), "error.message").String())
+	require.NotContains(t, recorder.Body.String(), "internal-account")
+}
+
 func TestOpenAIManagedModelNotFoundExhaustionSanitizesMessage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()

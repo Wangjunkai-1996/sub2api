@@ -115,9 +115,9 @@ func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCo
 	return retryLimit > 0 && retryCount < retryLimit
 }
 
-// HTTP Responses with a shared dispatch budget move to a fresh account on
-// recoverable failures. Service-level compatibility repairs still run in place.
-// Other entry points retain their configured pool retry behavior.
+// HTTP Responses with a shared dispatch budget apply their configured pool
+// retries inside the forwarding attempt. The handler then selects a new account.
+// Other entry points retry here.
 func openAIAccountRetryBeforeFailoverAllowed(ctx context.Context, failoverErr *service.UpstreamFailoverError) bool {
 	if service.HasOpenAIModelDispatchBudget(ctx) {
 		return false
