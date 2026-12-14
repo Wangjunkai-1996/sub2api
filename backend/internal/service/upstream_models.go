@@ -879,7 +879,9 @@ func (s *AccountTestService) keepGrokCatalogFailure(ctx context.Context, account
 
 // readUpstreamModelsResponse 发送模型列表请求并读取受限大小的响应体；非 2xx 返回带状态码的同步错误。
 func (s *AccountTestService) readUpstreamModelsResponse(req *http.Request, account *Account) ([]byte, error) {
+	finishImageHTTP := privateImageHTTP.begin(req, "sync")
 	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	finishImageHTTP(resp, err)
 	if err != nil {
 		return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}

@@ -3168,7 +3168,9 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		proxyURL = account.Proxy.URL()
 	}
 
+	finishImageHTTP := privateImageHTTP.begin(req, "self_test")
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	finishImageHTTP(resp, err)
 	if err != nil {
 		if privateV2 {
 			return s.sendErrorAndEnd(c, "Image service did not return a completed result")

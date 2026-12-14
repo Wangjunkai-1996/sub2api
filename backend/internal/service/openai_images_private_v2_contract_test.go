@@ -18,7 +18,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -34,44 +33,66 @@ type privateImageHTTPFixture struct {
 	Body        string
 }
 
+// Frozen public wire from chatgpt-web-image cb4829b. Keep it independent of the
+// private input and the gateway serializer, including event boundaries and EOF.
+const privateImageFixturePNG = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEUlEQVR4nGP8z4AATEhsPBwAM9EBBzDn4UwAAAAASUVORK5CYII="
+
+func publicImageFixtureBody(f privateImageHTTPFixture, count int) string {
+	if !f.Stream {
+		const item = `{"b64_json":"` + privateImageFixturePNG + `"}`
+		return `{"created":1797120000,"data":[` + item + strings.Repeat(","+item, count-1) + `]}`
+	}
+	event := "image_generation.completed"
+	if f.Route == "edit" {
+		event = "image_edit.completed"
+	}
+	frame := "event: " + event + "\ndata: " + `{"type":"` + event +
+		`","created_at":1797120000,"size":"4x4","output_format":"png","b64_json":"` + privateImageFixturePNG + `"}` + "\n\n"
+	body := strings.Repeat(frame, count)
+	if !strings.HasPrefix(f.Scenario, "truncated") {
+		body += "data: [DONE]\n\n"
+	}
+	return body
+}
+
 func TestPrivateImageProtocolPythonContract(t *testing.T) {
-	path := os.Getenv("CGIMG_HTTP_FIXTURES")
-	if path == "" {
-		t.Skip("set CGIMG_HTTP_FIXTURES to the fixture export from chatgpt-web-image")
+	path, external := os.LookupEnv("CGIMG_HTTP_FIXTURES")
+	if !external {
+		path = "testdata/private_image_v2.json"
+		t.Log("using frozen v2 input only; set CGIMG_HTTP_FIXTURES for live cross-repo contract checks")
 	}
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	var fixtures []privateImageHTTPFixture
 	require.NoError(t, json.Unmarshal(data, &fixtures))
-	require.Len(t, fixtures, 32)
+	require.Contains(t, []int{16, 32}, len(fixtures))
+	t.Logf("external=%t, fixtures=%d", external, len(fixtures))
+	reference, err := base64.StdEncoding.DecodeString(privateImageFixturePNG)
+	require.NoError(t, err)
 
-	key := func(f privateImageHTTPFixture) string { return fmt.Sprintf("%s/%s/%t", f.Route, f.Scenario, f.Stream) }
-	baseline := make(map[string]privateImageHTTPFixture)
-	var reference []byte
+	// Each version has two routes, each with three JSON and five SSE scenarios.
+	seen := make(map[string]bool)
 	for _, f := range fixtures {
-		if f.Version == 1 {
-			baseline[key(f)] = f
-			if !f.Stream {
-				reference, err = base64.StdEncoding.DecodeString(gjson.Get(f.Body, "data.0.b64_json").Str)
-				require.NoError(t, err)
-			}
+		name := fmt.Sprintf("v%d/%s/%s/%t", f.Version, f.Route, f.Scenario, f.Stream)
+		require.False(t, seen[name], "duplicate fixture %s", name)
+		seen[name] = true
+		require.True(t, f.Version == 2 || (len(fixtures) == 32 && f.Version == 1), name)
+		require.Contains(t, []string{"generate", "edit"}, f.Route, name)
+		require.Contains(t, []string{"complete", "capacity", "result_timeout", "truncated", "truncated_single"}, f.Scenario, name)
+		truncated := strings.HasPrefix(f.Scenario, "truncated")
+		require.True(t, !truncated || f.Stream, name)
+		requested, count := 4, 2
+		if f.Scenario == "complete" || f.Scenario == "truncated_single" {
+			requested, count = 1, 1
 		}
-	}
-	require.Len(t, baseline, 16)
-	require.NotEmpty(t, reference)
-
-	for _, f := range fixtures {
+		require.Equal(t, requested, f.Requested, name)
+		require.Equal(t, http.StatusOK, f.Status, name)
+		want := publicImageFixtureBody(f, count)
 		if f.Version == 1 && f.Stream {
-			continue // The legacy private gateway accepts JSON. Its SSE wire is the public shape reference.
+			require.Equal(t, want, f.Body, name) // The legacy gateway only accepts JSON.
+			continue
 		}
-		t.Run(fmt.Sprintf("v%d/%s", f.Version, key(f)), func(t *testing.T) {
-			want, ok := baseline[key(f)]
-			require.True(t, ok)
-			count := 1
-			if f.Requested == 4 {
-				count = 2
-			}
-			truncated := strings.HasPrefix(f.Scenario, "truncated")
+		t.Run(name, func(t *testing.T) {
 			var request bytes.Buffer
 			endpoint, contentType := "generations", "application/json"
 			const model = "gpt-image-2"
@@ -109,13 +130,13 @@ func TestPrivateImageProtocolPythonContract(t *testing.T) {
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
 			var gotCount int
+			var result *OpenAIForwardResult
 			if f.Stream && f.Requested > 1 {
 				// ForwardImages intentionally uses upstream JSON for multi-image requests.
 				// Exercise the SSE parser directly with the actual multi-image wire.
 				_, gotCount, _, _, err = svc.handlePrivateImageV2SSE(resp, c, time.Now(), parsed)
 			} else {
-				result, forwardErr := svc.ForwardImages(c.Request.Context(), c, account, body, parsed, "")
-				err = forwardErr
+				result, err = svc.ForwardImages(c.Request.Context(), c, account, body, parsed, "")
 				require.Len(t, upstream.requests, 1)
 				require.Equal(t, versionPath+"/images/"+endpoint, upstream.requests[0].URL.Path)
 				require.NotNil(t, result)
@@ -135,9 +156,14 @@ func TestPrivateImageProtocolPythonContract(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, "text/event-stream", mediaType)
 			} else {
-				require.Equal(t, want.ContentType, rec.Header().Get("Content-Type"))
+				require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
 			}
-			require.Equal(t, want.Body, rec.Body.String())
+			require.Equal(t, want, rec.Body.String())
+			if f.Version == 2 && result != nil {
+				t.Run("billing", func(t *testing.T) {
+					checkPrivateImageBilling(t, result, count)
+				})
+			}
 			summaries := logs.FilterMessage("openai.images.private_v2_summary").All()
 			if f.Version == 2 && !truncated {
 				require.Len(t, summaries, 1)
