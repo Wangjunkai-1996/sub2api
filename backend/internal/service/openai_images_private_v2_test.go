@@ -12,7 +12,7 @@ import (
 )
 
 func TestPrivateImageProtocolJSONCompatibility(t *testing.T) {
-	const v1Result = `{"created":1797120000,"data":[{"b64_json":"AA=="},{"b64_json":"AQ=="}]}`
+	const publicResult = `{"created":1797120000,"data":[{"b64_json":"AA=="},{"b64_json":"AQ=="}]}`
 	const capacity = `{"outcome":"partial","requested_images":4,"response_images":2,"reason":"capacity"}`
 	const timedOut = `{"outcome":"partial","requested_images":4,"response_images":2,"reason":"result_timeout"}`
 	withSummary := func(body, summary string) string {
@@ -24,14 +24,13 @@ func TestPrivateImageProtocolJSONCompatibility(t *testing.T) {
 		stream, rejectedSummary           bool
 		count                             int
 	}{
-		{"compatible_v1", "/v1", v1Result, "/v1", false, false, 2},
-		{"capacity_v2", "/v2", withSummary(v1Result, capacity), "/v2", false, false, 2},
-		{"timeout_v2_batch_stream", "/v2/", withSummary(v1Result, timedOut), "/v2", true, false, 2},
-		{"count_mismatch_preserves_images", "/v2", withSummary(v1Result, strings.Replace(capacity, `"response_images":2`, `"response_images":1`, 1)), "/v2", false, true, 2},
-		{"missing_summary_preserves_images", "/v2", v1Result, "/v2", false, true, 2},
-		{"unknown_summary_reason", "/v2", withSummary(v1Result, strings.Replace(capacity, "capacity", "sensitive-internal-diagnostic", 1)), "/v2", false, true, 2},
-		{"invalid_base64_filters_image", "/v2", withSummary(strings.Replace(v1Result, "AQ==", "!!!!", 1), capacity), "/v2", false, true, 1},
-		{"duplicate_data_cannot_count", "/v2", withSummary(strings.Replace(v1Result, `,"data"`, `,"data":[],"data"`, 1), capacity), "/v2", false, true, 0},
+		{"capacity_v2", "/v2", withSummary(publicResult, capacity), "/v2", false, false, 2},
+		{"timeout_v2_batch_stream", "/v2/", withSummary(publicResult, timedOut), "/v2", true, false, 2},
+		{"count_mismatch_preserves_images", "/v2", withSummary(publicResult, strings.Replace(capacity, `"response_images":2`, `"response_images":1`, 1)), "/v2", false, true, 2},
+		{"missing_summary_preserves_images", "/v2", publicResult, "/v2", false, true, 2},
+		{"unknown_summary_reason", "/v2", withSummary(publicResult, strings.Replace(capacity, "capacity", "sensitive-internal-diagnostic", 1)), "/v2", false, true, 2},
+		{"invalid_base64_filters_image", "/v2", withSummary(strings.Replace(publicResult, "AQ==", "!!!!", 1), capacity), "/v2", false, true, 1},
+		{"duplicate_data_cannot_count", "/v2", withSummary(strings.Replace(publicResult, `,"data"`, `,"data":[],"data"`, 1), capacity), "/v2", false, true, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,7 +70,7 @@ func TestPrivateImageProtocolJSONCompatibility(t *testing.T) {
 			require.False(t, result.Stream)
 			require.Equal(t, tc.count, result.ImageCount)
 			require.Equal(t, http.StatusOK, rec.Code)
-			want := v1Result
+			want := publicResult
 			if tc.count == 1 {
 				want = `{"created":1797120000,"data":[{"b64_json":"AA=="}]}`
 			}
@@ -126,15 +125,16 @@ func TestPrivateImageProtocolRejectsAmbiguousV2Failures(t *testing.T) {
 }
 
 func TestPrivateImageProtocolMatchesOnlyConfiguredPrivateRoutes(t *testing.T) {
-	account := newOpenAIImagesAPIKeyAccount()
-	for baseURL, version := range map[string]int{
-		"http://kkai-chatgpt-web-image:8080/v1":     1,
-		"http://kkai-chatgpt-web-image:8080/v2/":    2,
-		"http://kkai-chatgpt-web-image:8080/v2?x=1": 0,
-		"https://other.example/v2":                  0,
-		"http://kkai-chatgpt-web-image:8080/v3":     0,
+	for baseURL, want := range map[string]struct{ private, supported bool }{
+		"http://kkai-chatgpt-web-image:8080/v1":     {true, false},
+		"http://kkai-chatgpt-web-image:8080/v2/":    {true, true},
+		"http://kkai-chatgpt-web-image:8080/v2?x=1": {true, false},
+		"https://other.example/v1":                  {false, false},
+		"https://other.example/v2":                  {false, false},
+		"http://kkai-chatgpt-web-image:8080/v3":     {true, false},
 	} {
-		account.Credentials["base_url"] = baseURL
-		require.Equal(t, version, privateImageAPIVersion(account), baseURL)
+		private, supported := privateImageBaseURL(baseURL)
+		require.Equal(t, want.private, private, baseURL)
+		require.Equal(t, want.supported, supported, baseURL)
 	}
 }

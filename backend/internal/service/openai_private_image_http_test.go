@@ -97,7 +97,7 @@ func TestPrivateImageHTTPCountsActualCalls(t *testing.T) {
 	c, _ = newOpenAIImagesTestContext(t, body)
 	gateway = newOpenAIImagesTestService(upstream)
 	gateway.cfg.Security.URLAllowlist.AllowInsecureHTTP = true
-	account = newCodexModelsAPIKeyTestAccount(base + "/v1")
+	account = newCodexModelsAPIKeyTestAccount(base + "/v2")
 	parsed, err := gateway.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
 	_, err = gateway.ForwardImages(ctx, c, account, body, parsed, "")
@@ -115,7 +115,7 @@ func TestPrivateImageHTTPCountsActualCalls(t *testing.T) {
 		"catalog.v2.models.attempt": 1, "catalog.v2.models.2xx": 1,
 		"sync.v2.models.attempt": 1, "sync.v2.models.2xx": 1,
 		"self_test.v2.generate.attempt": 1, "self_test.v2.generate.send_error": 1,
-		"forward.v1.generate.attempt": 1, "forward.v1.generate.send_error": 1,
+		"forward.v2.generate.attempt": 1, "forward.v2.generate.send_error": 1,
 	}, delta)
 }
 

@@ -3117,8 +3117,11 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		return s.sendErrorAndEnd(c, "No API key available")
 	}
 
-	privateV2 := privateImageAPIVersion(account) == 2
 	baseURL := account.GetOpenAIBaseURL()
+	privateV2, supported := privateImageBaseURL(baseURL)
+	if privateV2 && !supported {
+		return s.sendErrorAndEnd(c, errPrivateImageBaseURL.Error())
+	}
 	if baseURL == "" {
 		baseURL = "https://api.openai.com"
 	}

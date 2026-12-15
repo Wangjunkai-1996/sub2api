@@ -88,8 +88,8 @@ func TestPrivateImageProtocolPythonContract(t *testing.T) {
 		require.Equal(t, requested, f.Requested, name)
 		require.Equal(t, http.StatusOK, f.Status, name)
 		want := publicImageFixtureBody(f, count)
-		if f.Version == 1 && f.Stream {
-			require.Equal(t, want, f.Body, name) // The legacy gateway only accepts JSON.
+		if f.Version == 1 {
+			require.Equal(t, want, f.Body, name) // Legacy fixtures are historical public format references.
 			continue
 		}
 		t.Run(name, func(t *testing.T) {

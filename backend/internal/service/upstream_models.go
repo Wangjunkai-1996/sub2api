@@ -1243,6 +1243,9 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 		}
 		baseURL = "https://api.openai.com"
 	}
+	if private, supported := privateImageBaseURL(baseURL); private && !supported {
+		return nil, newUpstreamModelSyncConfigError(errPrivateImageBaseURL.Error(), nil)
+	}
 	normalizedBaseURL, err := validateBaseURL(baseURL)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI base URL", err)

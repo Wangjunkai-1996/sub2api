@@ -178,9 +178,8 @@ func TestPrivateImageProtocolAdminAccountTest(t *testing.T) {
 			wantErr: errPrivateImageV2Protocol.Error(),
 		},
 		{
-			name: "v1 error", version: "v1", status: http.StatusTooManyRequests,
-			body:    `{"error":{"code":"server_busy","message":"Please retry later."}}`,
-			wantErr: `API returned 429: {"error":{"code":"server_busy","message":"Please retry later."}}`,
+			name: "retired private URL", version: "v1",
+			wantErr: errPrivateImageBaseURL.Error(),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -198,10 +197,14 @@ func TestPrivateImageProtocolAdminAccountTest(t *testing.T) {
 			account := newCodexModelsAPIKeyTestAccount(baseURL + "/" + tc.version + "/")
 
 			err := svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "draw a cat", AccountTestModeDefault)
-			require.Len(t, upstream.requests, 1)
-			req := upstream.requests[0]
-			require.Equal(t, baseURL+"/"+tc.version+"/images/generations", req.URL.String())
-			require.Equal(t, tc.version == "v2", HTTPUpstreamRedirectsDisabled(req.Context()))
+			if tc.version == "v1" {
+				require.Empty(t, upstream.requests)
+			} else {
+				require.Len(t, upstream.requests, 1)
+				req := upstream.requests[0]
+				require.Equal(t, baseURL+"/v2/images/generations", req.URL.String())
+				require.True(t, HTTPUpstreamRedirectsDisabled(req.Context()))
+			}
 			result := rec.Body.String()
 			require.NotContains(t, result, "summary")
 			require.NotContains(t, result, "requested_images")

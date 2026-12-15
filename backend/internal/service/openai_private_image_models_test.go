@@ -27,28 +27,29 @@ func TestPrivateImageProtocolModelsURLAndCache(t *testing.T) {
 	admin := &AccountTestService{cfg: gateway.cfg, httpUpstream: upstream, openaiGatewayService: gateway}
 	account := newCodexModelsAPIKeyTestAccount(baseURL + "/v1")
 
-	v1, err := gateway.FetchOpenAIModelsList(ctx, account)
-	require.NoError(t, err)
-	require.JSONEq(t, catalogBody, string(v1.Body))
+	_, err := gateway.FetchOpenAIModelsList(ctx, account)
+	require.ErrorContains(t, err, errPrivateImageBaseURL.Error())
+	_, err = admin.SyncUpstreamModelCatalog(ctx, account)
+	require.ErrorContains(t, err, errPrivateImageBaseURL.Error())
+	require.Empty(t, paths)
 
 	account.Credentials["base_url"] = baseURL + "/v2/"
 	v2, err := gateway.FetchOpenAIModelsList(ctx, account)
 	require.NoError(t, err)
-	require.Equal(t, v1.Body, v2.Body)
-	require.Equal(t, v1.ETag, v2.ETag)
-	require.Equal(t, []string{"/v1/models", "/v2/models"}, paths)
+	require.JSONEq(t, catalogBody, string(v2.Body))
+	require.Equal(t, []string{"/v2/models"}, paths)
 
 	account.Credentials["base_url"] = baseURL + "/v2"
 	cached, err := gateway.FetchOpenAIModelsList(ctx, account)
 	require.NoError(t, err)
 	require.Equal(t, v2.Body, cached.Body)
-	require.Len(t, paths, 2)
+	require.Len(t, paths, 1)
 
 	picker, err := admin.FetchOpenAIAccountModels(ctx, account)
 	require.NoError(t, err)
 	require.Len(t, picker, 1)
 	require.Equal(t, "gpt-image-2", picker[0].ID)
-	require.Len(t, paths, 2)
+	require.Len(t, paths, 1)
 
 	previewAccount := newCodexModelsAPIKeyTestAccount(baseURL + "/v2/")
 	previewAccount.ID = 0
@@ -58,11 +59,10 @@ func TestPrivateImageProtocolModelsURLAndCache(t *testing.T) {
 	synced, err := admin.SyncUpstreamModelCatalog(ctx, account)
 	require.NoError(t, err)
 	require.Equal(t, preview.Models, synced.Models)
-	require.Equal(t, []string{"/v1/models", "/v2/models", "/v2/models", "/v2/models"}, paths)
+	require.Equal(t, []string{"/v2/models", "/v2/models", "/v2/models"}, paths)
 
 	account.Credentials["base_url"] = baseURL + "/v1"
-	rollback, err := gateway.FetchOpenAIModelsList(ctx, account)
-	require.NoError(t, err)
-	require.Equal(t, v1.Body, rollback.Body)
-	require.Len(t, paths, 4)
+	_, err = gateway.FetchOpenAIModelsList(ctx, account)
+	require.ErrorContains(t, err, errPrivateImageBaseURL.Error())
+	require.Len(t, paths, 3)
 }
