@@ -34,8 +34,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				model = fallback
 			}
 		}
-		normalized, err := normalizeGPT63ResponsesRequest(body, model)
+		maxEffort, _ := openAIReasoningLimitsFromContext(ctx)
+		normalized, err := normalizeGPTResponsesRequest(body, model, maxEffort)
 		if err != nil {
+			if IsReasoningEffortPolicyDenied(err) {
+				writeOpenAIReasoningEffortPolicyDeniedResponse(c, err)
+				return nil, err
+			}
 			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
 				MarkResponseCommitted(c)
 				writeOpenAICompactSSEFailureMessage(c, http.StatusBadRequest, "invalid_request_error", err.Error())
