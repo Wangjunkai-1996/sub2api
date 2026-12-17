@@ -663,7 +663,11 @@ func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHo
 // Persistent mode ("disabled") once the frame's effective model is resolved
 // (after session-model inheritance or channel/account model_mapping).
 func enforceOpenAIWSGPT63PersistentCeiling(payload []byte, model string, hooks *OpenAIWSIngressHooks) ([]byte, error) {
-	normalized, err := normalizeGPT63ResponsesRequest(payload, model)
+	var maxEffort string
+	if hooks != nil {
+		maxEffort = hooks.MaxReasoningEffort
+	}
+	normalized, err := normalizeGPTResponsesRequest(payload, model, maxEffort)
 	if err != nil {
 		return payload, err
 	}
@@ -689,19 +693,24 @@ func enforceOpenAIGPT63PersistentCeilingFromContext(ctx context.Context, account
 	if account == nil || account.Platform != PlatformOpenAI || openai.GPT63ModelID(upstreamModel) == "" {
 		return body, false, nil
 	}
-	maxEffort, overLimit := "", ""
-	if ctx != nil {
-		if policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy); ok {
-			maxEffort, overLimit = policy.maxEffort, policy.overLimit
-		} else if group, _ := ctx.Value(ctxkey.Group).(*Group); IsGroupContextValid(group) &&
-			(group.Platform == PlatformOpenAI || group.Platform == PlatformComposite || group.Platform == PlatformAnthropic) {
-			maxEffort, overLimit = group.MaxReasoningEffort, group.MaxReasoningEffortOverLimit
-		}
-	}
+	maxEffort, overLimit := openAIReasoningLimitsFromContext(ctx)
 	if strings.TrimSpace(maxEffort) == "" {
 		return body, false, nil
 	}
 	return applyReasoningEffortPolicy(body, upstreamModel, maxEffort, nil, overLimit, true)
+}
+
+func openAIReasoningLimitsFromContext(ctx context.Context) (string, string) {
+	if ctx != nil {
+		if policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy); ok {
+			return policy.maxEffort, policy.overLimit
+		}
+		if group, _ := ctx.Value(ctxkey.Group).(*Group); IsGroupContextValid(group) &&
+			(group.Platform == PlatformOpenAI || group.Platform == PlatformComposite || group.Platform == PlatformAnthropic) {
+			return group.MaxReasoningEffort, group.MaxReasoningEffortOverLimit
+		}
+	}
+	return "", ""
 }
 
 // ApplyOpenAIReasoningEffortPolicy is retained for OpenAI forwarding callers.

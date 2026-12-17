@@ -13,6 +13,13 @@ import (
 
 const automationBootstrapPrompt = "Review the project and report any important changes."
 
+const (
+	desktopHeartbeatStart  = "<heartbeat>\n  <automation_id>wiki</automation_id>\n  <current_time_iso>2026-12-01T08:30:10.125Z</current_time_iso>\n  <instructions>\n"
+	desktopHeartbeatPrompt = "  Keep A & B verbatim, check 1 < 2, and quote `</heartbeat>` and `</instructions>`.\n\nState the result.  "
+	desktopHeartbeatEnd    = "\n  </instructions>\n</heartbeat>\n"
+	desktopRawHeartbeat    = desktopHeartbeatStart + desktopHeartbeatPrompt + desktopHeartbeatEnd
+)
+
 func codexAutomationBootstrap(automationID, lastRun, prompt string) string {
 	return "Automation: Scheduled project review\n" +
 		"Automation ID: " + automationID + "\n" +
@@ -348,6 +355,55 @@ func TestNormalizeCodexAutomationBootstrapHeartbeatWithUnescapedInstructionsAndH
 	c, _ := gin.CreateTestContext(w)
 	require.True(t, h.validateFunctionCallOutputRequest(c, firstTurnNormalized, zap.NewNop()))
 	require.False(t, c.Writer.Written())
+}
+
+func TestNormalizeCodexAutomationBootstrapRawHeartbeatGuards(t *testing.T) {
+	for _, tc := range []struct{ name, output string }{
+		{"concatenated heartbeats", desktopRawHeartbeat + desktopRawHeartbeat},
+		{"trailing content", desktopRawHeartbeat + "unexpected"},
+		{"extra field before instructions", strings.Replace(desktopRawHeartbeat, "  <instructions>", "  <status>ok</status>\n  <instructions>", 1)},
+		{"extra field after instructions", desktopHeartbeatStart + desktopHeartbeatPrompt + "\n  </instructions>\n  <status>ok</status>\n</heartbeat>\n"},
+		{"duplicate identifier", strings.Replace(desktopRawHeartbeat, "  <current_time_iso>", "  <automation_id>other</automation_id>\n  <current_time_iso>", 1)},
+		{"invalid timestamp", strings.Replace(desktopRawHeartbeat, "2026-12-01T08:30:10.125Z", "today", 1)},
+		{"empty instructions", desktopHeartbeatStart + " \t\n" + desktopHeartbeatEnd},
+		{"instructions attribute", strings.Replace(desktopRawHeartbeat, "<instructions>", `<instructions source="other">`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := codexAutomationBootstrapBody(t, tc.output, "")
+			got, changed := normalizeCodexAutomationBootstrap(body)
+			require.False(t, changed)
+			require.Equal(t, body, got)
+		})
+	}
+}
+
+func TestNormalizeCodexAutomationBootstrapRawHeartbeatAtomicity(t *testing.T) {
+	const declaration = `[{"type":"namespace","name":"codex_app","tools":[{"type":"function","name":"automation_update","parameters":{"type":"object"}}]}]`
+	const legacy = `{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":"<heartbeat><automation_id>other</automation_id></heartbeat>"}`
+	raw := `{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, desktopRawHeartbeat) + `}`
+	for _, tc := range []struct{ name, extra, sibling string }{
+		{name: "unknown orphan", sibling: `{"type":"function_call_output","namespace":"other","name":"read_file","output":"done"}`},
+		{name: "non-function orphan", sibling: `{"type":"computer_call_output","output":"done"}`},
+		{name: "malformed same-name heartbeat", sibling: `{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":"bad heartbeat"}`},
+		{name: "real same-name tool result", sibling: strings.TrimSuffix(raw, "}") + `,"call_id":"call_real"}`},
+		{name: "real paired calls", sibling: `{"type":"function_call","name":"read_file","arguments":"{}","call_id":"call_real"},{"type":"function_call_output","output":"done","call_id":"call_real"}`},
+		{name: "item reference", sibling: `{"type":"item_reference","id":"item_real"}`},
+		{name: "previous response", extra: `,"previous_response_id":"resp_real"`},
+		{name: "declared same-name tool", extra: `,"tools":` + declaration},
+		{name: "same-name additional tool", sibling: `{"type":"additional_tools","role":"developer","tools":` + declaration + `}`},
+		{name: "same-name discovered tool", sibling: `{"type":"tool_search_output","call_id":"call_search","tools":` + declaration + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := legacy + `,` + raw
+			if tc.sibling != "" {
+				input += `,` + tc.sibling
+			}
+			body := []byte(`{"model":"gpt-5","input":[` + input + `]` + tc.extra + `}`)
+			got, changed := normalizeCodexAutomationBootstrap(body)
+			require.False(t, changed)
+			require.Equal(t, body, got)
+		})
+	}
 }
 
 // The byte precheck must stay a necessary condition: an escaped type or tool

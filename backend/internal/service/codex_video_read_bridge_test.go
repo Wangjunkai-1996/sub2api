@@ -416,6 +416,31 @@ func TestCodexVideoReadBridgeFeatureGatePrecedence(t *testing.T) {
 	})
 }
 
+func TestVideoReadSharesModelBudgetAndSelectedEgress(t *testing.T) {
+	ctx := WithOpenAIModelDispatchBudget(context.Background())
+	account := &Account{ID: 42, SelectedEgress: &ResolvedAccountEgress{BindingID: "42:7", RouteID: 7}}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}}
+	svc := &OpenAIGatewayService{httpUpstream: upstream}
+	request := func() *http.Request {
+		return httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", nil)
+	}
+	for i := 1; i < maxOpenAIModelDispatches; i++ {
+		require.NoError(t, takeOpenAIModelDispatch(ctx, account.ID))
+	}
+	// The upload must use the selected route without consuming the last turn.
+	for _, modelTurn := range []bool{false, true} {
+		resp, err := svc.doOpenAIVideoDirectHTTP(request(), "", account, modelTurn)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		route, ok := HTTPUpstreamEgressFromContext(upstream.lastReq.Context())
+		require.True(t, ok)
+		require.Equal(t, account.SelectedEgress.BindingID, route.BindingID)
+	}
+	_, err := svc.doOpenAIVideoDirectHTTP(request(), "", account, true)
+	require.ErrorIs(t, err, ErrOpenAIModelDispatchBudgetExhausted)
+	require.Len(t, upstream.requests, 2)
+}
+
 func TestForwardOpenAICodexVideoReadFullLoop(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

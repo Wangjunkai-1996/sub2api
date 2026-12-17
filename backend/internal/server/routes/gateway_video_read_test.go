@@ -312,6 +312,26 @@ type videoRouteConcurrencyCache struct {
 	onUserWait func(userID int64)
 }
 
+func (c *videoRouteConcurrencyCache) AcquireOpenAI429Attempt(context.Context, int64, string, string, time.Duration) (service.OpenAI429Admission, error) {
+	return service.OpenAI429Admission{Allowed: true, Generation: "healthy"}, nil
+}
+
+func (c *videoRouteConcurrencyCache) FailOpenAI429Attempt(context.Context, int64, string, string, string, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (c *videoRouteConcurrencyCache) AcceptOpenAI429Attempt(context.Context, int64, string, string, string, string) (bool, error) {
+	return true, nil
+}
+
+func (c *videoRouteConcurrencyCache) RefreshOpenAI429Probe(context.Context, int64, string, string, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (c *videoRouteConcurrencyCache) ReleaseOpenAI429Probe(context.Context, int64, string, string, string) (bool, error) {
+	return true, nil
+}
+
 func (c *videoRouteConcurrencyCache) AcquireUserSlot(_ context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
 	if maxConcurrency <= 0 {
 		return true, nil
@@ -1644,7 +1664,13 @@ func TestGatewayVideoReadCompositeDeleteBypassDoesNotBreakCustomVoicesAndInfligh
 			done1 <- w1
 		}()
 
-		<-turn1Started
+		select {
+		case <-turn1Started:
+		case early := <-done1:
+			t.Fatalf("first video turn ended before dispatch: %d %s", early.Code, early.Body.String())
+		case <-time.After(5 * time.Second):
+			t.Fatal("first video turn did not start")
+		}
 		h.billingRaw.mu.Lock()
 		reserved := h.billingRaw.lastReserved
 		h.billingRaw.mu.Unlock()

@@ -37,7 +37,7 @@ func (u *openAIImagesStaticHTTPUpstream) Do(_ *http.Request, _ string, _ int64, 
 	}, nil
 }
 
-func runOpenAIImagesWithUpstream(t *testing.T, status int, upstreamBody string) (*httptest.ResponseRecorder, *contentModerationHandlerTestRepo) {
+func runOpenAIImagesWithUpstream(t *testing.T, ctx context.Context, endpoint string, status int, upstreamBody string) (*httptest.ResponseRecorder, *contentModerationHandlerTestRepo) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	groupID := int64(8992)
@@ -76,8 +76,11 @@ func runOpenAIImagesWithUpstream(t *testing.T, status int, upstreamBody string) 
 	)
 
 	body := []byte(`{"model":"gpt-image-1","prompt":"draw a forbidden thing","size":"1024x1024"}`)
-	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "gateway-req-8992")
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(body)).WithContext(ctx)
+	if endpoint == "/v1/images/edits" {
+		body = []byte(`{"model":"gpt-image-1","prompt":"edit image","images":[{"image_url":"data:image/png;base64,AA=="}]}`)
+	}
+	ctx = context.WithValue(ctx, ctxkey.RequestID, "gateway-req-8992")
+	req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -97,7 +100,7 @@ func runOpenAIImagesWithUpstream(t *testing.T, status int, upstreamBody string) 
 
 func TestOpenAIGatewayHandlerImages_SafetySystemRejectionRecordedInRiskControl(t *testing.T) {
 	const msg = "Your request was rejected by the safety system. If you believe this is an error, contact us at help.openai.com and include the request ID b553d2f5-3906-4f26-aa3a-e3bb7e24396c."
-	rec, repo := runOpenAIImagesWithUpstream(t, http.StatusBadRequest, `{"error":{"message":"`+msg+`"}}`)
+	rec, repo := runOpenAIImagesWithUpstream(t, context.Background(), "/v1/images/generations", http.StatusBadRequest, `{"error":{"message":"`+msg+`"}}`)
 
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "safety system")
@@ -119,13 +122,35 @@ func TestOpenAIGatewayHandlerImages_SafetySystemRejectionRecordedInRiskControl(t
 	require.Equal(t, "draw a forbidden thing", log.InputExcerpt)
 	require.Contains(t, log.Error, "safety system")
 	require.Contains(t, log.Error, "upstream_status=400")
+	require.NotContains(t, log.Error, "verified_newapi_")
 	require.False(t, log.AutoBanned)
 	require.False(t, log.EmailSent)
 }
 
 func TestOpenAIGatewayHandlerImages_NonSafety400NotRecorded(t *testing.T) {
-	rec, repo := runOpenAIImagesWithUpstream(t, http.StatusBadRequest, `{"error":{"message":"Invalid size","type":"invalid_request_error","param":"size"}}`)
+	rec, repo := runOpenAIImagesWithUpstream(t, context.Background(), "/v1/images/generations", http.StatusBadRequest, `{"error":{"message":"Invalid size","type":"invalid_request_error","param":"size"}}`)
 
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.Never(t, func() bool { return len(repo.logSnapshot()) > 0 }, 200*time.Millisecond, 10*time.Millisecond)
+}
+
+func TestOpenAIGatewayHandlerImages_SafetyRefusalWithVerifiedAttribution(t *testing.T) {
+	ctx := context.WithValue(context.Background(), ctxkey.NewAPIOrigin, "https://newapi.example")
+	ctx = context.WithValue(ctx, ctxkey.NewAPIUserID, int64(42))
+	ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, int64(56))
+	ctx = context.WithValue(ctx, ctxkey.NewAPIRequestID, "newapi-test")
+	for _, endpoint := range []string{"/v1/images/generations", "/v1/images/edits"} {
+		t.Run(endpoint, func(t *testing.T) {
+			rec, repo := runOpenAIImagesWithUpstream(t, ctx, endpoint, http.StatusBadRequest, `{"error":{"code":"content_policy_violation","message":"blocked"}}`)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Eventually(t, func() bool { return len(repo.logSnapshot()) == 1 }, 2*time.Second, 10*time.Millisecond)
+			log := repo.logSnapshot()[0]
+			require.Equal(t, service.ContentModerationActionImageSafety, log.Action)
+			require.Equal(t, service.ContentModerationModeRiskControlLogOnly, log.Mode)
+			require.Contains(t, log.Error, "verified_newapi_origin=[已脱敏] verified_newapi_user_id=42 verified_newapi_token_id=56 newapi_request_id=newapi-test")
+			require.Equal(t, "gateway-req-8992", log.RequestID)
+			require.False(t, log.AutoBanned)
+			require.False(t, log.EmailSent)
+		})
+	}
 }

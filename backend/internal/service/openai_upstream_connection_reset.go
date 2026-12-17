@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // Issue #8933: a CDN in front of the upstream can reset one HTTP/2 TCP
@@ -100,25 +101,20 @@ func openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err error) bool {
 	return errors.As(err, &pluginErr) && pluginErr != nil && pluginErr.RequestSent
 }
 
-// openAIUpstreamResetRetryAllowed reports whether the attempt that just failed
-// may be replayed once on the same account. The window is deliberately narrow:
-//   - the failure is a connection reset/EOF (see the classifier above);
+// openAIUpstreamReplayAllowed checks whether a failed HTTP attempt can be
+// resent before client output. The caller decides which failures can be retried.
 //   - the client is still connected, so the replay has a reader;
 //   - the request body can be re-created;
 //   - no byte reached the client for this attempt. Non-semantic keepalive
 //     comments are excluded, matching the existing first-output failover
 //     accounting: they carry no model output, so replaying cannot duplicate
 //     content the client already consumed.
-func openAIUpstreamResetRetryAllowed(
+func openAIUpstreamReplayAllowed(
 	c *gin.Context,
 	req *http.Request,
 	clientCtx context.Context,
 	outputSizeBefore int,
-	connectionReset bool,
 ) bool {
-	if !connectionReset {
-		return false
-	}
 	if c == nil || c.Writer == nil || req == nil || req.GetBody == nil {
 		// Without GetBody the consumed request body cannot be replayed; replaying
 		// would send an empty/partial payload and bill a second broken attempt.
@@ -131,4 +127,22 @@ func openAIUpstreamResetRetryAllowed(
 		return false
 	}
 	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
+}
+
+// Only client-executed functions are safe to repeat before any output. Hosted
+// tools may already have executed even if their result never reached the client.
+func openAIResetReplaySafeTools(body []byte) bool {
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.Exists() {
+		return true
+	}
+	if !tools.IsArray() {
+		return false
+	}
+	safe := true
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		safe = tool.Get("type").String() == "function"
+		return safe
+	})
+	return safe
 }

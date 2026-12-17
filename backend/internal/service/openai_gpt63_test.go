@@ -21,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGPT63PublicPersistentReasoning(t *testing.T) {
@@ -348,8 +349,9 @@ func TestGPT63WebSocketResolvedModel(t *testing.T) {
 	const dated = "gpt-6.3-astra-2026-12-11"
 	for _, effort := range []string{"none", "minimal"} {
 		body := []byte(fmt.Sprintf(`{"type":"response.create","reasoning":{"effort":%q}}`, effort))
-		_, err := enforceOpenAIWSGPT63PersistentCeiling(body, dated, nil)
-		require.ErrorContains(t, err, "does not support reasoning effort")
+		normalized, err := enforceOpenAIWSGPT63PersistentCeiling(body, dated, nil)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"type":"response.create","reasoning":{"effort":"low"}}`, string(normalized))
 	}
 	body := []byte(`{"type":"response.create","temperature":0.4,"reasoning":{"effort":"disabled"}}`)
 	normalized, err := enforceOpenAIWSGPT63PersistentCeiling(body, dated, nil)
@@ -363,7 +365,7 @@ func TestGPT63WebSocketResolvedModel(t *testing.T) {
 func TestGPT63NativeResponsesOutbound(t *testing.T) {
 	const dated = "gpt-6.3-astra-2026-12-11"
 	for _, route := range []string{"native", "relay", "passthrough"} {
-		for _, effort := range []string{"none", "minimal", "high", "disabled"} {
+		for _, effort := range []string{"none", "minimal", "unrecognized", " NONE ", "low", "medium", "high", "xhigh", "max", "disabled"} {
 			t.Run(route+"/"+effort, func(t *testing.T) {
 				account := rawChatCompletionsTestAccount()
 				model := dated
@@ -380,18 +382,17 @@ func TestGPT63NativeResponsesOutbound(t *testing.T) {
 				capture := &httpUpstreamRecorder{err: errors.New("capture outbound request")}
 				gateway := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: capture}
 				request := adaptiveProtocolTestContext("/v1/responses", body)
-				_, err := gateway.Forward(context.Background(), request, account, body)
-				if effort == "none" || effort == "minimal" {
-					require.Empty(t, capture.requests)
-					require.ErrorContains(t, err, "does not support reasoning effort")
-					require.Equal(t, http.StatusBadRequest, request.Writer.Status())
-					return
-				}
+				_, _ = gateway.Forward(context.Background(), request, account, body)
 				require.NotNil(t, capture.lastReq)
 				var outbound map[string]any
 				require.NoError(t, json.Unmarshal(capture.lastBody, &outbound))
 				require.Equal(t, dated, outbound["model"])
-				require.Equal(t, effort, outbound["reasoning"].(map[string]any)["effort"])
+				want := effort
+				switch effort {
+				case "none", "minimal", "unrecognized", " NONE ":
+					want = "low"
+				}
+				require.Equal(t, want, outbound["reasoning"].(map[string]any)["effort"])
 				require.Equal(t, []any{"reasoning.encrypted_content"}, outbound["include"])
 				for _, key := range []string{"temperature", "top_p", "logprobs", "top_logprobs"} {
 					require.NotContains(t, outbound, key)
@@ -399,6 +400,28 @@ func TestGPT63NativeResponsesOutbound(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestGPT63ResponsesEffortDefaultsAndPersistent(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	for _, body := range []string{
+		`{"input":"hi"}`,
+		`{"reasoning":{"summary":"auto"}}`,
+		`{"reasoning":{"effort":""}}`,
+		`{"reasoning":{"effort":"disabled","experimental":{"persistent":{"deadline":"24h"}}}}`,
+		`{"reasoning":{"effort":"DISABLED"}}`,
+	} {
+		normalized, err := normalizeGPTResponsesRequest([]byte(body), model, "")
+		require.NoError(t, err)
+		require.Equal(t, body, string(normalized))
+	}
+	body := []byte(`{"reasoning":{"effort":"none","summary":"auto"}}`)
+	normalized, err := normalizeGPTResponsesRequest(body, model, "")
+	require.NoError(t, err)
+	require.JSONEq(t, `{"reasoning":{"effort":"low","summary":"auto"}}`, string(normalized))
+	normalized, err = normalizeGPTResponsesRequest(body, "gpt-4o", "")
+	require.NoError(t, err)
+	require.Equal(t, body, normalized)
 }
 
 func TestGPT63PinnedUpstreamModel(t *testing.T) {
@@ -918,6 +941,37 @@ func TestGPT63CodexCatalogPriorityAudioAndCapabilities(t *testing.T) {
 			requireGPT63Instructions(t, models[0])
 			require.Equal(t, tc.want, models[0]["input_modalities"])
 			require.Equal(t, false, models[0]["use_responses_lite"])
+		})
+	}
+}
+
+func TestGPTResponsesEffortAfterHTTPMapping(t *testing.T) {
+	for _, tc := range []struct{ model, maxEffort, want string }{
+		{"gpt-6.1-sol", "", "low"},
+		{"gpt-6.1-terra", "", "none"},
+		{"gpt-6.2-sol", "minimal", ""},
+		{"gpt-6.2-astra", "low", "low"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), ctxkey.Group, &Group{
+				ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true, MaxReasoningEffort: tc.maxEffort,
+			})
+			account := rawChatCompletionsTestAccount()
+			account.Credentials["base_url"] = "https://api.openai.com"
+			account.Credentials["model_mapping"] = map[string]any{"public": tc.model}
+			body := []byte(`{"model":"public","input":"hi","stream":true,"reasoning":{"effort":"none"}}`)
+			capture := &httpUpstreamRecorder{err: errors.New("capture outbound request")}
+			gateway := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: capture}
+			request := adaptiveProtocolTestContext("/v1/responses", body)
+			_, err := gateway.Forward(ctx, request, account, body)
+			if tc.want == "" {
+				require.True(t, IsReasoningEffortPolicyDenied(err))
+				require.Equal(t, http.StatusForbidden, request.Writer.Status())
+				require.Empty(t, capture.requests)
+				return
+			}
+			require.NotNil(t, capture.lastReq)
+			require.Equal(t, tc.want, gjson.GetBytes(capture.lastBody, "reasoning.effort").Str)
 		})
 	}
 }

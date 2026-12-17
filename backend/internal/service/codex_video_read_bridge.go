@@ -999,11 +999,11 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 		working = patched
 	}
 
-	normalizedGPT63, err := normalizeGPT63ResponsesRequest(working, upstreamModel)
+	maxEffort, _ := openAIReasoningLimitsFromContext(ctx)
+	working, err := normalizeGPTResponsesRequest(working, upstreamModel, maxEffort)
 	if err != nil {
 		return nil, "", nil, nil, err
 	}
-	working = normalizedGPT63
 
 	filteredNone, err := filterOpenAIResponsesNoneReasoningEffortForAccount(account, working)
 	if err != nil {
@@ -1140,12 +1140,12 @@ func (s *OpenAIGatewayService) doOpenAIVideoDirectHTTP(
 	req *http.Request,
 	proxyURL string,
 	account *Account,
-	allowCodexCompression bool,
+	modelTurn bool,
 ) (*http.Response, error) {
 	reqCtx := WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI)
 	reqCtx = WithHTTPUpstreamRedirectsDisabled(reqCtx)
 	req = req.WithContext(reqCtx)
-	if allowCodexCompression && account.IsCodexRequestCompressionEnabled() && isCodexResponsesUpstreamRequest(req) {
+	if modelTurn && account.IsCodexRequestCompressionEnabled() && isCodexResponsesUpstreamRequest(req) {
 		lease := openaivideo.WorkingLeaseFromContext(reqCtx)
 		origLen := req.ContentLength
 		if origLen < 0 {
@@ -1170,7 +1170,14 @@ func (s *OpenAIGatewayService) doOpenAIVideoDirectHTTP(
 			}
 		}
 	}
-	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	resp, err := withOpenAIUpstreamLease(req, account, func(req *http.Request) (*http.Response, error) {
+		if modelTurn {
+			if err := takeOpenAIModelDispatch(req.Context(), account.ID); err != nil {
+				return nil, err
+			}
+		}
+		return s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	})
 	if err != nil {
 		return nil, err
 	}

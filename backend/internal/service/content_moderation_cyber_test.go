@@ -119,6 +119,10 @@ func TestRecordCyberPolicyEvent_WritesLogWhenEnabled(t *testing.T) {
 	t.Cleanup(svc.Stop)
 
 	svc.RecordCyberPolicyEvent(context.Background(), CyberPolicyRecordInput{
+		NewAPIRequestID: "newapi-request",
+		NewAPIOrigin:    "https://newapi.internal",
+		NewAPIUserID:    4835,
+		NewAPITokenID:   17265,
 		UserID:          1,
 		UserEmail:       "u@x.com",
 		Model:           "gpt-5",
@@ -136,6 +140,9 @@ func TestRecordCyberPolicyEvent_WritesLogWhenEnabled(t *testing.T) {
 	require.True(t, log.Flagged)
 	require.Equal(t, "cyber_policy", log.HighestCategory)
 	require.Contains(t, log.Error, "flagged")
+	require.Contains(t, log.Error, "verified_newapi_user_id=4835")
+	require.Contains(t, log.Error, "verified_newapi_token_id=17265")
+	require.Contains(t, log.Error, "newapi_request_id=newapi-request")
 	require.False(t, log.AutoBanned)
 	// emailService is nil, so EmailSent must be false
 	require.False(t, log.EmailSent)
@@ -278,6 +285,7 @@ func TestRecordCyberPolicyEvent_RuntimeSnapshotRefreshFailureKeepsStaleScope(t *
 	// the TTL they read.
 	svc.Stop()
 	svc.runtimeCacheTTL = time.Minute
+	svc.repo = repo
 
 	_, err := svc.loadRuntimeSnapshot(context.Background())
 	require.NoError(t, err)

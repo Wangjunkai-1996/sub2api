@@ -1810,8 +1810,34 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 	return replaceOpenAIRawInput(normalized, input, items), true, nil
 }
 
-func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
-	if openai.GPT63ModelID(model) == "" {
+// Normalize the explicit Responses effort after account model resolution.
+// Leave unrelated models, model suffixes and other protocols to their own rules.
+func normalizeGPTResponsesRequest(body []byte, model, maxEffort string) ([]byte, error) {
+	gpt63 := openai.GPT63ModelID(model) != ""
+	if !gpt63 && openai.GPT62ModelID(model) == "" && !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) {
+		return body, nil
+	}
+	field := gjson.GetBytes(body, "reasoning.effort")
+	raw := strings.TrimSpace(field.Str)
+	if raw != "" && !(gpt63 && strings.EqualFold(raw, "disabled")) {
+		effort := normalizeReasoningEffortMappingSource(raw)
+		unsupported := (effort == "none" || effort == "minimal") && openai.ValidateGPT61ReasoningEffort(model, effort) != nil
+		if effort == "" || unsupported {
+			// Ingress already applied mappings. Never raise a capped request above the group limit.
+			if NormalizeMaxReasoningEffort(maxEffort) == "minimal" {
+				return body, &ReasoningEffortOverLimitError{Requested: "low", Max: "minimal"}
+			}
+			effort = "low"
+		}
+		if effort != field.Str {
+			updated, err := sjson.SetBytes(body, "reasoning.effort", effort)
+			if err != nil {
+				return body, err
+			}
+			body = updated
+		}
+	}
+	if !gpt63 {
 		return body, nil
 	}
 	if err := validateGPT61RawEffort(body, model); err != nil {
