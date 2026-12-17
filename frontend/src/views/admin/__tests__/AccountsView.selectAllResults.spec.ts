@@ -35,8 +35,11 @@ vi.mock('@/api/admin', () => ({
       batchRefresh,
       bulkUpdate: vi.fn()
     },
+    egressRoutes: {
+      getAssignableCatalog: async () => ({ items: [], capabilities: { mutation_enabled: false } })
+    },
     proxies: {
-      getAllWithCount: getAllProxies
+      getOptions: getAllProxies
     },
     groups: {
       getAll: getAllGroups
