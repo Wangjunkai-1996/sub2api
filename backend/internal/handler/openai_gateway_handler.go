@@ -869,6 +869,16 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				}
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, requestPlatform)
 				cls = classifySelectionFailureError(err, cls)
+				// Only a persistent endpoint mismatch can explain a direct image model
+				// request. Never infer it from a transient scheduler snapshot or a 503.
+				if cls.PrivateImagesOnly && cls.ErrCode == "account_pool_exhausted" &&
+					requiredCapability == service.OpenAIEndpointCapabilityResponses && forwardModel == reqModel &&
+					c.Request.URL.EscapedPath() == "/v1/responses" {
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+					h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", "image_endpoint_unsupported",
+						"This image model requires the Images API. Use /v1/images/generations or /v1/images/edits.", streamStarted, false)
+					return
+				}
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}

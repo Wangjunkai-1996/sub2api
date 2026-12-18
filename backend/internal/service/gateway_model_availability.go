@@ -20,6 +20,9 @@ type ModelAvailabilityDiagnosis struct {
 	// HasModelSupport is true if at least one account's model mapping admits
 	// the requested model.
 	HasModelSupport bool
+	// PrivateImagesOnly requires a nonempty set of matching accounts, all
+	// restricted to the private Images API, even when a peer is cooling down.
+	PrivateImagesOnly bool
 	// HasRetiredSubscriptionModel records a ChatGPT upstream blocked by model
 	// retirement, so an unsupported request can include migration guidance.
 	HasRetiredSubscriptionModel bool

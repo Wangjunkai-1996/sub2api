@@ -36,6 +36,7 @@ type noAccountErrorClassification struct {
 	Message           string
 	RetryAfterSeconds int
 	ModelNotFound     bool // true when this is a 404 model_not_found classification
+	PrivateImagesOnly bool
 }
 
 var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
@@ -193,6 +194,7 @@ func classifyNoAccountError(
 		}
 	}
 	fallback.RetryAfterSeconds = result.RetryAfterSeconds
+	fallback.PrivateImagesOnly = result.PrivateImagesOnly
 	return fallback
 }
 
