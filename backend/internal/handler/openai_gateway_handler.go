@@ -742,6 +742,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
 	requireCompact := legacyCompact
+	if requestPlatform == service.PlatformOpenAI && !imageIntent && !videoRead {
+		c.Request = c.Request.WithContext(service.WithOpenAIPlusSession(c.Request.Context(), apiKey, forwardModel, h.gatewayService.ExtractSessionID(c, sessionHashBody)))
+	}
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -1355,6 +1358,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 		}
+		h.gatewayService.RecordOpenAIPlusTurn(c.Request.Context(), scheduleDecision, account, result, err)
 		if result != nil {
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 			if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
@@ -1685,6 +1689,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	// 分组利润控制：Messages 文本入口同样请求级装门并固定 pricingAt。
 	msgPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
+	if requestPlatform == service.PlatformOpenAI {
+		sessionID := promptCacheKey
+		if sessionID == "" {
+			sessionID = service.ClaudeCodeSessionIDFromHeader(c)
+		}
+		msgPricingCtx = service.WithOpenAIPlusSession(msgPricingCtx, apiKey, reqModel, sessionID)
+	}
 	c.Request = c.Request.WithContext(msgPricingCtx)
 
 	// composite 账号池 per-attempt 平台策略状态：被配额/渠道限制拒绝的平台记入
@@ -1769,7 +1780,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_messages.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
-		_ = scheduleDecision
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// composite 账号池 per-attempt 平台策略：对实际选中平台补做 user×platform
@@ -2016,6 +2026,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				return
 			}
 		}
+		h.gatewayService.RecordOpenAIPlusTurn(c.Request.Context(), scheduleDecision, account, result, err)
 		if result != nil {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, result.FirstTokenMs)
 		} else {
@@ -3593,6 +3604,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
 	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
+	if requestPlatform == service.PlatformOpenAI && !imageIntent {
+		ctx = service.WithOpenAIPlusSession(ctx, apiKey, wsForwardModel, h.gatewayService.ExtractSessionID(c, firstMessage))
+	}
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	profitVetoCount := 0
@@ -4120,6 +4134,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				scheduleModel := turnUpstreamModel
 				if scheduleModel == "" {
 					scheduleModel = turnRequestedModel
+				}
+				if turnRequestedModel == reqModel && !cyberMarked {
+					h.gatewayService.RecordOpenAIPlusTurn(ctx, scheduleDecision, account, result, turnErr)
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, scheduleModel, openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
 				inboundEndpoint := GetInboundEndpoint(c)

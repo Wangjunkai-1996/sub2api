@@ -107,6 +107,8 @@ type OpenAIAccountScheduleRequest struct {
 	// before its best-effort sticky lookup can delete an incomplete marker.
 	// Direct scheduler tests/callers leave it nil and inspect in Select.
 	movableResponseMarkerState *openAIMovableResponseEgressMarkerState
+	plusSession                *string
+	plusAffinity               OpenAIPlusAffinity
 }
 
 type OpenAIAccountScheduleDecision struct {
@@ -119,6 +121,7 @@ type OpenAIAccountScheduleDecision struct {
 	LoadSkew            float64
 	SelectedAccountID   int64
 	SelectedAccountType string
+	plusSession         string
 }
 
 type OpenAIAccountSchedulerMetricsSnapshot struct {
@@ -642,6 +645,12 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		}
 	}
 
+	if req.SubscriptionPriority && req.StickyWeighted && !req.PreserveStickyBinding && req.PreviousResponseID == "" {
+		if session, ok := ctx.Value(openAIPlusSessionKey{}).(string); ok {
+			decision.plusSession = session
+			req.plusSession = &session
+		}
+	}
 	selection, candidateCount, topK, loadSkew, err := s.selectByLoadBalance(ctx, req)
 	decision.Layer = openAIAccountScheduleLayerLoadBalance
 	decision.CandidateCount = candidateCount
@@ -1257,6 +1266,11 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 		plan.topK = 1
 	}
 
+	// A race on the last ordinary Top-K slot must not displace another
+	// session while there are still idle subscriptions outside Top-K.
+	if len(req.plusAffinity.Protected) > 0 {
+		plan.includeOverflowFallback = true
+	}
 	plan.selectionOrder = s.buildOpenAISelectionOrder(req, plan)
 	return plan
 }
@@ -1265,7 +1279,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 	req OpenAIAccountScheduleRequest,
 	plan openAIAccountLoadPlan,
 ) []openAIAccountCandidateScore {
-	buildSelectionOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
+	rank := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
 		if len(pool) == 0 || plan.topK <= 0 {
 			return nil
 		}
@@ -1313,6 +1327,9 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 			return isOpenAIAccountCandidateBetter(overflow[i], overflow[j])
 		})
 		return append(primary, overflow...)
+	}
+	buildSelectionOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
+		return req.plusAffinity.order(pool, rank)
 	}
 
 	if req.RequireCompact {
@@ -1849,7 +1866,9 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 	if req.SubscriptionPriority {
 		subscriptionAccounts, regularAccounts := partitionOpenAIChatGPTSubscriptionAccounts(filtered)
 		if len(subscriptionAccounts) > 0 {
-			attempt := s.trySelectByLoadBalancePool(ctx, req, subscriptionAccounts, loadMap, budget)
+			subReq := req
+			plusCache := s.loadPlusAffinity(ctx, &subReq, subscriptionAccounts)
+			attempt := s.trySelectByLoadBalancePool(ctx, subReq, subscriptionAccounts, loadMap, budget)
 			// Egress admission is a per-account capacity result, not a pool-wide
 			// fatal error. Give the regular pool a chance when a subscription pool
 			// is saturated; otherwise one full subscription slot can turn a healthy
@@ -1869,6 +1888,9 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 					return nil, regularAttempt.candidateCount, regularAttempt.topK, regularAttempt.loadSkew, regularAttempt.err
 				}
 				if regularAttempt.result != nil {
+					if plusCache != nil && regularAttempt.result.Acquired && regularAttempt.result.Account.Type == AccountTypeAPIKey {
+						pausePlusProtection(ctx, plusCache, derefGroupID(req.GroupID))
+					}
 					return regularAttempt.result, regularAttempt.candidateCount, regularAttempt.topK, regularAttempt.loadSkew, nil
 				}
 				var result *AccountSelectionResult

@@ -217,7 +217,13 @@ func TestOpenAIGatewayHandlerResponses_SubscriptionCapabilitySwitchesAccount(t *
 			require.Len(t, bodies, 2)
 			for _, body := range bodies {
 				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(body, "model").String())
-				require.JSONEq(t, gjson.Get(request, "input.0.content.0").Raw, gjson.GetBytes(body, "input.0.content.0").Raw)
+				// Both attempts must keep the cacheable GPT-6.3 prefix and the complete user audio.
+				input := gjson.GetBytes(body, "input").Array()
+				require.Len(t, input, 2)
+				require.Equal(t, "developer", input[0].Get("role").String())
+				require.NotEmpty(t, input[0].Get("content.0.text").String())
+				require.Equal(t, "user", input[1].Get("role").String())
+				require.JSONEq(t, gjson.Get(request, "input.0.content").Raw, input[1].Get("content").Raw)
 			}
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, "resp_audio", gjson.GetBytes(rec.Body.Bytes(), "id").String())
