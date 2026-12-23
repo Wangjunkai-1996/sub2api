@@ -106,6 +106,140 @@ func TestFailoverOpenAIUpstreamHTTPError_ModelNotFoundIsNextAccountEligible(t *t
 	require.False(t, IsResponseCommitted(c), "failover must remain eligible before writing downstream")
 }
 
+func TestOpenAIResponsesSubscriptionSharingCapabilityFailover(t *testing.T) {
+	request := `{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}]}]}`
+	capabilityError := `{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"Subscription sharing does not support this input capability"}}`
+
+	for _, path := range []struct {
+		name        string
+		passthrough bool
+	}{
+		{name: "native"},
+		{name: "passthrough", passthrough: true},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				response string
+				failover bool
+				poolMode bool
+			}{
+				{name: "subscription capability", response: capabilityError, failover: true},
+				{name: "subscription capability in pool", response: capabilityError, failover: true, poolMode: true},
+				{name: "invalid request", response: openAIInvalidFunctionParametersBody},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					c, rec := newOpenAIUpstreamErrorTestContext(t)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(request))
+					c.Request.Header.Set("Content-Type", "application/json")
+					repo := &openAIAuthPolicyAccountRepo{}
+					upstream := &httpUpstreamRecorder{resp: newOpenAIUpstreamErrorResponse(http.StatusBadRequest, tc.response)}
+					cfg := &config.Config{}
+					svc := &OpenAIGatewayService{
+						cfg: cfg, accountRepo: repo, httpUpstream: upstream,
+						rateLimitService: NewRateLimitService(repo, nil, cfg, nil, nil),
+					}
+					account := &Account{
+						ID: 42, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+						Credentials: map[string]any{
+							"api_key":                      "sk-test",
+							"pool_mode":                    tc.poolMode,
+							"pool_mode_retry_status_codes": []any{float64(http.StatusBadRequest)},
+							"temp_unschedulable_enabled":   true,
+							"temp_unschedulable_rules": []any{map[string]any{
+								"error_code":       float64(http.StatusBadRequest),
+								"keywords":         []any{"subscription_sharing_unsupported_capability"},
+								"duration_minutes": float64(5),
+							}},
+						},
+						Extra: map[string]any{"openai_passthrough": path.passthrough},
+					}
+
+					result, err := svc.Forward(c.Request.Context(), c, account, []byte(request))
+
+					require.Nil(t, result)
+					require.Error(t, err)
+					require.Len(t, upstream.requests, 1)
+					require.Equal(t, "input_audio", gjson.GetBytes(upstream.lastBody, "input.0.content.0.type").String())
+					var failover *UpstreamFailoverError
+					if !tc.failover {
+						require.False(t, errors.As(err, &failover))
+						require.Equal(t, http.StatusBadRequest, rec.Code)
+						if path.passthrough {
+							require.Equal(t, "Upstream request failed", gjson.Get(rec.Body.String(), "error.message").String())
+						} else {
+							require.Equal(t, "invalid_function_parameters", gjson.Get(rec.Body.String(), "error.code").String())
+							require.Equal(t, "input[8].tools[1].tools[2].parameters", gjson.Get(rec.Body.String(), "error.param").String())
+						}
+						return
+					}
+					require.ErrorAs(t, err, &failover)
+					require.Equal(t, http.StatusBadRequest, failover.StatusCode)
+					require.JSONEq(t, tc.response, string(failover.ResponseBody))
+					require.True(t, failover.ShouldRetryNextAccount())
+					require.False(t, failover.RetryableOnSameAccount)
+					require.False(t, failover.ShouldReportAccountScheduleFailure())
+					_, _, healthFailure := classifyOpenAIAPIKeyHealthFailure(err)
+					require.False(t, healthFailure)
+					require.False(t, c.Writer.Written())
+					require.False(t, IsResponseCommitted(c))
+					require.Zero(t, repo.tempCalls)
+					require.Zero(t, repo.setErrorCalls)
+				})
+			}
+		})
+	}
+}
+
+func TestManagedOpenAIPassthroughFailoverBeforeWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "upstream timeout", status: http.StatusRequestTimeout},
+		{name: "upstream endpoint unavailable", status: http.StatusNotImplemented},
+		{name: "upstream credential revoked", status: http.StatusForbidden, body: `{"error":{"code":"token_revoked"}}`},
+		{name: "transient bad request", status: http.StatusBadRequest, body: `{"error":{"code":"server_is_overloaded"}}`},
+		{name: "model unavailable on account", status: http.StatusBadRequest, body: `{"error":{"code":"model_not_found"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newOpenAIUpstreamErrorTestContext(t)
+			request := []byte(`{"model":"gpt-6.3-astra","stream":false,"input":"hello"}`)
+			svc := &OpenAIGatewayService{
+				cfg: &config.Config{}, accountRepo: &modelNotFoundManagedAccountRepo{},
+				httpUpstream: &httpUpstreamRecorder{resp: newOpenAIUpstreamErrorResponse(tc.status, tc.body)},
+			}
+			account := &Account{
+				ID: 42, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "test-credential"},
+				Extra:       map[string]any{"openai_passthrough": true},
+			}
+
+			_, err := svc.Forward(c.Request.Context(), c, account, request)
+
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, tc.status, failover.StatusCode)
+			require.True(t, failover.ShouldRetryNextAccount())
+			require.False(t, c.Writer.Written())
+			require.False(t, IsResponseCommitted(c))
+		})
+	}
+}
+
+func TestOpenAISubscriptionCapabilityFailoverSanitizesPublicFields(t *testing.T) {
+	const body = `{"error":{"code":"subscription_sharing_unsupported_capability","type":{"internal":"private"},"param":"input","message":"Audio unavailable on private-upstream.example for test-credential","internal":"not for clients"}}`
+	account := &Account{
+		Credentials: map[string]any{"api_key": "test-credential", "base_url": "https://private-upstream.example"},
+	}
+	failover := (&OpenAIGatewayService{}).newOpenAIAccountFailoverError(
+		account, http.StatusBadRequest, nil, []byte(body), extractUpstreamErrorMessage([]byte(body)), false, false,
+	)
+
+	require.JSONEq(t, `{"error":{"code":"subscription_sharing_unsupported_capability","type":"invalid_request_error","param":"input","message":"Audio unavailable on [upstream] for [redacted]"}}`, string(failover.ResponseBody))
+}
+
 // 主复现：原生 Responses 路径必须回真实的 400 与上游诊断信息，而不是可重试的 502。
 //
 // 归一成 502 时下游网关（CCH 等）会把确定性的 Schema 错误当成临时上游故障重试，

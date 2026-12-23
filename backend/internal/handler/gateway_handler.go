@@ -387,6 +387,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						cls.Message = "No available accounts: " + err.Error()
 					}
 					cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
+					cls.applyRetryAfter(c)
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 					return
 				}
@@ -779,6 +780,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						cls.Message = "No available accounts: " + err.Error()
 					}
 					cls = customizeCompositeNoAccountResponse(c, schedAPIKey, err, cls)
+					cls.applyRetryAfter(c)
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 					return
 				}
@@ -2564,6 +2566,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 			}
+			cls.applyRetryAfter(c)
 			h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
 			return
 		}

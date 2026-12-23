@@ -111,6 +111,7 @@ func provideCleanup(
 	opsIngressReject *service.OpsIngressRejectAggregator,
 	apiKeyService *service.APIKeyService,
 	authCacheInvalidationWorker *service.AuthCacheInvalidationWorker,
+	egressIdentityVerificationWorker *service.EgressIdentityVerificationWorker,
 	schedulerSnapshot *service.SchedulerSnapshotService,
 	tokenRefresh *service.TokenRefreshService,
 	accountExpiry *service.AccountExpiryService,
@@ -165,6 +166,7 @@ func provideCleanup(
 		opsIngressReject,
 		apiKeyService,
 		authCacheInvalidationWorker,
+		egressIdentityVerificationWorker,
 		schedulerSnapshot,
 		tokenRefresh,
 		accountExpiry,
@@ -221,6 +223,7 @@ func provideAppLifecycle(
 	opsIngressReject *service.OpsIngressRejectAggregator,
 	apiKeyService *service.APIKeyService,
 	authCacheInvalidationWorker *service.AuthCacheInvalidationWorker,
+	egressIdentityVerificationWorker *service.EgressIdentityVerificationWorker,
 	schedulerSnapshot *service.SchedulerSnapshotService,
 	tokenRefresh *service.TokenRefreshService,
 	accountExpiry *service.AccountExpiryService,
@@ -287,6 +290,12 @@ func provideAppLifecycle(
 	// Background schedulers & queue consumers that should stop as soon as a
 	// retiring worker begins draining (guarded by bgStopOnce so they never run twice).
 	backgroundSteps := []cleanupStep{
+		{"EgressIdentityVerificationWorker", func() error {
+			if egressIdentityVerificationWorker != nil {
+				egressIdentityVerificationWorker.Stop()
+			}
+			return nil
+		}},
 		{"OpenAIQuotaAutoResetService", func() error {
 			if openAIAutoReset != nil {
 				openAIAutoReset.Stop()

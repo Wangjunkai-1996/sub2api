@@ -11,6 +11,42 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestGPTResponsesEffortByResolvedModel(t *testing.T) {
+	for _, tc := range []struct{ model, effort, want string }{
+		{"gpt-6.1-sol", "none", "low"},
+		{"openai/GPT-6.1-Sol", "minimal", "low"},
+		{"gpt-6.1-terra", "none", "none"},
+		{"gpt-6.1-terra", "minimal", "low"},
+		{"gpt-6.2-sol", "none", "low"},
+		{"gpt-6.2-astra", "minimal", "low"},
+		{"gpt-6.2-astra", "bogus", "low"},
+		{"gpt-6.2-sol", "max", "max"},
+		{"gpt-6.3-astra-2026-12-11", "disabled", "disabled"},
+		{"gpt-6.1-sol", "x-high", "xhigh"},
+		{"gpt-6.2-sol-preview", "none", "none"},
+		{"gpt-5.6-sol", "max", "max"},
+		{"gpt-6-luna", "minimal", "minimal"},
+		{"other", "bogus", "bogus"},
+	} {
+		t.Run(tc.model+"/"+tc.effort, func(t *testing.T) {
+			const frame = `{"type":"response.create","reasoning":{"effort":%q,"summary":"auto"}}`
+			body := []byte(fmt.Sprintf(frame, tc.effort))
+			normalized, err := enforceOpenAIWSGPT63PersistentCeiling(body, tc.model, nil)
+			require.NoError(t, err)
+			require.JSONEq(t, fmt.Sprintf(frame, tc.want), string(normalized))
+			require.Equal(t, fmt.Sprintf(frame, tc.effort), string(body))
+		})
+	}
+}
+
+func TestGPTResponsesEffortRespectsGroupCeiling(t *testing.T) {
+	const model = "gpt-6.2-sol"
+	body := []byte(`{"reasoning":{"effort":"minimal"}}`)
+	got, err := enforceOpenAIWSGPT63PersistentCeiling(body, model, &OpenAIWSIngressHooks{MaxReasoningEffort: "minimal"})
+	require.True(t, IsReasoningEffortPolicyDenied(err))
+	require.Equal(t, body, got)
+}
+
 func TestGLMReasoningEffortPolicyPreservesNoneAndMinimal(t *testing.T) {
 	for _, model := range []string{"glm-5.2", "glm-5.3"} {
 		for _, field := range []string{`"reasoning":{"effort":"%s"}`, `"reasoning_effort":"%s"`} {

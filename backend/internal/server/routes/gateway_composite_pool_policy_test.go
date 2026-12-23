@@ -241,6 +241,7 @@ type poolPolicyRouterInput struct {
 	cache    *countingConcurrencyCache
 	upstream *captureUpstream
 	apiKeyID int64
+	sticky   *stickyMemoryGatewayCache
 }
 
 const (
@@ -284,8 +285,11 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 		in.upstream, deferred, nil, nil, nil, nil, nil, nil, nil, nil,
 		compositeResolver, nil, nil,
 	)
+	if in.sticky == nil {
+		in.sticky = newStickyMemoryGatewayCache()
+	}
 	openAIGateway := service.NewOpenAIGatewayService(
-		repo, nil, nil, nil, nil, nil, newStickyMemoryGatewayCache(), cfg, nil, concurrencyService,
+		repo, nil, nil, nil, nil, nil, in.sticky, cfg, nil, concurrencyService,
 		billingService, nil, billingCache, in.upstream, deferred,
 		nil, nil, nil, nil, nil, nil, nil,
 	)
@@ -371,8 +375,7 @@ func postPoolPolicyRequest(t *testing.T, router *gin.Engine, path, body string) 
 }
 
 // 池请求携带已归属本用户的 previous_response_id、调度未命中状态归属账号
-// （StickyPreviousHit=false）时：任何转发之前明确 400 拒绝，不外呼，sticky
-// 层预占的账号槽位被恰一次释放。
+// （StickyPreviousHit=false）时：任何转发之前明确 400 拒绝，不外呼，调度器在预占账号槽位前拒绝。
 func TestCompositePoolPreviousResponseIDRejectsWithoutPin(t *testing.T) {
 	cache := &countingConcurrencyCache{}
 	upstream := &captureUpstream{}
@@ -399,10 +402,9 @@ func TestCompositePoolPreviousResponseIDRejectsWithoutPin(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, wB.Code, wB.Body.String())
 	require.Contains(t, wB.Body.String(), "previous_response_id")
-	require.Equal(t, acquireAfterA, cache.acquireAccountCalls.Load()-1,
-		"request B must pre-acquire the account slot once via the sticky layer")
-	require.Equal(t, acquireAfterA+1, cache.releaseAccountCalls.Load(),
-		"guard must release the pre-acquired slot exactly once")
+	require.Equal(t, acquireAfterA, cache.acquireAccountCalls.Load())
+	require.Equal(t, acquireAfterA, cache.releaseAccountCalls.Load())
+	require.Len(t, upstream.capturedSnapshot(), 1, "missing binding must fail before forwarding request B")
 }
 
 // reasoning-effort deny 在账号选定后触发：403 拒绝、不外呼、sticky 层预占的
@@ -444,13 +446,16 @@ func TestCompositePoolReasoningPolicyDenyReleasesSelectorSlot(t *testing.T) {
 func TestNonCompositePoolPreviousResponseIDStillForwards(t *testing.T) {
 	upstream := &captureUpstream{}
 	group := &service.Group{ID: poolPolicyGroupID, Platform: service.PlatformOpenAI, Status: service.StatusActive}
+	sticky := newStickyMemoryGatewayCache()
 	router, openAIGateway := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
 		group:    group,
+		sticky:   sticky,
 		accounts: []service.Account{newPoolPolicyAccount(4211, service.PlatformOpenAI, 1)},
 		upstream: upstream,
 	})
 	require.NoError(t, openAIGateway.BindOpenAIHTTPResponseOwner(context.Background(), poolPolicyGroupID, "resp_owned", poolPolicyUserID, 4202))
 
+	require.NoError(t, service.NewOpenAIWSStateStore(sticky).BindResponseAccount(context.Background(), poolPolicyGroupID, "resp_owned", 4211, time.Minute))
 	w := postPoolPolicyRequest(t, router, "/v1/responses",
 		`{"model":"deepseek-flash","input":"hi","previous_response_id":"resp_owned","stream":false}`)
 

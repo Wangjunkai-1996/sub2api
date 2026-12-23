@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -161,4 +162,53 @@ func TestOpenAIGatewayHandlerResponses_TextRequestIgnoresImageSizeTiers(t *testi
 
 	require.NotEmpty(t, upstream.calls())
 	require.Equal(t, int64(1), upstream.calls()[0])
+}
+
+func TestOpenAIGatewayHandlerResponses_PrivateImageEndpoint(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	private := newOpenAIImagesSizeRoutingAccount(1)
+	private.Type = service.AccountTypeAPIKey
+	private.Credentials = map[string]any{
+		"base_url":            "http://kkai-chatgpt-web-image:8080/v2",
+		"openai_capabilities": []any{"images"},
+	}
+	peer := newOpenAIImagesSizeRoutingAccount(2)
+	until := time.Now().Add(time.Hour)
+	cooling := peer
+	cooling.OverloadUntil = &until
+	const direct = `{"model":"gpt-image-2.6-flare","stream":true,"input":"draw a cat"}`
+	const tool = `{"model":"gpt-5.4","input":"draw a cat","tools":[{"type":"image_generation","model":"gpt-image-2.6-flare"}]}`
+	for _, tc := range []struct {
+		name     string
+		accounts []service.Account
+		body     string
+		status   int
+	}{
+		{"stream requested", []service.Account{private}, direct, 400},
+		{"nonstream", []service.Account{private}, `{"model":"gpt-image-2.6-flare","input":"draw"}`, 400},
+		{"text model with tool", []service.Account{private}, tool, 503},
+		{"empty pool", nil, direct, 503},
+		{"compatible peer temporarily unavailable", []service.Account{private, cooling}, direct, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &openAIImagesFailoverHTTPUpstream{}
+			h := newOpenAIImagesSizeRoutingTestHandler(t, tc.accounts, upstream)
+			rec, c := serveOpenAIResponsesSizeRoutingRequest(h, 3144, tc.body)
+			require.Empty(t, upstream.calls())
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			if tc.status == 400 {
+				require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"image_endpoint_unsupported","message":"This image model requires the Images API. Use /v1/images/generations or /v1/images/edits."}}`, rec.Body.String())
+				require.Empty(t, rec.Header().Get("Retry-After"))
+				require.Equal(t, service.OpsClientBusinessLimitedReasonLocalModelConfiguration, c.GetString(service.OpsClientBusinessLimitedReasonKey))
+			} else {
+				require.Equal(t, "account_pool_exhausted", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+			}
+		})
+	}
+	t.Run("compatible peer still handles image tools", func(t *testing.T) {
+		upstream := &openAIImagesFailoverHTTPUpstream{}
+		h := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{private, peer}, upstream)
+		serveOpenAIResponsesSizeRoutingRequest(h, 3145, tool)
+		require.Equal(t, []int64{peer.ID}, upstream.calls())
+	})
 }

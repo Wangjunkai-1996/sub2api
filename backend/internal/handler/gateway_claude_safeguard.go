@@ -72,7 +72,7 @@ func (h *GatewayHandler) rejectGatewayCyberSessionBlocked(c *gin.Context, apiKey
 	}
 	clientIP := strings.TrimSpace(ip.GetClientIP(c))
 	userAgent := c.GetHeader("User-Agent")
-	key := h.gatewayService.FindCyberSessionBlockedForRequest(requestCtx, apiKey.ID, c, body, clientIP, userAgent)
+	key := h.gatewayService.FindCyberSessionBlockedForRequest(requestCtx, apiKey.ID, c, body)
 	if key == "" {
 		return false
 	}
@@ -111,8 +111,8 @@ func (h *GatewayHandler) rejectGatewayCyberSessionBlocked(c *gin.Context, apiKey
 	return true
 }
 
-func (h *GatewayHandler) markGatewayCyberSessionBlocked(ctx context.Context, block service.CyberSessionBlock) {
-	if h == nil || len(block.Keys) == 0 {
+func (h *GatewayHandler) markGatewayCyberSessionBlocked(ctx context.Context, block string) {
+	if h == nil || block == "" {
 		return
 	}
 	if h.gatewayService != nil {
@@ -239,10 +239,15 @@ func (h *GatewayHandler) recordGatewayCyberPolicyIfMarked(
 		CreatedAt:       time.Now(),
 	}
 
+	opsMeta.NewAPIRequestID, _ = requestCtx.Value(ctxkey.NewAPIRequestID).(string)
+	opsMeta.NewAPIOrigin, _ = requestCtx.Value(ctxkey.NewAPIOrigin).(string)
+	opsMeta.NewAPIUserID, _ = requestCtx.Value(ctxkey.NewAPIUserID).(int64)
+	opsMeta.NewAPITokenID, _ = requestCtx.Value(ctxkey.NewAPITokenID).(int64)
+	verifiedNewAPI := opsMeta.NewAPIUserID > 0 && opsMeta.NewAPITokenID > 0 && strings.TrimSpace(opsMeta.NewAPIOrigin) != ""
 	cyberLogOnly := h.gatewayCyberPolicyLogOnly(requestCtx, c, apiKey)
 	if apiKey != nil && !cyberLogOnly {
-		block := buildCyberSessionBlock(apiKey.ID, c, requestBody)
-		if len(block.Keys) > 0 {
+		block := service.CyberSessionExplicitBlockKey(apiKey.ID, c, requestBody)
+		if block != "" {
 			blockCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			h.markGatewayCyberSessionBlocked(blockCtx, block)
 			cancel()
@@ -267,7 +272,11 @@ func (h *GatewayHandler) recordGatewayCyberPolicyIfMarked(
 		defer cancel()
 		if cmSvc != nil {
 			cmSvc.RecordCyberPolicyEvent(ctx, service.CyberPolicyRecordInput{
-				LogOnly:         cyberLogOnly,
+				LogOnly:         cyberLogOnly || verifiedNewAPI,
+				NewAPIOrigin:    opsMeta.NewAPIOrigin,
+				NewAPIUserID:    opsMeta.NewAPIUserID,
+				NewAPITokenID:   opsMeta.NewAPITokenID,
+				NewAPIRequestID: opsMeta.NewAPIRequestID,
 				RequestID:       requestID,
 				UserID:          userID,
 				UserEmail:       userEmail,

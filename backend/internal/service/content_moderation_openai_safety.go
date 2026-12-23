@@ -221,6 +221,10 @@ func MarkOpenAIUpstreamSafetyEvent(c *gin.Context, statusCode int, payload []byt
 // OpenAISafetyRecordInput carries fields for recording a non-cyber OpenAI model
 // upstream safety rejection in the risk control center (log-only evidence).
 type OpenAISafetyRecordInput struct {
+	NewAPIRequestID   string
+	NewAPIOrigin      string
+	NewAPIUserID      int64
+	NewAPITokenID     int64
 	RequestID         string
 	UserID            int64
 	UserEmail         string
@@ -328,5 +332,5 @@ func formatOpenAISafetyUpstreamDetail(in OpenAISafetyRecordInput) string {
 		}
 		detail += body
 	}
-	return detail
+	return withVerifiedNewAPIAttribution(detail, in.NewAPIOrigin, in.NewAPIUserID, in.NewAPITokenID, in.NewAPIRequestID)
 }

@@ -253,6 +253,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					cls.Message = "No available accounts: " + err.Error()
 				}
 				cls = customizeCompositeNoAccountResponse(c, schedAPIKey, err, cls)
+				cls.applyRetryAfter(c)
 				h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, cls.Message)
 				return
 			}

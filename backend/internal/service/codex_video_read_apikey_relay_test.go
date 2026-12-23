@@ -250,7 +250,7 @@ func TestForwardOpenAIAPIKeyVideoReadRelayEndToEnd(t *testing.T) {
 			req.Header.Set(responsesLiteHeaderKey, "1")
 			req.Header.Set("X-Codex-Turn-State", "stale-turn-state")
 			ctx := openaivideo.WithFileWithName(req.Context(), localFileID, "sample-clip.mp4", videoBytes)
-			ctx = openaivideo.WithClientModel(ctx, tc.requestModel)
+			ctx = WithOpenAIModelDispatchBudget(openaivideo.WithClientModel(ctx, tc.requestModel))
 			lease, leaseErr := svc.VideoStore().AcquireWorkingLease()
 			require.NoError(t, leaseErr)
 			defer lease.ReleaseAll()
@@ -279,6 +279,7 @@ func TestForwardOpenAIAPIKeyVideoReadRelayEndToEnd(t *testing.T) {
 
 			calls := upstream.snapshot()
 			require.Len(t, calls, 3, "expected upload -> responses -> delete")
+			require.Equal(t, 1, ctx.Value(openAIModelDispatchBudgetKey{}).(*openAIModelDispatchBudget).attempts, "only the Responses turn consumes the model budget")
 			require.Equal(t, http.MethodPost, calls[0].method)
 			require.True(t, calls[0].redirectsDisabled)
 			require.Equal(t, http.MethodPost, calls[1].method)

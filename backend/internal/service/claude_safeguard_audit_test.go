@@ -346,7 +346,7 @@ func TestCyberSessionExplicitBlockKey_ClaudeCodeSignals(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		c.Request.Header.Set("X-Claude-Code-Session-Id", "550e8400-e29b-41d4-a716-446655440000")
 		key := CyberSessionExplicitBlockKey(7, c, []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
-		require.NotEmpty(t, key)
+		require.Empty(t, key, "unverified Claude session hints must not block a shared relay")
 	})
 
 	t.Run("structured_json_metadata_user_id", func(t *testing.T) {
@@ -354,7 +354,7 @@ func TestCyberSessionExplicitBlockKey_ClaudeCodeSignals(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		body := []byte(`{"metadata":{"user_id":"{\"device_id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"session_id\":\"550e8400-e29b-41d4-a716-446655440000\"}"},"messages":[]}`)
 		key := CyberSessionExplicitBlockKey(7, c, body)
-		require.NotEmpty(t, key)
+		require.Empty(t, key, "unverified Claude session hints must not block a shared relay")
 	})
 
 	t.Run("bare_static_metadata_user_id_is_not_treated_as_session", func(t *testing.T) {

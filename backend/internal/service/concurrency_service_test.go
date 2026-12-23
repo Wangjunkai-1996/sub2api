@@ -17,6 +17,7 @@ import (
 
 // stubConcurrencyCacheForTest 用于并发服务单元测试的缓存桩
 type stubConcurrencyCacheForTest struct {
+	healthyOpenAI429TestCache
 	acquireResult        bool
 	acquireErr           error
 	releaseErr           error
@@ -59,6 +60,18 @@ type ingressLeaseCacheForTest struct {
 	acquireIngressCalls  int
 	refreshIngressCalls  int
 	releaseIngressCalls  int
+}
+
+type unboundedGateCacheForTest struct {
+	stubConcurrencyCacheForTest
+	gateResult bool
+	gateErr    error
+	gateCalls  int
+}
+
+func (c *unboundedGateCacheForTest) AcquireUnboundedAccountSlot(context.Context, int64, string) (bool, error) {
+	c.gateCalls++
+	return c.gateResult, c.gateErr
 }
 
 func (c *ingressLeaseCacheForTest) AcquireOpenAIWSIngressLease(ctx context.Context, apiKeyID int64, maxConnections int, leaseID string) (bool, error) {
@@ -198,18 +211,18 @@ func TestProvideConcurrencyServiceStartupSlotCleanupSwitch(t *testing.T) {
 	t.Setenv(SkipStartupSlotCleanupEnv, "")
 	cfg := &config.Config{}
 	cache := &trackingConcurrencyCache{}
-	ProvideConcurrencyService(cache, nil, cfg)
+	ProvideConcurrencyService(cache, nil, nil, cfg)
 	require.Equal(t, RequestIDPrefix(), cache.cleanupPrefix, "cleans up stale slots on cold boot by default")
 
 	cfg.Gateway.Scheduling.SkipStartupSlotCleanup = true
 	cache = &trackingConcurrencyCache{}
-	ProvideConcurrencyService(cache, nil, cfg)
+	ProvideConcurrencyService(cache, nil, nil, cfg)
 	require.Empty(t, cache.cleanupPrefix, "skipped when config flag is enabled")
 
 	cfg.Gateway.Scheduling.SkipStartupSlotCleanup = false
 	t.Setenv(SkipStartupSlotCleanupEnv, "1")
 	cache = &trackingConcurrencyCache{}
-	ProvideConcurrencyService(cache, nil, cfg)
+	ProvideConcurrencyService(cache, nil, nil, cfg)
 	require.Empty(t, cache.cleanupPrefix, "skipped automatically during hot reload via supervisor env")
 }
 
@@ -242,6 +255,28 @@ func TestAcquireAccountSlot_UnlimitedConcurrency(t *testing.T) {
 		require.True(t, result.Acquired, "maxConcurrency=%d 应无限制通过", maxConcurrency)
 		require.NotNil(t, result.ReleaseFunc, "ReleaseFunc 应为 no-op 函数")
 	}
+}
+
+func TestAcquireAccountSlot_UnlimitedHonorsAdmissionFenceWithoutWaiting(t *testing.T) {
+	cache := &unboundedGateCacheForTest{gateResult: false}
+	svc := NewConcurrencyService(cache)
+
+	result, err := svc.AcquireAccountSlot(context.Background(), 1, 0)
+
+	require.NoError(t, err)
+	require.False(t, result.Acquired)
+	require.Equal(t, 1, cache.gateCalls)
+}
+
+func TestAcquireAccountSlot_UnlimitedAdmissionRedisErrorFailsOpen(t *testing.T) {
+	cache := &unboundedGateCacheForTest{gateErr: errors.New("redis unavailable")}
+	svc := NewConcurrencyService(cache)
+
+	result, err := svc.AcquireAccountSlot(context.Background(), 1, 0)
+
+	require.NoError(t, err)
+	require.True(t, result.Acquired)
+	require.NotNil(t, result.ReleaseFunc)
 }
 
 func TestAcquireAccountSlot_CacheError(t *testing.T) {

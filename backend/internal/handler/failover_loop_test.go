@@ -68,15 +68,19 @@ func TestSameAccountRetryDelayFor(t *testing.T) {
 	})
 }
 
-func TestSameAccountRetryAllowedUsesDeadlineInsteadOfPoolCount(t *testing.T) {
+func TestSameAccountRetryAllowedRequiresCountAndDeadlineBudget(t *testing.T) {
 	err := &service.UpstreamFailoverError{
 		RetryableOnSameAccount:   true,
 		SameAccountRetryDeadline: time.Now().Add(time.Minute),
 	}
-	require.True(t, sameAccountRetryAllowed(err, 100, 0))
-	require.True(t, sameAccountRetryAllowed(err, 100, maxSameAccountRetries))
+	require.False(t, sameAccountRetryAllowed(err, 0, 0))
+	require.True(t, sameAccountRetryAllowed(err, maxSameAccountRetries-1, maxSameAccountRetries))
+	require.False(t, sameAccountRetryAllowed(err, maxSameAccountRetries, maxSameAccountRetries))
 	err.SameAccountRetryDeadline = time.Now().Add(-time.Second)
 	require.False(t, sameAccountRetryAllowed(err, 0, 100))
+	err.SameAccountRetryDeadline = time.Now().Add(time.Second)
+	err.SameAccountRetryDelay = 2 * time.Second
+	require.False(t, sameAccountRetryAllowed(err, 0, 100), "do not wait past the deadline before replaying")
 }
 
 func TestSameAccountRetryAllowedRequiresOptInAndDefaultsToCountLimit(t *testing.T) {
@@ -100,6 +104,23 @@ func TestSameAccountRetryAllowedHonorsErrorMaxBeforeDeadline(t *testing.T) {
 	require.False(t, sameAccountRetryAllowed(err, 0, 0), "an explicit zero retry budget remains disabled")
 }
 
+func TestOpenAIAccountRetryBeforeFailoverSkipsRequestScopedTransient(t *testing.T) {
+	require.False(t, openAIAccountRetryBeforeFailoverAllowed(context.Background(), &service.UpstreamFailoverError{
+		RetryableOnSameAccount: true,
+		RequestScopedTransient: true,
+	}))
+	require.True(t, openAIAccountRetryBeforeFailoverAllowed(context.Background(), &service.UpstreamFailoverError{
+		RetryableOnSameAccount: true,
+	}))
+	require.False(t, openAIAccountRetryBeforeFailoverAllowed(context.Background(), nil))
+}
+
+func TestOpenAIAccountRetryBeforeFailoverPrefersFreshAccountWithinResponsesBudget(t *testing.T) {
+	err := &service.UpstreamFailoverError{RetryableOnSameAccount: true}
+	require.False(t, openAIAccountRetryBeforeFailoverAllowed(service.WithOpenAIModelDispatchBudget(context.Background()), err))
+	require.True(t, openAIAccountRetryBeforeFailoverAllowed(context.Background(), err), "other endpoints retain existing pool behavior")
+}
+
 func TestSameAccountRetryDeadlineAllows(t *testing.T) {
 	require.True(t, sameAccountRetryDeadlineAllows(&service.UpstreamFailoverError{}))
 	require.True(t, sameAccountRetryDeadlineAllows(&service.UpstreamFailoverError{
@@ -117,20 +138,17 @@ func TestEffectiveSameAccountRetryLimitHonorsErrorCapAndDisabledAccount(t *testi
 	require.Equal(t, 0, effectiveSameAccountRetryLimit(&service.UpstreamFailoverError{SameAccountRetryMax: 1}, account))
 }
 
-// TestSameAccountRetryLogLimitMatchesEnforcedBudget is the #9245 regression:
-// an OAuth 429 transient error carries a deadline window, and
-// sameAccountRetryAllowed then ignores the pool-mode retry count. Logging that
-// count as retry_limit produced lines such as retry_limit=3 retry_count=80,
-// which read as a bug in bug reports and made incident triage ambiguous.
 func TestSameAccountRetryLogLimitMatchesEnforcedBudget(t *testing.T) {
-	t.Run("deadline bound budget reports no count cap", func(t *testing.T) {
+	t.Run("deadline preserves the pool count cap", func(t *testing.T) {
 		err := &service.UpstreamFailoverError{
 			RetryableOnSameAccount:   true,
 			SameAccountRetryDeadline: time.Now().Add(2 * time.Minute),
 		}
-		require.Equal(t, -1, sameAccountRetryLogLimit(err, maxSameAccountRetries))
+		require.Equal(t, maxSameAccountRetries, sameAccountRetryLogLimit(err, maxSameAccountRetries))
 		// The reported limit must not contradict the enforced budget.
-		require.True(t, sameAccountRetryAllowed(err, 80, maxSameAccountRetries))
+		require.False(t, sameAccountRetryAllowed(err, 80, maxSameAccountRetries))
+		require.False(t, sameAccountRetryAllowed(err, 0, 0))
+		require.Equal(t, 0, sameAccountRetryLogLimit(err, 0))
 		require.Greater(t, sameAccountRetryBudgetRemaining(err), time.Minute)
 	})
 
@@ -142,8 +160,7 @@ func TestSameAccountRetryLogLimitMatchesEnforcedBudget(t *testing.T) {
 		}
 		require.Equal(t, 1, sameAccountRetryLogLimit(err, maxSameAccountRetries))
 		require.False(t, sameAccountRetryAllowed(err, 1, maxSameAccountRetries))
-		// Count-bound budgets do not carry a remaining window.
-		require.Equal(t, time.Duration(0), sameAccountRetryBudgetRemaining(err))
+		require.Positive(t, sameAccountRetryBudgetRemaining(err))
 	})
 
 	t.Run("count bound budget reports the pool limit", func(t *testing.T) {
@@ -176,9 +193,6 @@ func TestSameAccountRetryLogLimitMatchesEnforcedBudget(t *testing.T) {
 	})
 }
 
-// TestHandleFailoverErrorLogsEffectiveRetryBudget pins the log wiring itself:
-// the failover actor reports a deadline-bound budget as unbounded (-1) and
-// carries the remaining window, instead of echoing the pool-mode count (#9245).
 func TestHandleFailoverErrorLogsEffectiveRetryBudget(t *testing.T) {
 	core, observed := observer.New(zap.WarnLevel)
 	ctx := logger.IntoContext(context.Background(), zap.New(core))
@@ -204,7 +218,7 @@ func TestHandleFailoverErrorLogsEffectiveRetryBudget(t *testing.T) {
 			budgetRemaining = field.Integer
 		}
 	}
-	require.Equal(t, int64(-1), retryMax, "a deadline-bound budget must not report the pool-mode count")
+	require.Equal(t, int64(maxSameAccountRetries), retryMax)
 	require.Equal(t, int64(1), retryCount)
 	require.Greater(t, budgetRemaining, int64(0))
 	require.Zero(t, fs.SwitchCount)
@@ -470,7 +484,7 @@ func TestHandleFailoverError_CacheBilling(t *testing.T) {
 		require.Zero(t, fs.SwitchCount)
 	})
 
-	t.Run("OAuth deadline存在时不按普通计数切换", func(t *testing.T) {
+	t.Run("OAuth deadline cannot extend an exhausted retry count", func(t *testing.T) {
 		mock := &mockTempUnscheduler{}
 		fs := NewFailoverState(3, true)
 		fs.SameAccountRetryCount[100] = maxSameAccountRetries
@@ -480,10 +494,10 @@ func TestHandleFailoverError_CacheBilling(t *testing.T) {
 
 		fs.HandleFailoverError(context.Background(), mock, 100, "openai", maxSameAccountRetries, err)
 
-		require.False(t, fs.ForceCacheBilling)
-		require.Zero(t, fs.SwitchCount)
-		require.Equal(t, maxSameAccountRetries+1, fs.SameAccountRetryCount[100])
-		require.Empty(t, mock.calls)
+		require.True(t, fs.ForceCacheBilling)
+		require.Equal(t, 1, fs.SwitchCount)
+		require.Equal(t, maxSameAccountRetries, fs.SameAccountRetryCount[100])
+		require.Len(t, mock.calls, 1)
 	})
 
 	t.Run("同账号重试耗尽并实际切换时设置ForceCacheBilling", func(t *testing.T) {

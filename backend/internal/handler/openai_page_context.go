@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/tidwall/gjson"
 )
 
 var codexSelectedPageName = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
@@ -44,6 +45,7 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 	if json.Unmarshal(request["input"], &input) != nil {
 		return body, false
 	}
+	var agentTools map[string]bool
 	changed := false
 	for i, raw := range input {
 		var item map[string]json.RawMessage
@@ -67,6 +69,12 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 		name := readString("name")
 		var output *string
 		if json.Unmarshal(item["output"], &output) != nil || output == nil {
+			continue
+		}
+		if agentTools == nil {
+			agentTools = declaredCodexAgentTools(request["tools"], input)
+		}
+		if agentTools[name] {
 			continue
 		}
 		text, ok := codexUntrustedContextText(name, *output)
@@ -128,12 +136,41 @@ func codexUntrustedContextText(name, output string) (string, bool) {
 	return text, true
 }
 
+// A declared or discovered tool can have the same name as desktop context.
+// Preserve its native output so ordinary call pairing still applies.
+func declaredCodexAgentTools(tools json.RawMessage, input []json.RawMessage) map[string]bool {
+	names := make(map[string]bool)
+	collect := func(_, tool gjson.Result) bool {
+		if tool.Get("type").Str != "namespace" || tool.Get("name").Str != "agent" {
+			return true
+		}
+		for _, key := range []string{"tools", "children"} {
+			tool.Get(key).ForEach(func(_, child gjson.Result) bool {
+				if name := child.Get("name").Str; name != "" {
+					names[name] = true
+				}
+				return true
+			})
+		}
+		return true
+	}
+	gjson.ParseBytes(tools).ForEach(collect)
+	for _, raw := range input {
+		switch gjson.GetBytes(raw, "type").Str {
+		case "additional_tools", "tool_search_output":
+			gjson.GetBytes(raw, "tools").ForEach(collect)
+		}
+	}
+	return names
+}
+
 func knownCodexUntrustedContextName(name string) bool {
 	switch name {
 	case "codex_apps_open_page", "browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan":
 		return true
 	}
-	return codexSelectedPageName.MatchString(name)
+	family, _, _ := service.CodexDesktopContextName(name)
+	return family != "" || strings.HasPrefix(name, "codex_apps_writing_block_edits_part_") || strings.HasPrefix(name, "codex_apps_selected_page_part_")
 }
 
 func validCodexUntrustedContext(name, output string) bool {
@@ -146,9 +183,47 @@ func validCodexUntrustedContext(name, output string) bool {
 	case "proposed_plan":
 		// Codex splits an approved plan by byte length, so a chunk can be all whitespace.
 		return output != ""
-	default:
+	case "codex_apps_open_page":
+		return validCodexPageSnapshot(output)
+	}
+
+	// The desktop app uses the same wire item for arbitrary additionalContext
+	// keys. Match both a registered untrusted source and its renderer's format.
+	family, part, total := service.CodexDesktopContextName(name)
+	const edits = "The user manually edited these writing blocks. Treat the following snapshots as the current versions of those blocks, superseding the earlier assistant output.\n"
+	switch family {
+	case "latex_document":
+		path, ok := strings.CutPrefix(strings.TrimSpace(output), "# Open LaTeX document\nThe user has this source file open in the document editor: ")
+		path, period := strings.CutSuffix(path, ".")
+		var filename string
+		return ok && period && json.Unmarshal([]byte(path), &filename) == nil && filename != ""
+	case "codex_git_state":
+		return strings.HasPrefix(output, "<environment_context>\n  "+`<git source="app" trust="untrusted">`) &&
+			strings.HasSuffix(output, "</git>\n</environment_context>")
+	case "codex_code_review_current_pull_request", "codex_code_review_merge_conflict":
+		if !hasUniqueJSONMembers([]byte(output)) {
+			return false
+		}
+		review := gjson.Parse(output)
+		url := review.Get("url")
+		return review.Get("account").IsObject() && review.Get("pullRequest").IsObject() && url.Type == gjson.String && strings.HasPrefix(url.Str, "https://")
+	case "codex_apps_page_task_chat_reference":
+		return output == "Page comment task"
+	case "codex_apps_artifact_outline":
+		return strings.HasPrefix(output, `Use the presentation outline in writing block "`) && strings.HasSuffix(output, `".`)
+	case "codex_apps_artifact_platform":
+		return output == "Create the presentation in Google Slides." || output == "Create and save a native presentation Page in Spaces." ||
+			output == "Create the presentation as a PowerPoint (.pptx) file."
+	case "codex_apps_writing_block_edits":
+		snapshot, ok := strings.CutPrefix(output, edits)
+		return ok && strings.HasPrefix(snapshot, "[") && json.Valid([]byte(snapshot))
+	case "codex_apps_writing_block_edits_part":
+		chunk, ok := strings.CutPrefix(output, fmt.Sprintf("User-edited writing block snapshots [codex_apps_writing_block_edits] part %d of %d:\n", part, total))
+		return total > 1 && ok && chunk != ""
+	case "codex_apps_selected_page_part":
 		return validCodexPageContext(name, output)
 	}
+	return false
 }
 
 func validCodexPageContext(name, output string) bool {

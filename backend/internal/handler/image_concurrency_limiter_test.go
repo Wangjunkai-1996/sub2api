@@ -132,12 +132,14 @@ func TestOpenAIGatewayHandlerAcquireImageGenerationSlot_Returns429WhenFull(t *te
 	require.NotNil(t, release)
 	defer release()
 
+	(&service.OpenAIImagesRequest{}).TrackRateLimitRejections(c)
 	blockedRelease, blocked := h.acquireImageGenerationSlot(c, false)
 
 	require.False(t, blocked)
 	require.Nil(t, blockedRelease)
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.Equal(t, "rate_limit_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+	require.Equal(t, "rejected", gjson.GetBytes(rec.Body.Bytes(), "error.metadata.kkai_image_outcome").String())
 	require.Contains(t, rec.Body.String(), "Image generation concurrency limit exceeded")
 }
 

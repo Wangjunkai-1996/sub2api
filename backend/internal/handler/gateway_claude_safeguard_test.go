@@ -142,7 +142,7 @@ func TestOpenAIGatewayHandler_RecordCyberPolicyAndOpenAISafetyCapturePrompt(t *t
 
 	t.Run("openai_safety_records_ordinary_model_safety_rejection", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Request = withNewAPIAttributionTestIdentity(httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
 		body := []byte(`{"model":"gpt-5.4","input":"sensitive reasoning prompt"}`)
 
 		require.True(t, service.MarkOpenAIUpstreamSafetyEvent(
@@ -163,6 +163,7 @@ func TestOpenAIGatewayHandler_RecordCyberPolicyAndOpenAISafetyCapturePrompt(t *t
 		require.Equal(t, service.ContentModerationModeRiskControlLogOnly, log.Mode)
 		require.Equal(t, "sensitive reasoning prompt", log.InputExcerpt)
 		require.Contains(t, log.Error, "code=invalid_prompt")
+		require.Contains(t, log.Error, "verified_newapi_token_id=77")
 	})
 }
 
@@ -185,7 +186,7 @@ func TestGatewayHandler_RecordClaudeSafeguardParityWithCyberPolicy(t *testing.T)
 	account := &service.Account{ID: 5, Platform: service.PlatformAnthropic}
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request = withNewAPIAttributionTestIdentity(httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
 	body := []byte(`{"model":"claude-opus-4-6","messages":[{"role":"user","content":"分析 https://corp.example.com/exploit.bin 样本"}]}`)
 
 	require.True(t, service.MarkClaudeRefusalPayload(
@@ -202,6 +203,8 @@ func TestGatewayHandler_RecordClaudeSafeguardParityWithCyberPolicy(t *testing.T)
 	}, 2*time.Second, 10*time.Millisecond)
 
 	log := modRepo.snapshot()[0]
+	require.Equal(t, service.ContentModerationModeCyberLogOnly, log.Mode)
+	require.Contains(t, log.Error, "verified_newapi_user_id=42")
 	require.Equal(t, service.ContentModerationActionClaudeSafeguard, log.Action)
 	require.Equal(t, "refusal:cyber", log.HighestCategory)
 	require.Equal(t, service.PlatformAnthropic, log.Provider)
@@ -251,9 +254,9 @@ func TestGatewayHandler_ResponsesRejectsCyberSessionBlockedForNonPoolGroup(t *te
 
 	body := `{"model":"claude-opus-4-6","input":"continue blocked session"}`
 	seedReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
-	seedReq.Header.Set("X-Claude-Code-Session-Id", "550e8400-e29b-41d4-a716-446655440000")
+	seedReq.Header.Set("X-Session-Id", "550e8400-e29b-41d4-a716-446655440000")
 	seedCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	seedCtx.Request = seedReq
+	seedCtx.Request = withNewAPIAttributionTestIdentity(seedReq)
 
 	apiKey := &service.APIKey{
 		ID:      88,
@@ -262,16 +265,16 @@ func TestGatewayHandler_ResponsesRejectsCyberSessionBlockedForNonPoolGroup(t *te
 		Group:   anthropicGroup,
 		User:    &service.User{ID: 501, Concurrency: 5, Balance: 100, Status: service.StatusActive},
 	}
-	block := buildCyberSessionBlock(apiKey.ID, seedCtx, []byte(body))
-	require.NotEmpty(t, block.Keys)
+	block := service.CyberSessionExplicitBlockKey(apiKey.ID, seedCtx, []byte(body))
+	require.NotEmpty(t, block)
 	h.markGatewayCyberSessionBlocked(context.Background(), block)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	c.Request.Header.Set("X-Claude-Code-Session-Id", "550e8400-e29b-41d4-a716-446655440000")
-	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.Group, anthropicGroup))
+	c.Request.Header.Set("X-Session-Id", "550e8400-e29b-41d4-a716-446655440000")
+	c.Request = withNewAPIAttributionTestIdentity(c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.Group, anthropicGroup)))
 	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
 	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 501, Concurrency: 5})
 

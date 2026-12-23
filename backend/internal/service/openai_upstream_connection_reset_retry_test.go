@@ -234,7 +234,11 @@ func TestOpenAIForwardDoesNotRetryConnectionResetOnTimeoutOrCancel(t *testing.T)
 			_, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
 
 			require.Error(t, err)
-			require.Len(t, upstream.requests, 1, "timeout/cancel must not be replayed")
+			if tc.ctx != nil && tc.ctx.Err() != nil {
+				require.Empty(t, upstream.requests, "a canceled client must never be dispatched")
+			} else {
+				require.Len(t, upstream.requests, 1, "a timeout must not be replayed")
+			}
 		})
 	}
 }
@@ -332,6 +336,22 @@ func TestOpenAIStreamReadErrorMarksConnectionResetOnlyBeforeOutput(t *testing.T)
 			require.ErrorAs(t, err, &failoverErr)
 			require.Equal(t, tc.wantReset, failoverErr.ConnectionResetBeforeOutput)
 			require.False(t, c.Writer.Written(), "no client-visible byte before the first output")
+		})
+	}
+}
+
+func TestOpenAIForwardDoesNotReplayHostedToolsOnReset(t *testing.T) {
+	for _, tools := range []string{`[{"type":"image_generation"}]`, `[{"type":"web_search"}]`, `{"type":"function"}`} {
+		t.Run(tools, func(t *testing.T) {
+			upstream := &openAIResetRetryUpstream{errors: []error{syscall.ECONNRESET}}
+			c, _, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
+			body = append(body[:len(body)-1], []byte(`,"tools":`+tools+`}`)...)
+			_, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
+			require.Error(t, err)
+			require.LessOrEqual(t, len(upstream.requests), 1)
+			if strings.Contains(tools, "web_search") {
+				require.Len(t, upstream.requests, 1)
+			}
 		})
 	}
 }

@@ -3365,6 +3365,10 @@ func maskSecretTail(secret string) string {
 type CyberPolicyRecordInput struct {
 	LogOnly         bool // Trusted platform user: retain evidence without penalties or notifications.
 	RequestID       string
+	NewAPIRequestID string
+	NewAPIOrigin    string
+	NewAPIUserID    int64
+	NewAPITokenID   int64
 	UserID          int64
 	UserEmail       string
 	APIKeyID        int64
@@ -3382,6 +3386,15 @@ type CyberPolicyRecordInput struct {
 	UpstreamStatus  int
 	UpstreamInTok   int
 	UpstreamOutTok  int
+}
+
+// Keep the verified relay origin private even when ordinary URLs are preserved.
+func withVerifiedNewAPIAttribution(detail, origin string, userID, tokenID int64, requestID string) string {
+	if userID <= 0 || tokenID <= 0 || origin == "" {
+		return detail
+	}
+	return fmt.Sprintf("verified_newapi_origin=%s verified_newapi_user_id=%d verified_newapi_token_id=%d newapi_request_id=%s\n%s",
+		contentModerationRedactedPlaceholder, userID, tokenID, requestID, detail)
 }
 
 // RecordCyberPolicyEvent 把一次 cyber_policy / claude_safeguard 事件写入风控中心日志、
@@ -3424,7 +3437,7 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 	if category == "" {
 		category = action
 	}
-	errBody := strings.TrimSpace(in.UpstreamMessage)
+	errBody := withVerifiedNewAPIAttribution(strings.TrimSpace(in.UpstreamMessage), in.NewAPIOrigin, in.NewAPIUserID, in.NewAPITokenID, in.NewAPIRequestID)
 	if b := strings.TrimSpace(in.UpstreamBody); b != "" {
 		// 原始 body 不在此预脱敏；写入 log.Error 前由 redactContentModerationSecrets 统一脱敏。
 		errBody = strings.TrimSpace(errBody + "\n" + b)

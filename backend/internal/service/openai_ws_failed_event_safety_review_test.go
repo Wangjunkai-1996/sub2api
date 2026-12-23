@@ -73,7 +73,10 @@ func TestProxyResponsesWebSocketFromClient_StripsSafetyReviewDetailsForClient(t 
 			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
-			events := make([][]byte, 0, len(tt.upstream))
+			// A workspace failure before output is held for account failover.
+			// Start visible output so the client-facing sanitization path runs.
+			const delta = `{"type":"response.output_text.delta","delta":"hello"}`
+			events := [][]byte{[]byte(delta)}
 			for _, e := range tt.upstream {
 				events = append(events, []byte(e))
 			}
@@ -128,7 +131,7 @@ func TestProxyResponsesWebSocketFromClient_StripsSafetyReviewDetailsForClient(t 
 			cancelWrite()
 
 			var frames []string
-			for len(frames) < len(tt.upstream) {
+			for len(frames) < len(tt.upstream)+1 {
 				readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_, message, readErr := clientConn.Read(readCtx)
 				cancel()
@@ -138,7 +141,9 @@ func TestProxyResponsesWebSocketFromClient_StripsSafetyReviewDetailsForClient(t 
 				frames = append(frames, string(message))
 			}
 			_ = clientConn.CloseNow()
-			tt.check(t, frames)
+			require.NotEmpty(t, frames)
+			require.Equal(t, delta, frames[0])
+			tt.check(t, frames[1:])
 			select {
 			case <-serverDone:
 			case <-time.After(5 * time.Second):
@@ -164,7 +169,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnStripsSafetyReviewDetailsForClient(t *testin
 		t.Run(tt.name, func(t *testing.T) {
 			upstream := &httpUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK, Header: make(http.Header),
-				Body: io.NopCloser(strings.NewReader("data: " + tt.frame + "\n\n")),
+				Body: io.NopCloser(strings.NewReader("data: " + `{"type":"response.output_text.delta","delta":"ok"}` + "\n\ndata: " + tt.frame + "\n\n")),
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 			account := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
@@ -182,12 +187,13 @@ func TestProxyOpenAIWSHTTPBridgeTurnStripsSafetyReviewDetailsForClient(t *testin
 					return nil
 				},
 			)
-			require.Len(t, writes, 1)
+			require.Len(t, writes, 2)
+			require.Contains(t, string(writes[0]), "response.output_text.delta")
 			if tt.clean {
-				require.Equal(t, tt.frame, string(writes[0]))
+				require.Equal(t, tt.frame, string(writes[1]))
 				return
 			}
-			requireSafetyReviewStripped(t, writes[0])
+			requireSafetyReviewStripped(t, writes[1])
 		})
 	}
 }
