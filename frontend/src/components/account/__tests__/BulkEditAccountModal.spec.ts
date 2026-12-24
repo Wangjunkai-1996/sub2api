@@ -813,7 +813,7 @@ describe('BulkEditAccountModal', () => {
     })
   })
 
-  it('OpenAI OAuth 打开时只预选默认主出口并应用默认并发', async () => {
+  it('OpenAI OAuth 预选默认直连主出口和默认并发，允许仅替换出口池', async () => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
       selectedTypes: ['oauth'],
@@ -838,6 +838,15 @@ describe('BulkEditAccountModal', () => {
     expect((wrapper.get('[data-testid="egress-route-10"] input[type="radio"]').element as HTMLInputElement).checked).toBe(true)
     expect((wrapper.get('#bulk-edit-concurrency').element as HTMLInputElement).value).toBe('7')
     expect(wrapper.get('#bulk-edit-concurrency').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('#bulk-edit-proxy-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      egress_mode: 'pool',
+      egress_pool: { operation: 'replace', route_ids: [10], primary_route_id: 10 }
+    })
   })
 
   it('晚到的出口目录补齐默认值但不覆盖用户已经修改的值', async () => {
