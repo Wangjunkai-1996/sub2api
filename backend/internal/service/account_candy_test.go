@@ -175,7 +175,7 @@ func TestCandyFrequency(t *testing.T) {
 		count, minutes int
 	}{
 		{"passed", 2, 3}, {"passed", 3, 15}, {"passed", 6, 18},
-		{"calculation", 1, 3}, {"format", 3, 18}, {"failed", 3, 18},
+		{"calculation", 1, 3}, {"calculation", 3, 15}, {"format", 3, 15}, {"failed", 3, 15},
 	} {
 		history = nil
 		for i := tc.count - 1; i >= 0; i-- {

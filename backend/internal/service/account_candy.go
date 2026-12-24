@@ -227,9 +227,11 @@ func candyFrequencyReason(a *Account, history []CandyCheck, now time.Time) strin
 	if count < 3 {
 		return ""
 	}
-	rounds := int64(6)
-	if streak == "passed" && count < 6 {
-		rounds = 5
+	// Any stable three-result streak, including wrong answers, uses the
+	// same adaptive interval as successful answers. Six rounds reach 18 minutes.
+	rounds := int64(5)
+	if count >= 6 {
+		rounds = 6
 	}
 	if now.Unix()/180-lastRound < rounds {
 		return "frequency"
