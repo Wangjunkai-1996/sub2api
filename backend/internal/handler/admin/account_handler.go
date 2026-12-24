@@ -254,6 +254,7 @@ type AccountWithConcurrency struct {
 	*dto.Account
 	simpleMode         bool                            `json:"-"`
 	CurrentConcurrency int                             `json:"current_concurrency"`
+	CandyChecks        []service.CandyCheck            `json:"candy_checks,omitzero"`
 	OpenAI429          *service.OpenAI429Status        `json:"openai_429,omitempty"`
 	OpenAIConcurrency  *service.OpenAIConcurrencyStats `json:"openai_concurrency,omitempty"`
 	SchedulerScore     *AccountSchedulerScore          `json:"scheduler_score,omitempty"`
@@ -270,6 +271,7 @@ type AccountWithConcurrency struct {
 type AccountListItemWithConcurrency struct {
 	*dto.AccountListItem
 	CurrentConcurrency int                             `json:"current_concurrency"`
+	CandyChecks        []service.CandyCheck            `json:"candy_checks,omitzero"`
 	OpenAI429          *service.OpenAI429Status        `json:"openai_429,omitempty"`
 	OpenAIConcurrency  *service.OpenAIConcurrencyStats `json:"openai_concurrency,omitempty"`
 	SchedulerScore     *AccountSchedulerScore          `json:"scheduler_score,omitempty"`
@@ -869,6 +871,8 @@ func (h *AccountHandler) List(c *gin.Context) {
 		_ = g.Wait()
 	}
 
+	candyChecks := h.accountTestService.CandyHistory(c.Request.Context(), accounts)
+
 	// Build response with concurrency info
 	result := make([]AccountWithConcurrency, len(accounts))
 	for i := range accounts {
@@ -884,6 +888,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			Account:            accountResponse,
 			simpleMode:         h.isSimpleMode(),
 			CurrentConcurrency: concurrencyCounts[acc.ID],
+			CandyChecks:        candyChecks[acc.ID],
 			OpenAI429:          openAI429[acc.ID],
 			OpenAIConcurrency:  stats[acc.ID],
 			SchedulerScore:     schedulerScores[acc.ID],
@@ -928,6 +933,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			compact[i] = AccountListItemWithConcurrency{
 				AccountListItem:    dto.AccountListItemFromAccount(item.Account),
 				CurrentConcurrency: item.CurrentConcurrency,
+				CandyChecks:        item.CandyChecks,
 				OpenAI429:          item.OpenAI429,
 				OpenAIConcurrency:  item.OpenAIConcurrency,
 				SchedulerScore:     item.SchedulerScore,

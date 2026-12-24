@@ -400,6 +400,24 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
+  it('refreshes the latest candy check when only the 60-sample window changes', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const checks = Array.from({ length: 60 }, (_, i) => ({ at: 180 * (i + 1), status: 'passed' }))
+    const row = { ...listRow, candy_checks: checks }
+    listAccounts.mockResolvedValue({ items: [row], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[role="group"] button').exists()).toBe(false)
+    const next = { ...row, candy_checks: [...checks.slice(1), { at: 10980, status: 'calculation', answer: '29' }] }
+    listWithEtag.mockResolvedValue({ notModified: false, etag: 'candy', data: { items: [next], total: 1, pages: 1 } })
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(wrapper.get('[role="group"]').element.lastElementChild?.tagName).toBe('BUTTON')
+    wrapper.unmount()
+  })
+
   it('refreshes a concurrency observation without a change to the account or live count', async () => {
     vi.useFakeTimers()
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

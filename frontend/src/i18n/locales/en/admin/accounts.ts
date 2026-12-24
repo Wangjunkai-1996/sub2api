@@ -4,6 +4,20 @@ export default {
       description: 'Manage AI platform accounts and credentials',
       createAccount: 'Create Account',
       autoRefresh: 'Auto Refresh',
+      candy: {
+        label: 'Candy test · Last 60',
+        hint: 'Every 3 minutes, oldest to newest',
+        passed: 'Passed',
+        calculation: 'Wrong answer',
+        format: 'Invalid format',
+        failed: 'No valid response',
+        view: 'View errors',
+        title: 'Candy test details',
+        expected: 'Expected answer is 21',
+        answer: 'Original answer',
+        previous: 'Previous error',
+        next: 'Next error'
+      },
       concurrencyStats: {
         last: 'Last 429',
         details: 'Concurrency at last rate limit {last}, suggested {value}. View details',

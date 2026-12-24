@@ -1394,7 +1394,15 @@ export interface GrokModelDiagnostics {
   mappings: GrokModelDiagnosticItem[]
 }
 
+export interface CandyCheck {
+  at: number
+  status: 'passed' | 'calculation' | 'format' | 'failed'
+  model?: string
+  answer?: string
+}
+
 export interface Account {
+  candy_checks?: CandyCheck[]
   id: number
   name: string
   notes?: string | null

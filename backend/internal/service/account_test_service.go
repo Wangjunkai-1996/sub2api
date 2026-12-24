@@ -35,6 +35,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/tidwall/gjson"
 )
 
@@ -138,6 +139,7 @@ func normalizeGrokAccountTestMode(mode string) string {
 
 // AccountTestService handles account testing operations
 type AccountTestService struct {
+	candyRedis                *redis.Client
 	accountRepo               AccountRepository
 	geminiTokenProvider       *GeminiTokenProvider
 	claudeTokenProvider       *ClaudeTokenProvider
@@ -426,12 +428,15 @@ func (s *AccountTestService) ProbeOpenAIOAuthAccount(c *gin.Context, accountID i
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
 	bindAccountTestPlatform(c, account)
-	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
-		account.IsCredentialShadow() || account.IsOpenAIAgentIdentity() || account.IsSyntheticUITest() ||
-		isOpenAIImageModel(account.GetMappedModel(modelID)) {
+	if !supportsOpenAITextProbe(account, modelID) {
 		return s.sendErrorAndEnd(c, "Probe requires an OpenAI OAuth text account")
 	}
 	return s.testOpenAIAccountConnection(c, account, modelID, "", AccountTestModeDefault)
+}
+
+func supportsOpenAITextProbe(account *Account, modelID string) bool {
+	return account.IsOpenAIOAuth() && !account.IsCredentialShadow() && !account.IsOpenAIAgentIdentity() &&
+		!account.IsSyntheticUITest() && !isOpenAIImageModel(account.GetMappedModel(modelID))
 }
 
 func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
@@ -908,6 +913,10 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 
 // testOpenAIAccountConnection tests an OpenAI account's connection
 func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string) error {
+	return s.runOpenAIAccountTest(c, account, modelID, prompt, mode, nil)
+}
+
+func (s *AccountTestService) runOpenAIAccountTest(c *gin.Context, account *Account, modelID, prompt, mode string, candy *CandyCheck) error {
 	ctx := c.Request.Context()
 	mode = normalizeAccountTestMode(mode)
 
@@ -1003,7 +1012,12 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// A standard Platform API connectivity test must not identify as Codex:
 	// an organization can have Responses access without Codex API-key access.
 	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
-	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
+	text := "hi"
+	if candy != nil {
+		text = candyPrompt
+		candy.Model = upstreamTestModelID
+	}
+	payload := createOpenAITextTestPayload(upstreamTestModelID, isOAuth, text)
 	if officialAPIKey {
 		delete(payload, "instructions")
 	}
@@ -1080,6 +1094,14 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	defer func() { _ = resp.Body.Close() }()
+
+	// Observation only. Never apply probe headers, cooldowns or auth errors to the account.
+	if candy != nil {
+		if resp.StatusCode == http.StatusOK {
+			candy.readResponse(resp.Body)
+		}
+		return nil
+	}
 
 	if isOAuth && s.accountRepo != nil {
 		if updates, err := extractOpenAICodexProbeUpdates(resp); err == nil && len(updates) > 0 {
@@ -2907,6 +2929,10 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 // createOpenAITestPayload creates a test payload for OpenAI Responses API
 func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
+	return createOpenAITextTestPayload(modelID, isOAuth, "hi")
+}
+
+func createOpenAITextTestPayload(modelID string, isOAuth bool, text string) map[string]any {
 	payload := map[string]any{
 		"model": modelID,
 		"input": []map[string]any{
@@ -2915,7 +2941,7 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
 				"content": []map[string]any{
 					{
 						"type": "input_text",
-						"text": "hi",
+						"text": text,
 					},
 				},
 			},

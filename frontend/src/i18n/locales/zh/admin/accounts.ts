@@ -4,6 +4,20 @@ export default {
       description: '管理 AI 平台账号和 Cookie',
       createAccount: '添加账号',
       autoRefresh: '自动刷新',
+      candy: {
+        label: '糖果检测 · 最近 60 次',
+        hint: '每 3 分钟一次，从左到右由旧到新',
+        passed: '通过',
+        calculation: '答案错误',
+        format: '格式不符',
+        failed: '未取得有效回答',
+        view: '查看错答',
+        title: '糖果检测详情',
+        expected: '预期答案为 21',
+        answer: '回答原文',
+        previous: '上一次错答',
+        next: '下一次错答'
+      },
       concurrencyStats: {
         last: '限流并发',
         details: '上次限流时并发 {last}，建议并发 {value}。查看统计详情',

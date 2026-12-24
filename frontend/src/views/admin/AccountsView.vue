@@ -262,6 +262,12 @@
               >
                 {{ accountDisplayEmail(row) }}
               </span>
+              <AccountCandyHistory
+                v-if="row.candy_checks"
+                :key="row.id"
+                :checks="row.candy_checks"
+                :name="row.name"
+              />
             </div>
           </template>
           <template #cell-notes="{ value }">
@@ -591,6 +597,7 @@ import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
+import AccountCandyHistory from '@/components/admin/account/AccountCandyHistory.vue'
 import AccountStatsModal from '@/components/admin/account/AccountStatsModal.vue'
 import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.vue'
 import type { SelectOption } from '@/components/common/Select.vue'
@@ -1587,6 +1594,8 @@ const egressCapacityBreakdownKey = (account: Account) => (
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
+    current.candy_checks?.[current.candy_checks.length - 1]?.at !== next.candy_checks?.[next.candy_checks.length - 1]?.at ||
+    current.candy_checks?.length !== next.candy_checks?.length ||
     current.current_concurrency !== next.current_concurrency ||
     JSON.stringify(current.openai_concurrency) !== JSON.stringify(next.openai_concurrency) ||
     current.openai_429?.phase !== next.openai_429?.phase ||
@@ -2453,6 +2462,7 @@ const accountMatchesCurrentFilters = (account: Account) => {
 }
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...updatedAccount,
+  candy_checks: updatedAccount.candy_checks ?? oldAccount.candy_checks,
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
   openai_concurrency: updatedAccount.openai_concurrency ?? oldAccount.openai_concurrency,
   egress_summary: updatedAccount.egress_summary ?? oldAccount.egress_summary,
