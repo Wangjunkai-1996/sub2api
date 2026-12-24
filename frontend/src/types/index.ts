@@ -1445,6 +1445,26 @@ export interface Account {
   concurrency: number
   load_factor?: number | null
   current_concurrency?: number // Real-time concurrency count from Redis
+  openai_concurrency?: {
+    peak: number
+    limits: number
+    average: number
+    samples: number
+    recommended?: number
+    recommended_samples?: number
+    recommended_limits?: number
+    last?: {
+      at_ms: number
+      current: number
+      start: number
+      peak_10s: number
+      starts_60s: number
+      reason: 'transient' | 'quota_5h' | 'quota_7d' | 'quota_reset'
+      model?: string
+      probe: boolean
+      retry_after_ms?: number
+    }
+  }
   openai_429?: {
     phase: 'cooldown' | 'pending' | 'probing' | 'ramping'
     until_ms?: number

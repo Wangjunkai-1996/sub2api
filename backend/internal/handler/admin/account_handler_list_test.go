@@ -435,7 +435,8 @@ func TestAccountHandlerListSchedulerScoreIgnoresPagination(t *testing.T) {
 
 type accountListRecoveryCache struct {
 	service.ConcurrencyCache
-	phase string
+	phase   string
+	samples int
 }
 
 func (*accountListRecoveryCache) GetAccountConcurrencyBatch(context.Context, []int64) (map[int64]int, error) {
@@ -462,6 +463,42 @@ func TestAccountHandlerListRecoveryChangesETag(t *testing.T) {
 			router.ServeHTTP(rec, req)
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Contains(t, rec.Body.String(), `"openai_429":{"phase":"`+phase+`"}`)
+			etag = rec.Header().Get("ETag")
+			require.NotEmpty(t, etag)
+		}
+	}
+}
+
+func (c *accountListRecoveryCache) GetOpenAIConcurrencyStatsBatch(_ context.Context, ids []int64) (map[int64]*service.OpenAIConcurrencyStats, error) {
+	if c.samples == 0 {
+		return nil, nil
+	}
+	return map[int64]*service.OpenAIConcurrencyStats{ids[0]: {Samples: c.samples, Recommended: 35, Last: &service.OpenAIConcurrencyLimit{Current: 42}}}, nil
+}
+
+func TestAccountHandlerListConcurrencyStatsETag(t *testing.T) {
+	adminSvc := newStubAdminService()
+	adminSvc.accounts = []service.Account{{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Concurrency: 50}}
+	cache := &accountListRecoveryCache{}
+	handler := &AccountHandler{adminService: adminSvc, concurrencyService: service.NewConcurrencyService(cache)}
+	router := gin.New()
+	router.GET("/accounts", handler.List)
+	for _, query := range []string{"", "?lite=1"} {
+		etag := ""
+		for _, samples := range []int{0, 100, 101, 0} {
+			cache.samples = samples
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/accounts"+query, nil)
+			req.Header.Set("If-None-Match", etag)
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			if samples == 0 {
+				require.NotContains(t, rec.Body.String(), "openai_concurrency")
+			} else {
+				require.Contains(t, rec.Body.String(), `"current":42`)
+				require.Contains(t, rec.Body.String(), `"recommended":35`)
+				require.Contains(t, rec.Body.String(), `"concurrency":50`)
+			}
 			etag = rec.Header().Get("ETag")
 			require.NotEmpty(t, etag)
 		}

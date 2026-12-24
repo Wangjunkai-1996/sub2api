@@ -531,6 +531,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				return
 			}
 		}
+		account.OpenAI429Attempt.ObserveSuccess(result, err)
 		h.gatewayService.RecordOpenAIPlusTurn(c.Request.Context(), scheduleDecision, account, result, err)
 		if result != nil {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), true, result.FirstTokenMs)

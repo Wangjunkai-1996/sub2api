@@ -1588,6 +1588,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
     current.current_concurrency !== next.current_concurrency ||
+    JSON.stringify(current.openai_concurrency) !== JSON.stringify(next.openai_concurrency) ||
     current.openai_429?.phase !== next.openai_429?.phase ||
     current.openai_429?.until_ms !== next.openai_429?.until_ms ||
     current.egress_summary?.current_concurrency !== next.egress_summary?.current_concurrency ||
@@ -2453,6 +2454,7 @@ const accountMatchesCurrentFilters = (account: Account) => {
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...updatedAccount,
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
+  openai_concurrency: updatedAccount.openai_concurrency ?? oldAccount.openai_concurrency,
   egress_summary: updatedAccount.egress_summary ?? oldAccount.egress_summary,
   egress_pool: updatedAccount.egress_pool ?? oldAccount.egress_pool,
   current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,

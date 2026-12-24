@@ -239,6 +239,10 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	s.recordOpenAIOAuth429()
 	disposition, resetAt := classifyOpenAIOAuth429(headers, responseBody)
 	attempt := openAI429AttemptFromContext(ctx, account)
+	if attempt != nil {
+		// Set the existing cooldown first. Snapshot the leases before the caller releases its slot.
+		defer attempt.observeLimit(ctx, disposition, resetAt, headers)
+	}
 	if disposition == openAIOAuth429Transient && attempt != nil {
 		now := time.Now()
 		retryAfter := time.Duration(0)

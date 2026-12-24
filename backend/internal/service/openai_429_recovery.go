@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,19 +39,21 @@ type OpenAI429RecoveryCache interface {
 }
 
 type OpenAI429Attempt struct {
-	cache       OpenAI429RecoveryCache
-	accountID   int64
-	model       string
-	generation  string
-	token       string
-	probe       bool
-	ctx         context.Context
-	cancel      context.CancelCauseFunc
-	done        chan struct{}
-	lifecycleMu sync.Mutex
-	settled     bool
-	stopOnce    sync.Once
-	releaseOnce sync.Once
+	cache            OpenAI429RecoveryCache
+	accountID        int64
+	model            string
+	generation       string
+	token            string
+	probe            bool
+	ctx              context.Context
+	cancel           context.CancelCauseFunc
+	done             chan struct{}
+	lifecycleMu      sync.Mutex
+	settled          bool
+	stopOnce         sync.Once
+	releaseOnce      sync.Once
+	startConcurrency int
+	observed         atomic.Bool
 }
 
 // BeginOpenAI429Attempt does not acquire an upstream concurrency slot. Call it
@@ -82,6 +85,7 @@ func (s *ConcurrencyService) BeginOpenAI429Attempt(ctx context.Context, accountI
 		generation: admission.Generation, token: token, probe: admission.Probe,
 		ctx: ctx, done: make(chan struct{}),
 	}
+	attempt.startConcurrency = attempt.observeConcurrency(OpenAIConcurrencySample{Kind: "start"})
 	if attempt.probe {
 		attempt.ctx, attempt.cancel = context.WithCancelCause(ctx)
 		go attempt.renewProbe()
@@ -208,12 +212,7 @@ func (s *ConcurrencyService) OpenAI429Statuses(ctx context.Context, accounts []A
 	if !ok {
 		return nil
 	}
-	var ids []int64
-	for i := range accounts {
-		if accounts[i].IsOpenAIOAuthLike() && !accounts[i].IsShadow() {
-			ids = append(ids, accounts[i].ID)
-		}
-	}
+	ids := openAIObservationIDs(accounts)
 	if len(ids) == 0 {
 		return nil
 	}
@@ -225,4 +224,14 @@ func (s *ConcurrencyService) OpenAI429Statuses(ctx context.Context, accounts []A
 		return nil
 	}
 	return statuses
+}
+
+func openAIObservationIDs(accounts []Account) []int64 {
+	var ids []int64
+	for i := range accounts {
+		if accounts[i].IsOpenAIOAuthLike() && !accounts[i].IsShadow() {
+			ids = append(ids, accounts[i].ID)
+		}
+	}
+	return ids
 }

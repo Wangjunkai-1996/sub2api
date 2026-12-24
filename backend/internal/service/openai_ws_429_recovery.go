@@ -102,6 +102,9 @@ func (s *OpenAIGatewayService) withOpenAIWS429Recovery(ctx context.Context, acco
 	wrapped.AfterTurn = func(turn int, result *OpenAIForwardResult, err error) {
 		// Stop the cancellation callback before the handler releases its first
 		// account slot, whose release also owns the first recovery attempt.
+		if current := recovery.current.Load(); current != nil && current.number == turn {
+			current.attempt.ObserveSuccess(result, err)
+		}
 		recovery.finish(turn)
 		if hooks != nil && hooks.AfterTurn != nil {
 			hooks.AfterTurn(turn, result, err)

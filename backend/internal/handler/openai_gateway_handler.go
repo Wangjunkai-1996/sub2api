@@ -1397,6 +1397,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 		}
+		account.OpenAI429Attempt.ObserveSuccess(result, err)
 		h.gatewayService.RecordOpenAIPlusTurn(c.Request.Context(), scheduleDecision, account, result, err)
 		if result != nil {
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
@@ -2072,6 +2073,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				return
 			}
 		}
+		account.OpenAI429Attempt.ObserveSuccess(result, err)
 		h.gatewayService.RecordOpenAIPlusTurn(c.Request.Context(), scheduleDecision, account, result, err)
 		if result != nil {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, result.FirstTokenMs)

@@ -73,6 +73,32 @@ describe('AccountCapacityCell egress capacity', () => {
     })
 
     expect(wrapper.text()).toContain('3/7')
+    expect(wrapper.find('[data-testid=concurrency-observation]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="egress-capacity-formula"]').exists()).toBe(false)
+  })
+
+  it('shows the observed limit and recommendation separately from the configured capacity', async () => {
+    const stats = {
+      peak: 45, samples: 234, limits: 4, average: 41.5, recommended: 39, recommended_samples: 110, recommended_limits: 1,
+      last: { at_ms: 1700000000000, current: 42, start: 43, peak_10s: 45, starts_60s: 117, reason: 'transient', probe: true, model: 'model-a' }
+    }
+    const account = { platform: 'openai', type: 'oauth', concurrency: 50, current_concurrency: 10, openai_concurrency: stats }
+    const wrapper = mount(AccountCapacityCell, {
+      props: { account: account as any }, global: { stubs: { teleport: true } }
+    })
+    const trigger = wrapper.get('[data-testid=concurrency-observation]')
+    expect(trigger.text()).toContain('42')
+    expect(trigger.text()).toContain('39')
+    expect(wrapper.text()).toContain('10/50')
+    await trigger.trigger('click')
+    expect(wrapper.get('[role=tooltip]').text()).toContain('model-a')
+    expect(wrapper.text()).toContain('concurrencyStats.probe')
+    expect(wrapper.text()).toContain('concurrencyStats.evidence')
+    await wrapper.setProps({ account: { ...account, openai_concurrency: { ...stats, last: undefined, recommended: undefined } } as any })
+    expect(trigger.text()).not.toContain('39')
+    expect(wrapper.text()).toContain('concurrencyStats.pending')
+    expect(wrapper.text()).toContain('concurrencyStats.noLimit')
+    expect(wrapper.text()).toContain('10/50')
+    wrapper.unmount()
   })
 })

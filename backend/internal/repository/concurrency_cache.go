@@ -627,6 +627,7 @@ var (
 )
 
 type concurrencyCache struct {
+	observationRedis    *redis.Client // Same pool, shorter read/write deadlines for optional samples.
 	rdb                 *redis.Client
 	slotTTLSeconds      int // 槽位过期时间（秒）
 	waitQueueTTLSeconds int // 等待队列过期时间（秒）
@@ -643,6 +644,7 @@ func NewConcurrencyCache(rdb *redis.Client, slotTTLMinutes int, waitQueueTTLSeco
 		waitQueueTTLSeconds = slotTTLMinutes * 60
 	}
 	return &concurrencyCache{
+		observationRedis:    rdb.WithTimeout(40 * time.Millisecond),
 		rdb:                 rdb,
 		slotTTLSeconds:      slotTTLMinutes * 60,
 		waitQueueTTLSeconds: waitQueueTTLSeconds,

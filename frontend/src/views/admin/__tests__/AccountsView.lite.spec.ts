@@ -80,6 +80,7 @@ const DataTableStub = defineComponent({
     <div>
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
+        <slot name="cell-capacity" :row="row" />
         <slot name="cell-status" :row="row" />
         <slot name="cell-schedulable" :row="row" />
         <slot name="cell-groups" :row="row" />
@@ -396,6 +397,22 @@ describe('admin AccountsView lite account list', () => {
     await vi.advanceTimersByTimeAsync(6000)
     await flushPromises()
     expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('refreshes a concurrency observation without a change to the account or live count', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const wrapper = mountView()
+    await flushPromises()
+    for (const recommended of [35, 40, undefined]) {
+      const next = { ...listRow, openai_concurrency: recommended ? { recommended } : undefined }
+      listWithEtag.mockResolvedValue({ notModified: false, etag: String(recommended), data: { items: [next], total: 1, pages: 1 } })
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      expect(wrapper.getComponent({ name: 'AccountCapacityCell' }).props('account').openai_concurrency).toEqual(next.openai_concurrency)
+    }
     wrapper.unmount()
   })
 
