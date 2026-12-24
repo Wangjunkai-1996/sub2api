@@ -2632,7 +2632,7 @@ const handleSubmit = async () => {
     primaryEgressRouteId.value == null
     || !egressRouteIds.value.includes(primaryEgressRouteId.value)
     || !props.egressRoutes.some((route) =>
-      route.id === primaryEgressRouteId.value && route.kind === 'proxy' && route.eligible
+      route.id === primaryEgressRouteId.value && route.eligible
     )
   )) {
     appStore.showError(t('admin.accounts.egressPool.primaryRequired'))
