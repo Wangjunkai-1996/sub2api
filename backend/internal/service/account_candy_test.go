@@ -59,11 +59,12 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	shadow, paused, apiKey, synthetic, limited := account, account, account, account, account
 	shadow.ID, shadow.ParentAccountID = 6, &account.ID
 	paused.ID, paused.Schedulable = 7, false
-	apiKey.ID, apiKey.Type = 8, AccountTypeAPIKey
+	apiKey.ID, apiKey.Type, apiKey.Status = 8, AccountTypeAPIKey, StatusError
 	synthetic.ID, synthetic.Extra = 9, map[string]any{"synthetic_ui_test": true}
 	until := time.Now().Add(time.Hour)
 	limited.ID, limited.RateLimitResetAt = 10, &until
 	repo := &candyRepo{accounts: []Account{shadow, paused, apiKey, account, synthetic, limited}}
+	require.True(t, supportsOpenAITextProbe(&apiKey, candyModel))
 	repo.accountsByID = map[int64]*Account{account.ID: &account}
 	stream := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":" 29\n"}]}]}}`
 	success := newJSONResponse(200, stream)
@@ -93,7 +94,7 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	require.EqualValues(t, 60, client.LLen(ctx, candyHistoryKey(account.ID)).Val())
 	history := svc.CandyHistory(ctx, repo.accounts)
 	require.NotContains(t, history, shadow.ID)
-	require.NotContains(t, history, apiKey.ID)
+	require.Empty(t, history[apiKey.ID])
 	require.Empty(t, history[paused.ID])
 	checks := history[5]
 	require.Len(t, checks, 60)

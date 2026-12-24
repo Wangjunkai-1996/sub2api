@@ -435,7 +435,11 @@ func (s *AccountTestService) ProbeOpenAIOAuthAccount(c *gin.Context, accountID i
 }
 
 func supportsOpenAITextProbe(account *Account, modelID string) bool {
-	return account.IsOpenAIOAuth() && !account.IsCredentialShadow() && !account.IsOpenAIAgentIdentity() &&
+	if account == nil || !account.IsOpenAI() {
+		return false
+	}
+	isOAuthOrAPIKey := account.IsOpenAIOAuth() || account.Type == AccountTypeAPIKey
+	return isOAuthOrAPIKey && !account.IsCredentialShadow() && !account.IsOpenAIAgentIdentity() &&
 		!account.IsSyntheticUITest() && !isOpenAIImageModel(account.GetMappedModel(modelID))
 }
 
