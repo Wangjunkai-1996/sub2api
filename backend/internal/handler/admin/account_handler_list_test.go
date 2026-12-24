@@ -3,6 +3,7 @@ package admin
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -430,4 +431,39 @@ func TestAccountHandlerListSchedulerScoreIgnoresPagination(t *testing.T) {
 	require.Equal(t, int64(301), payload.Data.Items[0].ID)
 	require.Less(t, payload.Data.Items[0].SchedulerScore.BaseScore, 3.75)
 	require.Empty(t, payload.Data.Items[0].SchedulerScores)
+}
+
+type accountListRecoveryCache struct {
+	service.ConcurrencyCache
+	phase string
+}
+
+func (*accountListRecoveryCache) GetAccountConcurrencyBatch(context.Context, []int64) (map[int64]int, error) {
+	return nil, nil
+}
+func (c *accountListRecoveryCache) GetOpenAI429RecoveryBatch(_ context.Context, ids []int64) (map[int64]*service.OpenAI429Status, error) {
+	return map[int64]*service.OpenAI429Status{ids[0]: {Phase: c.phase}}, nil
+}
+
+func TestAccountHandlerListRecoveryChangesETag(t *testing.T) {
+	adminSvc := newStubAdminService()
+	adminSvc.accounts = []service.Account{{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}}
+	cache := &accountListRecoveryCache{}
+	handler := &AccountHandler{adminService: adminSvc, concurrencyService: service.NewConcurrencyService(cache)}
+	router := gin.New()
+	router.GET("/accounts", handler.List)
+	for _, query := range []string{"", "?lite=1"} {
+		etag := ""
+		for _, phase := range []string{"pending", "probing"} {
+			cache.phase = phase
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/accounts"+query, nil)
+			req.Header.Set("If-None-Match", etag)
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Contains(t, rec.Body.String(), `"openai_429":{"phase":"`+phase+`"}`)
+			etag = rec.Header().Get("ETag")
+			require.NotEmpty(t, etag)
+		}
+	}
 }

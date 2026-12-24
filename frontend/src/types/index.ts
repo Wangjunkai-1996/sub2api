@@ -1445,6 +1445,10 @@ export interface Account {
   concurrency: number
   load_factor?: number | null
   current_concurrency?: number // Real-time concurrency count from Redis
+  openai_429?: {
+    phase: 'cooldown' | 'pending' | 'probing' | 'ramping'
+    until_ms?: number
+  }
   egress_mode?: EgressMode
   egress_revision?: number
   egress_summary?: AccountEgressSummary | null

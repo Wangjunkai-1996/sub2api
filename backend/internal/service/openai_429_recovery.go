@@ -194,3 +194,35 @@ func openAI429StateContext(ctx context.Context) (context.Context, context.Cancel
 	}
 	return context.WithTimeout(context.WithoutCancel(ctx), openAI429CacheTimeout)
 }
+
+// OpenAI429Status is an admin snapshot of transient recovery, separate from persisted quota limits.
+type OpenAI429Status struct {
+	Phase   string `json:"phase"`
+	UntilMS int64  `json:"until_ms,omitempty"`
+}
+
+func (s *ConcurrencyService) OpenAI429Statuses(ctx context.Context, accounts []Account) map[int64]*OpenAI429Status {
+	reader, ok := s.cache.(interface {
+		GetOpenAI429RecoveryBatch(context.Context, []int64) (map[int64]*OpenAI429Status, error)
+	})
+	if !ok {
+		return nil
+	}
+	var ids []int64
+	for i := range accounts {
+		if accounts[i].IsOpenAIOAuthLike() && !accounts[i].IsShadow() {
+			ids = append(ids, accounts[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, openAI429CacheTimeout)
+	defer cancel()
+	statuses, err := reader.GetOpenAI429RecoveryBatch(ctx, ids)
+	if err != nil {
+		slog.Warn("openai_429_status_read_failed", "error", err)
+		return nil
+	}
+	return statuses
+}

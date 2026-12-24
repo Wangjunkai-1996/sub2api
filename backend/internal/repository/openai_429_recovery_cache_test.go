@@ -37,20 +37,20 @@ func TestOpenAI429RecoveryRoundsRejectStaleFailures(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, applied)
 
-	for index, delay := range []time.Duration{2, 4, 8, 15, 15} {
+	for index, delay := range []time.Duration{1, 2, 4, 8, 8} {
 		pending, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "waiting", 30*time.Second)
 		require.NoError(t, err)
 		require.False(t, pending.Allowed)
 		assert.Equal(t, delay*time.Second, pending.RetryAfter)
-		now = now.Add(time.Second)
+		now = now.Add(500 * time.Millisecond)
 		server.SetTime(now)
 		applied, err = cache.FailOpenAI429Attempt(ctx, 1, "", late.Generation, "late", "stale", 90*time.Second)
 		require.NoError(t, err)
 		assert.False(t, applied, "old in-flight failures must not extend or advance a newer round")
 		pending, err = cache.AcquireOpenAI429Attempt(ctx, 1, "", "waiting", 30*time.Second)
 		require.NoError(t, err)
-		assert.Equal(t, (delay-1)*time.Second, pending.RetryAfter)
-		now = now.Add((delay - 1) * time.Second)
+		assert.Equal(t, delay*time.Second-500*time.Millisecond, pending.RetryAfter)
+		now = now.Add(delay*time.Second - 500*time.Millisecond)
 		server.SetTime(now)
 		probe, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "probe", 30*time.Second)
 		require.NoError(t, err)
@@ -203,7 +203,7 @@ func TestOpenAI429RecoveryAcceptancePreservesGeneratingContext(t *testing.T) {
 	blocked, remaining, err := svc.BeginOpenAI429Attempt(ctx, 1, "")
 	require.NoError(t, err)
 	assert.Nil(t, blocked)
-	assert.Equal(t, 2*time.Second, remaining)
+	assert.Equal(t, time.Second, remaining)
 	probe.Release()
 	require.NoError(t, cache.rdb.Close())
 	applied, err = probe.Accepted(ctx)
@@ -235,4 +235,90 @@ func TestOpenAI429RecoveryCancellationReleasesProbeAndRedisFailureDeniesAdmissio
 	denied, _, err := svc.BeginOpenAI429Attempt(ctx, 1, "")
 	assert.Nil(t, denied)
 	assert.ErrorIs(t, err, service.ErrOpenAI429RecoveryUnavailable)
+}
+
+func TestOpenAI429EarlyProbeAndPacedRecovery(t *testing.T) {
+	cache, server := newOpenAI429RecoveryTest(t)
+	ctx := context.Background()
+	start := time.Unix(1700000000, 0)
+	acquire := func(id int64, token string) service.OpenAI429Admission {
+		t.Helper()
+		a, err := cache.AcquireOpenAI429Attempt(ctx, id, "", token, 30*time.Second)
+		require.NoError(t, err)
+		return a
+	}
+	status := func(phase string, until int64) {
+		t.Helper()
+		batch, err := cache.GetOpenAI429RecoveryBatch(ctx, []int64{1, 99})
+		require.NoError(t, err)
+		if phase == "" {
+			require.Empty(t, batch)
+			return
+		}
+		require.Len(t, batch, 1)
+		require.Equal(t, &service.OpenAI429Status{Phase: phase, UntilMS: until}, batch[1])
+	}
+	for id, hint := range map[int64]time.Duration{1: 47, 2: 37, 3: 60, 4: 61, 5: 47} {
+		a := acquire(id, "first")
+		ok, err := cache.FailOpenAI429Attempt(ctx, id, "", a.Generation, "first", "cool", hint*time.Second)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	status("cooldown", start.Add(10*time.Second).UnixMilli())
+	require.Equal(t, 10*time.Second, acquire(1, "blocked").RetryAfter)
+	require.Equal(t, 61*time.Second, acquire(4, "long").RetryAfter)
+	server.SetTime(start.Add(10 * time.Second))
+	status("pending", 0)
+	for _, id := range []int64{1, 2, 3, 5} {
+		require.True(t, acquire(id, "probe").Probe)
+		require.False(t, acquire(id, "second").Allowed)
+	}
+	status("probing", start.Add(40*time.Second).UnixMilli())
+	ok, err := cache.FailOpenAI429Attempt(ctx, 2, "", "cool", "probe", "failed", 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 27*time.Second, acquire(2, "blocked").RetryAfter)
+	ok, err = cache.ReleaseOpenAI429Probe(ctx, 3, "", "cool", "probe")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 50*time.Second, acquire(3, "blocked").RetryAfter)
+	ok, err = cache.FailOpenAI429Attempt(ctx, 5, "", "cool", "probe", "failed", 55*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 55*time.Second, acquire(5, "blocked").RetryAfter)
+	ok, err = cache.AcceptOpenAI429Attempt(ctx, 1, "", "cool", "probe", "accepted")
+	require.NoError(t, err)
+	require.True(t, ok)
+	status("ramping", start.Add(25*time.Second).UnixMilli())
+	require.True(t, acquire(1, "a").Allowed)
+	require.Equal(t, time.Second, acquire(1, "b").RetryAfter)
+	server.SetTime(start.Add(15 * time.Second))
+	require.True(t, acquire(1, "c").Allowed)
+	require.Equal(t, 500*time.Millisecond, acquire(1, "d").RetryAfter)
+	server.SetTime(start.Add(25 * time.Second))
+	status("", 0)
+	require.True(t, acquire(1, "e").Allowed)
+	require.True(t, acquire(1, "f").Allowed)
+}
+
+func TestOpenAI429EarlyProbeIgnoresReplacedDeadline(t *testing.T) {
+	cache, server := newOpenAI429RecoveryTest(t)
+	ctx := context.Background()
+	start := time.Unix(1700000000, 0)
+	first, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "initial", 30*time.Second)
+	require.NoError(t, err)
+	ok, err := cache.FailOpenAI429Attempt(ctx, 1, "", first.Generation, "initial", "cool", 47*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+	server.SetTime(start.Add(47 * time.Second))
+	// A previous-version worker took the regular probe and received a new 90s limit.
+	deadline := start.Add(137 * time.Second).UnixMilli()
+	require.NoError(t, cache.rdb.HSet(ctx, openAI429RecoveryKey(1, ""), "generation", "legacy", "round", 2, "until", deadline).Err())
+	status, err := cache.GetOpenAI429RecoveryBatch(ctx, []int64{1})
+	require.NoError(t, err)
+	require.Equal(t, deadline, status[1].UntilMS)
+	blocked, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "late", 30*time.Second)
+	require.NoError(t, err)
+	require.False(t, blocked.Allowed)
+	require.Equal(t, 90*time.Second, blocked.RetryAfter)
 }

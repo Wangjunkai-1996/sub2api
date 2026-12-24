@@ -248,6 +248,15 @@ export default {
         quotaExceeded: 'Quota Exceeded',
         unschedulable: 'Unschedulable',
         rateLimitedUntil: 'Rate limited and removed from scheduling. Auto resumes at {time}',
+        recovery429: {
+          cooldown: '429 cooldown',
+          pending: 'Awaiting probe',
+          probing: 'Probing',
+          ramping: 'Ramping up',
+          refresh: 'Refresh 429 status',
+          probeIn: 'Probe in {seconds}s',
+          fullIn: 'Full rate in {seconds}s'
+        },
         rateLimitedAutoResume: 'Auto resumes in {time}',
         modelRateLimitedUntil: '{model} rate limited until {time}',
         modelCreditOveragesUntil: '{model} using AI Credits until {time}',

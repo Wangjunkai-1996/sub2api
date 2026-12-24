@@ -1588,6 +1588,8 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
     current.current_concurrency !== next.current_concurrency ||
+    current.openai_429?.phase !== next.openai_429?.phase ||
+    current.openai_429?.until_ms !== next.openai_429?.until_ms ||
     current.egress_summary?.current_concurrency !== next.egress_summary?.current_concurrency ||
     current.egress_summary?.effective_capacity !== next.egress_summary?.effective_capacity ||
     current.egress_summary?.eligible_route_count !== next.egress_summary?.eligible_route_count ||

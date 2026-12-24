@@ -8,7 +8,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: { seconds?: number }) => params?.seconds ? key + ' ' + params.seconds : key
     })
   }
 })
@@ -51,6 +51,32 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('counts down to a probe without assuming success and respects persistent limits', async () => {
+    vi.useFakeTimers()
+    const account = makeAccount({ platform: 'openai', openai_429: { phase: 'cooldown', until_ms: Date.now() + 2000 } })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+    try {
+      expect(wrapper.text()).toContain('recovery429.probeIn 2')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.text()).toContain('recovery429.probeIn 1')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.text()).toContain('recovery429.refresh')
+      for (const phase of ['pending', 'probing', 'ramping'] as const) {
+        await wrapper.setProps({ account: { ...account, openai_429: { phase, until_ms: Date.now() + 5000 } } })
+        expect(wrapper.text()).toContain('recovery429.' + phase)
+      }
+      await wrapper.setProps({ account: { ...account, rate_limit_reset_at: '2099-01-01T00:00:00Z' } })
+      expect(wrapper.text()).toContain('status.rateLimited')
+      expect(wrapper.text()).not.toContain('recovery429')
+      await wrapper.setProps({ account: makeAccount({ platform: 'openai' }) })
+      expect(wrapper.text()).toContain('status.active')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

@@ -478,6 +478,15 @@ export default {
         quotaExceeded: '配额超限',
         unschedulable: '不可调度',
         rateLimitedUntil: '限流中，当前不参与调度，预计 {time} 自动恢复',
+        recovery429: {
+          cooldown: '429 冷却',
+          pending: '等待探测',
+          probing: '恢复探测中',
+          ramping: '逐步恢复',
+          refresh: '429 待刷新',
+          probeIn: '{seconds} 秒后可探测',
+          fullIn: '{seconds} 秒后解除限速'
+        },
         rateLimitedAutoResume: '{time} 自动恢复',
         modelRateLimitedUntil: '{model} 限流至 {time}',
         modelCreditOveragesUntil: '{model} 正在使用 AI Credits，至 {time}',
