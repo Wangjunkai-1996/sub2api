@@ -8,6 +8,26 @@ export default {
         label: '糖果检测 · 最近 60 次',
         hint: '每 3 分钟一次，从左到右由旧到新',
         passed: '通过',
+        skipped: '已跳过',
+        reasons: {
+          inactive: '账号未启用或状态异常',
+          paused: '账号已暂停调度',
+          expired: '账号已过期',
+          limited: '账号处于限流期',
+          overload: '账号过载冷却中',
+          temporary: '账号暂时不可调度',
+          quota: '账号额度已用完',
+          recovery: '正在等待 429 限流恢复',
+          busy: '账号并发已满',
+          egress: '无法获取并发或出口资源',
+          changed: '重新读取账号失败或账号类型已变更',
+          budget: '本轮检测时间已用完',
+          invalid: '未收到完整有效的回答',
+          http: '上游返回 HTTP {code}',
+          timeout: '检测请求超时',
+          request: '检测请求失败',
+          legacy: '历史记录未保存原因'
+        },
         calculation: '答案错误',
         format: '格式不符',
         failed: '未取得有效回答',
@@ -15,8 +35,8 @@ export default {
         title: '糖果检测详情',
         expected: '预期答案为 21',
         answer: '回答原文',
-        previous: '上一次错答',
-        next: '下一次错答'
+        previous: '上一条',
+        next: '下一条'
       },
       concurrencyStats: {
         last: '限流并发',

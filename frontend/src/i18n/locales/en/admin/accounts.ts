@@ -8,6 +8,26 @@ export default {
         label: 'Candy test · Last 60',
         hint: 'Every 3 minutes, oldest to newest',
         passed: 'Passed',
+        skipped: 'Skipped',
+        reasons: {
+          inactive: 'Account disabled or in error',
+          paused: 'Scheduling paused',
+          expired: 'Account expired',
+          limited: 'Account rate limited',
+          overload: 'Overload cooldown',
+          temporary: 'Temporarily unavailable',
+          quota: 'Account quota exhausted',
+          recovery: 'Waiting for recovery after HTTP 429',
+          busy: 'All account slots in use',
+          egress: 'Slot or egress unavailable',
+          changed: 'Account unavailable or type changed',
+          budget: 'Round time limit reached',
+          invalid: 'No complete valid answer',
+          http: 'Upstream returned HTTP {code}',
+          timeout: 'Test timed out',
+          request: 'Test request failed',
+          legacy: 'Reason unavailable for this older record'
+        },
         calculation: 'Wrong answer',
         format: 'Invalid format',
         failed: 'No valid response',
@@ -15,8 +35,8 @@ export default {
         title: 'Candy test details',
         expected: 'Expected answer is 21',
         answer: 'Original answer',
-        previous: 'Previous error',
-        next: 'Next error'
+        previous: 'Previous',
+        next: 'Next'
       },
       concurrencyStats: {
         last: 'Last 429',

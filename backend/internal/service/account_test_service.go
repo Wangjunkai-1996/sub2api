@@ -428,7 +428,7 @@ func (s *AccountTestService) ProbeOpenAIOAuthAccount(c *gin.Context, accountID i
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
 	bindAccountTestPlatform(c, account)
-	if !supportsOpenAITextProbe(account, modelID) {
+	if !account.IsOpenAIOAuth() || !supportsOpenAITextProbe(account, modelID) {
 		return s.sendErrorAndEnd(c, "Probe requires an OpenAI OAuth text account")
 	}
 	return s.testOpenAIAccountConnection(c, account, modelID, "", AccountTestModeDefault)
@@ -629,7 +629,7 @@ func (s *AccountTestService) testCNProviderChatCompletionsConnection(c *gin.Cont
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 	}
 
-	return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
+	return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken, nil)
 }
 
 // testClaudeAccountConnection tests an Anthropic Claude account's connection
@@ -993,7 +993,7 @@ func (s *AccountTestService) runOpenAIAccountTest(c *gin.Context, account *Accou
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
 		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
-			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
+			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken, candy)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
 	} else {
@@ -1103,6 +1103,9 @@ func (s *AccountTestService) runOpenAIAccountTest(c *gin.Context, account *Accou
 	if candy != nil {
 		if resp.StatusCode == http.StatusOK {
 			candy.readResponse(resp.Body)
+		} else {
+			candy.Reason = "http"
+			candy.HTTPStatus = resp.StatusCode
 		}
 		return nil
 	}
@@ -2272,6 +2275,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	prompt string,
 	normalizedBaseURL string,
 	authToken string,
+	candy *CandyCheck,
 ) error {
 	ctx := c.Request.Context()
 	apiURL := buildOpenAIChatCompletionsURL(normalizedBaseURL)
@@ -2282,6 +2286,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
+	if candy != nil {
+		candy.Model = testModelID
+		prompt = candyPrompt
+	}
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
 	payloadBytes, _ := json.Marshal(payload)
 
@@ -2315,6 +2323,15 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if candy != nil {
+		if resp.StatusCode == http.StatusOK {
+			candy.readChat(resp.Body)
+		} else {
+			candy.Reason = "http"
+			candy.HTTPStatus = resp.StatusCode
+		}
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode == http.StatusTooManyRequests {

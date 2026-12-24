@@ -1396,7 +1396,9 @@ export interface GrokModelDiagnostics {
 
 export interface CandyCheck {
   at: number
-  status: 'passed' | 'calculation' | 'format' | 'failed'
+  status: 'passed' | 'calculation' | 'format' | 'failed' | 'skipped'
+  reason?: string
+  http_status?: number
   model?: string
   answer?: string
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -43,7 +44,7 @@ type candyRepo struct {
 	accounts []Account
 }
 
-func (r *candyRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]Account, error) {
+func (r *candyRepo) ListAllWithFilters(_ context.Context, platform, typ, status, search string, group int64, privacy string) ([]Account, error) {
 	if platform != PlatformOpenAI {
 		return nil, fmt.Errorf("unexpected platform %s", platform)
 	}
@@ -77,6 +78,8 @@ func TestCandyRoundAndHistory(t *testing.T) {
 		require.NoError(t, client.RPush(ctx, candyHistoryKey(account.ID), fmt.Sprintf(`{"at":%d,"status":"passed"}`, i)).Err())
 	}
 	now := time.Now().Truncate(3 * time.Minute).Add(3 * time.Minute)
+	svc.reserveCandyRound(now.Add(-time.Minute))
+	require.False(t, client.SetNX(ctx, fmt.Sprintf("account:candy:round:%d", now.Unix()/180), 1, time.Minute).Val())
 	svc.runCandyChecks(now)
 	svc.runCandyChecks(now)
 	require.Len(t, upstream.requests, 1)
@@ -94,8 +97,10 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	require.EqualValues(t, 60, client.LLen(ctx, candyHistoryKey(account.ID)).Val())
 	history := svc.CandyHistory(ctx, repo.accounts)
 	require.NotContains(t, history, shadow.ID)
-	require.Empty(t, history[apiKey.ID])
-	require.Empty(t, history[paused.ID])
+	require.Len(t, history[apiKey.ID], 3)
+	require.Equal(t, "inactive", history[apiKey.ID][0].Reason)
+	require.Equal(t, "paused", history[paused.ID][0].Reason)
+	require.Equal(t, "limited", history[limited.ID][0].Reason)
 	checks := history[5]
 	require.Len(t, checks, 60)
 	require.EqualValues(t, 3, checks[0].At)
@@ -114,4 +119,40 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	account.Schedulable = false
 	svc.runCandyChecks(now.Add(12 * time.Minute))
 	require.Len(t, upstream.requests, 3)
+	checks = svc.CandyHistory(ctx, repo.accounts)[account.ID]
+	require.Equal(t, "busy", checks[58].Reason)
+	require.Equal(t, "paused", checks[59].Reason)
+}
+
+func TestCandyChatCompletions(t *testing.T) {
+	ctx := t.Context()
+	db := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: db.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	a := Account{ID: 98, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 3, Credentials: map[string]any{"api_key": "fake", "base_url": "https://api.example.com"}, Extra: map[string]any{"openai_responses_supported": false}}
+	repo := &candyRepo{accounts: []Account{a}}
+	repo.accountsByID = map[int64]*Account{a.ID: &a}
+	const delta = `data: {"choices":[{"delta":{"reasoning_content":"21","content":"2"}}]}
+`
+	const stop = `data: {"choices":[{"delta":{"content":"9"},"finish_reason":"stop"}]}
+`
+	up := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, delta+stop), newJSONResponse(200, delta), newJSONResponse(401, "secret"), newJSONResponse(429, "secret"), newJSONResponse(200, `{"choices":[{"message":{"content":"21"},"finish_reason":"stop"}]}`)}}
+	svc := &AccountTestService{cfg: &config.Config{}, candyRedis: client, httpUpstream: up, accountRepo: repo, openaiGatewayService: &OpenAIGatewayService{concurrencyService: NewConcurrencyService(&stubConcurrencyCacheForTest{acquireResult: true})}}
+	for range 5 {
+		svc.checkCandy(ctx, &a)
+	}
+	require.Len(t, up.requests, 5)
+	body, err := io.ReadAll(up.requests[0].Body)
+	require.NoError(t, err)
+	require.Equal(t, candyPrompt, gjson.GetBytes(body, "messages.0.content").Str)
+	require.Equal(t, "/v1/chat/completions", up.requests[0].URL.Path)
+	checks := svc.CandyHistory(ctx, repo.accounts)[a.ID]
+	require.Len(t, checks, 5)
+	require.Equal(t, "29", checks[0].Answer)
+	require.Equal(t, "invalid", checks[1].Reason)
+	require.Equal(t, 401, checks[2].HTTPStatus)
+	require.Equal(t, 429, checks[3].HTTPStatus)
+	require.Equal(t, "passed", checks[4].Status)
+	require.Zero(t, repo.setErrorID)
+	require.Zero(t, repo.rateLimitedID)
 }

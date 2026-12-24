@@ -19,19 +19,18 @@
       />
       <template v-for="check in checks" :key="check.at">
         <button
-          v-if="isWrong(check)"
+          v-if="check.status !== 'passed'"
           type="button"
-          class="group flex h-full items-end pr-px focus-visible:outline focus-visible:outline-2 focus-visible:outline-red-500"
+          class="group flex h-full items-end pr-px focus-visible:outline focus-visible:outline-2 focus-visible:outline-current"
           :aria-label="describe(check)"
           :title="describe(check)"
           @click="open(check)"
         >
-          <span class="h-3 w-full rounded-sm bg-red-500 group-hover:h-full dark:bg-red-400" />
+          <span class="w-full rounded-sm group-hover:h-full" :class="isWrong(check) ? 'h-3 bg-red-500 dark:bg-red-400' : 'h-2 bg-gray-400 dark:bg-gray-500'" />
         </button>
         <span
           v-else
-          class="mr-px rounded-sm"
-          :class="check.status === 'passed' ? 'h-4 bg-emerald-500 dark:bg-emerald-400' : 'h-2 bg-gray-400 dark:bg-gray-500'"
+          class="mr-px h-4 rounded-sm bg-emerald-500 dark:bg-emerald-400"
           :title="describe(check)"
         />
       </template>
@@ -47,13 +46,17 @@
     <div class="space-y-3 whitespace-normal break-words text-sm text-gray-700 dark:text-gray-200">
       <div>
         <p class="font-semibold">{{ name }}</p>
-        <p class="text-xs text-gray-500 dark:text-gray-400">{{ timestamp(selected) }} · {{ selected.model }}</p>
+        <p class="text-xs text-gray-500 dark:text-gray-400">{{ timestamp(selected) }}<span v-if="selected.model"> · {{ selected.model }}</span></p>
       </div>
-      <p>
+      <p v-if="!isWrong(selected)">
+        {{ t('admin.accounts.candy.' + selected.status) }} ·
+        {{ t('admin.accounts.candy.reasons.' + (selected.reason || 'legacy'), { code: selected.http_status }) }}
+      </p>
+      <p v-else>
         <span class="font-medium text-red-600 dark:text-red-400">{{ t('admin.accounts.candy.' + selected.status) }}</span>
         · {{ t('admin.accounts.candy.expected') }}
       </p>
-      <div>
+      <div v-if="isWrong(selected)">
         <p class="mb-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.candy.answer') }}</p>
         <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-gray-100 p-3 dark:bg-dark-900">{{ selected.answer }}</pre>
       </div>
@@ -88,7 +91,7 @@ const describe = (check: CandyCheck) => timestamp(check) + ' · ' + t('admin.acc
 
 function open(check: CandyCheck) {
   // Keep the selected answer stable while the account list refreshes.
-  snapshot.value = wrong.value
-  index.value = wrong.value.indexOf(check)
+  snapshot.value = isWrong(check) ? wrong.value : props.checks.filter(c => c.status === 'skipped' || c.status === 'failed')
+  index.value = snapshot.value.indexOf(check)
 }
 </script>

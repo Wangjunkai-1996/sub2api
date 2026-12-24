@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,10 +36,12 @@ var candyInteger = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
 // CandyCheck contains only the final assistant answer, never upstream diagnostics.
 type CandyCheck struct {
-	At     int64  `json:"at"`
-	Status string `json:"status"`
-	Model  string `json:"model,omitempty"`
-	Answer string `json:"answer,omitempty"`
+	At         int64  `json:"at"`
+	Status     string `json:"status"`
+	Reason     string `json:"reason,omitempty"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Answer     string `json:"answer,omitempty"`
 }
 
 func (check *CandyCheck) readResponse(body io.Reader) {
@@ -85,24 +88,105 @@ func (check *CandyCheck) readResponse(body io.Reader) {
 					}
 				}
 			}
-			trimmed := strings.TrimSpace(answer.String())
-			if trimmed == "" || answer.Len() > 16<<10 {
-				return
+			check.grade(answer.String())
+			return
+		}
+	}
+}
+
+func (check *CandyCheck) grade(text string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len(text) > 16<<10 {
+		return
+	}
+	check.Answer = text
+	check.Status = "format"
+	for _, number := range candyNumber.FindAllString(trimmed, -1) {
+		if number == "21" {
+			check.Status = "passed"
+			return
+		}
+	}
+	if candyInteger.MatchString(trimmed) && strings.TrimLeft(strings.TrimPrefix(trimmed, "+"), "0") != "21" {
+		check.Status = "calculation"
+	}
+}
+
+// Chat Completions streams may end with usage after the stop chunk.
+// Never grade a truncated response, tool output or reasoning.
+func (check *CandyCheck) readChat(body io.Reader) {
+	scanner := bufio.NewScanner(io.LimitReader(body, 2<<20))
+	scanner.Buffer(nil, 1<<20)
+	var answer strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		data, ok := extractOpenAISSEDataLine(line)
+		if !ok {
+			if !strings.HasPrefix(strings.TrimSpace(line), "{") {
+				continue
 			}
-			check.Answer = answer.String()
-			check.Status = "format"
-			for _, number := range candyNumber.FindAllString(trimmed, -1) {
-				if number == "21" {
-					check.Status = "passed"
-					return
+			data = line
+		}
+		if !gjson.Valid(data) {
+			return
+		}
+		event := gjson.Parse(data)
+		choice := event.Get("choices.0")
+		if event.Get("error").Value() != nil || choice.Get("delta.refusal").Str != "" || choice.Get("message.refusal").Str != "" {
+			return
+		}
+		answer.WriteString(choice.Get("delta.content").Str)
+		if finish := choice.Get("finish_reason").Str; finish != "" {
+			if finish == "stop" {
+				if message := choice.Get("message.content"); message.Exists() {
+					check.grade(message.Str)
+				} else {
+					check.grade(answer.String())
 				}
-			}
-			if candyInteger.MatchString(trimmed) && strings.TrimLeft(strings.TrimPrefix(trimmed, "+"), "0") != "21" {
-				check.Status = "calculation"
 			}
 			return
 		}
 	}
+}
+
+// The previous release uses SETNX with value 1. Reserve its key ahead of
+// the tick so rollback replicas cannot steal a round. Any current replica
+// can consume the reservation, even if the reserving process exited.
+func (s *AccountTestService) reserveCandyRound(now time.Time) {
+	if s == nil || s.candyRedis == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := s.candyRedis.SetNX(ctx, fmt.Sprintf("account:candy:round:%d", now.Unix()/180+1), "reserved", 90*time.Second).Err(); err != nil {
+		logger.LegacyPrintf("service.account_candy", "reserve round failed: %v", err)
+	}
+}
+
+var claimCandyRound = redis.NewScript(`
+local v=redis.call('GET',KEYS[1])
+if v and v~='reserved' then return 0 end
+redis.call('SET',KEYS[1],'running','EX',360)
+return 1`)
+
+func candySkipReason(a *Account) string {
+	switch {
+	case !a.IsActive():
+		return "inactive"
+	case !a.Schedulable:
+		return "paused"
+	case a.AutoPauseOnExpired && a.ExpiresAt != nil && !time.Now().Before(*a.ExpiresAt):
+		return "expired"
+	case a.IsRateLimited():
+		return "limited"
+	case a.OverloadUntil != nil && time.Now().Before(*a.OverloadUntil):
+		return "overload"
+	case a.TempUnschedulableUntil != nil && time.Now().Before(*a.TempUnschedulableUntil):
+		return "temporary"
+	case !a.IsSchedulable():
+		return "quota"
+	}
+	return ""
 }
 
 func (s *AccountTestService) runCandyChecks(now time.Time) {
@@ -113,14 +197,14 @@ func (s *AccountTestService) runCandyChecks(now time.Time) {
 	defer cancel()
 	// Keep the round claim until expiry so a later replica cannot repeat a fast round.
 	key := fmt.Sprintf("account:candy:round:%d", now.Unix()/180)
-	won, err := s.candyRedis.SetNX(ctx, key, 1, 6*time.Minute).Result()
+	won, err := claimCandyRound.Run(ctx, s.candyRedis, []string{key}).Int()
 	if err != nil {
 		logger.LegacyPrintf("service.account_candy", "round claim failed: %v", err)
 	}
-	if !won {
+	if won != 1 {
 		return
 	}
-	accounts, err := s.accountRepo.ListSchedulableByPlatform(ctx, PlatformOpenAI)
+	accounts, err := s.accountRepo.ListAllWithFilters(ctx, PlatformOpenAI, "", "", "", 0, "")
 	if err != nil {
 		logger.LegacyPrintf("service.account_candy", "cannot list accounts: %v", err)
 		return
@@ -128,7 +212,12 @@ func (s *AccountTestService) runCandyChecks(now time.Time) {
 	var targets []*Account
 	for i := range accounts {
 		a := &accounts[i]
-		if a.IsSchedulable() && supportsOpenAITextProbe(a, candyModel) {
+		if !supportsOpenAITextProbe(a, candyModel) {
+			continue
+		}
+		if reason := candySkipReason(a); reason != "" {
+			s.saveCandy(ctx, a.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: reason})
+		} else {
 			targets = append(targets, a)
 		}
 	}
@@ -142,16 +231,20 @@ func (s *AccountTestService) runCandyChecks(now time.Time) {
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	for i, candidate := range targets {
+		if ctx.Err() != nil {
+			s.saveCandy(ctx, candidate.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: "budget"})
+			continue
+		}
 		if i > 0 {
 			select {
 			case <-ctx.Done():
-				return
 			case <-time.After(time.Until(now.Add(time.Duration(i) * interval))):
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return
+			s.saveCandy(ctx, candidate.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: "budget"})
+			continue
 		case slots <- struct{}{}:
 		}
 		workers.Go(func() {
@@ -166,26 +259,38 @@ func candyHistoryKey(id int64) string {
 }
 
 func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account) {
+	result := CandyCheck{At: time.Now().Unix(), Status: "skipped"}
+	defer func() { s.saveCandy(ctx, candidate.ID, result) }()
 	probeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
 	// Use the normal concurrency and egress limits, without claiming a 429 recovery probe.
 	gateway := s.openaiGatewayService
 	concurrency := gateway.concurrencyService
 	if concurrency.OpenAI429Statuses(probeCtx, []Account{*candidate})[candidate.ID] != nil {
+		result.Reason = "recovery"
 		return
 	}
 	slot, err := acquireAccountSlotForSelection(probeCtx, concurrency, s.settingService, candidate)
 	if err != nil || slot == nil || !slot.Acquired {
+		result.Reason = "busy"
+		if err != nil && !errors.Is(err, ErrAccountEgressCapacityFull) {
+			result.Reason = "egress"
+		}
 		return
 	}
 	defer slot.ReleaseFunc()
 	// Recheck before sending: credentials or scheduling may change during the round.
 	account, err := s.accountRepo.GetByID(probeCtx, candidate.ID)
-	if err != nil || account == nil || !account.IsSchedulable() || !supportsOpenAITextProbe(account, candyModel) {
+	if err != nil || account == nil || !supportsOpenAITextProbe(account, candyModel) {
+		result.Reason = "changed"
+		return
+	}
+	if result.Reason = candySkipReason(account); result.Reason != "" {
 		return
 	}
 	account, err = PreserveSelectedAccountEgress(account, slot.Account)
 	if err != nil || gateway.isOpenAIProxyStreamQuarantined(probeCtx, account) || (account.ProxyID != nil && account.Proxy == nil) {
+		result.Reason = "egress"
 		return
 	}
 	probeCtx = ContextWithSelectedAccountEgress(probeCtx, account)
@@ -194,9 +299,22 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 	c.Set(accountTestBackgroundKey, true)
 	initAccountTestLogger(c, account.ID, candyModel, AccountTestModeDefault)
 	bindAccountTestPlatform(c, account)
-	result := CandyCheck{At: time.Now().Unix(), Status: "failed"}
-	_ = s.runOpenAIAccountTest(c, account, candyModel, "", AccountTestModeDefault, &result)
-	key := candyHistoryKey(account.ID)
+	result.Status = "failed"
+	result.Reason = "invalid"
+	if err := s.runOpenAIAccountTest(c, account, candyModel, candyPrompt, AccountTestModeDefault, &result); err != nil {
+		result.Reason = "request"
+	}
+	if result.Status != "failed" {
+		result.Reason = ""
+	} else if probeCtx.Err() != nil {
+		result.Reason = "timeout"
+	}
+}
+
+func (s *AccountTestService) saveCandy(parent context.Context, id int64, result CandyCheck) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+	defer cancel()
+	key := candyHistoryKey(id)
 	data, err := json.Marshal(result)
 	if err != nil {
 		return
@@ -208,7 +326,7 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 		return nil
 	})
 	if err != nil {
-		logger.LegacyPrintf("service.account_candy", "account=%d history write failed: %v", account.ID, err)
+		logger.LegacyPrintf("service.account_candy", "account=%d history write failed: %v", id, err)
 	}
 }
 
