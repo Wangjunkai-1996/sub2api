@@ -6,10 +6,12 @@ export default {
       autoRefresh: '自动刷新',
       candy: {
         label: '糖果检测 · 最近 60 次',
-        hint: '每 3 分钟一次，从左到右由旧到新',
+        hint: '每 3 分钟记录一次，按需检测，从左到右由旧到新',
         passed: '通过',
         skipped: '已跳过',
         reasons: {
+          frequency: '智能降频，尚未到下次检测时间',
+          idle: '账号已闲置至少 1 小时，恢复使用后将重新检测',
           inactive: '账号未启用或状态异常',
           paused: '账号已暂停调度',
           expired: '账号已过期',

@@ -189,6 +189,54 @@ func candySkipReason(a *Account) string {
 	return ""
 }
 
+// The scheduler runs every three minutes. Six rounds is the longest
+// interval below twenty minutes, leaving room for the two-minute spread.
+func candyFrequencyReason(a *Account, history []CandyCheck, now time.Time) string {
+	if len(history) == 0 {
+		return ""
+	}
+	lastUse := a.CreatedAt
+	if a.LastUsedAt != nil {
+		lastUse = *a.LastUsedAt
+	}
+	if !lastUse.IsZero() && now.Sub(lastUse) >= time.Hour {
+		return "idle"
+	}
+	var streak string
+	var lastRound int64
+	count := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		c := history[i]
+		if c.Status == "skipped" {
+			if c.Reason == "frequency" {
+				continue
+			}
+			break // Resume promptly after idle, limits or unavailable capacity.
+		}
+		status := c.Status
+		if status == "format" {
+			status = "calculation"
+		}
+		if count == 0 {
+			streak, lastRound = status, c.At/180
+		} else if status != streak {
+			break
+		}
+		count++
+	}
+	if count < 3 {
+		return ""
+	}
+	rounds := int64(6)
+	if streak == "passed" && count < 6 {
+		rounds = 5
+	}
+	if now.Unix()/180-lastRound < rounds {
+		return "frequency"
+	}
+	return ""
+}
+
 func (s *AccountTestService) runCandyChecks(now time.Time) {
 	if s == nil || s.candyRedis == nil || s.openaiGatewayService == nil || s.openaiGatewayService.concurrencyService == nil {
 		return
@@ -209,7 +257,7 @@ func (s *AccountTestService) runCandyChecks(now time.Time) {
 		logger.LegacyPrintf("service.account_candy", "cannot list accounts: %v", err)
 		return
 	}
-	var targets []*Account
+	var active []Account
 	for i := range accounts {
 		a := &accounts[i]
 		if !supportsOpenAITextProbe(a, candyModel) {
@@ -218,8 +266,18 @@ func (s *AccountTestService) runCandyChecks(now time.Time) {
 		if reason := candySkipReason(a); reason != "" {
 			s.saveCandy(ctx, a.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: reason})
 		} else {
-			targets = append(targets, a)
+			active = append(active, *a)
 		}
+	}
+	history := s.CandyHistory(ctx, active)
+	var targets []*Account
+	for i := range active {
+		a := &active[i]
+		if reason := candyFrequencyReason(a, history[a.ID], now); reason != "" {
+			s.saveCandy(ctx, a.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: reason})
+			continue
+		}
+		targets = append(targets, a)
 	}
 	if len(targets) == 0 {
 		return
@@ -270,7 +328,22 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 		result.Reason = "recovery"
 		return
 	}
-	slot, err := acquireAccountSlotForSelection(probeCtx, concurrency, s.settingService, candidate)
+	// A background probe has no user session to select a pool route.
+	// Pin it to the primary binding instead of rotating to a spare exit.
+	var bindingID string
+	if accountSupportsEgressPoolRuntime(candidate) && candidate.EgressMode == EgressModePool {
+		for _, binding := range candidate.EgressBindings {
+			if binding.IsPrimary {
+				bindingID = binding.BindingID
+				break
+			}
+		}
+		if bindingID == "" {
+			result.Reason = "egress"
+			return
+		}
+	}
+	slot, err := acquireAccountSlotForSelectionWithBinding(probeCtx, concurrency, s.settingService, candidate, bindingID)
 	if err != nil || slot == nil || !slot.Acquired {
 		result.Reason = "busy"
 		if err != nil && !errors.Is(err, ErrAccountEgressCapacityFull) {
@@ -289,7 +362,11 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 		return
 	}
 	account, err = PreserveSelectedAccountEgress(account, slot.Account)
-	if err != nil || gateway.isOpenAIProxyStreamQuarantined(probeCtx, account) || (account.ProxyID != nil && account.Proxy == nil) {
+	if err != nil || account.ProxyFallbackOriginID != nil || gateway.isOpenAIProxyStreamQuarantined(probeCtx, account) {
+		result.Reason = "egress"
+		return
+	}
+	if id, proxy := account.ProxyID, account.Proxy; id != nil && (proxy == nil || proxy.ID != *id || !proxy.IsActive() || proxy.IsExpired(time.Now())) {
 		result.Reason = "egress"
 		return
 	}

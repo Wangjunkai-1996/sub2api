@@ -6,10 +6,12 @@ export default {
       autoRefresh: 'Auto Refresh',
       candy: {
         label: 'Candy test · Last 60',
-        hint: 'Every 3 minutes, oldest to newest',
+        hint: 'Recorded every 3 minutes, tested as needed, oldest to newest',
         passed: 'Passed',
         skipped: 'Skipped',
         reasons: {
+          frequency: 'Adaptive interval, next test not due yet',
+          idle: 'Idle for at least an hour. Testing resumes after the next use.',
           inactive: 'Account disabled or in error',
           paused: 'Scheduling paused',
           expired: 'Account expired',

@@ -23,6 +23,7 @@ import (
 // --- shared test helpers ---
 
 type queuedHTTPUpstream struct {
+	proxyURLs []string
 	responses []*http.Response
 	requests  []*http.Request
 	tlsFlags  []bool
@@ -32,7 +33,8 @@ func (u *queuedHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*htt
 	return nil, fmt.Errorf("unexpected Do call")
 }
 
-func (u *queuedHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+func (u *queuedHTTPUpstream) DoWithTLS(req *http.Request, proxyURL string, _ int64, _ int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	u.proxyURLs = append(u.proxyURLs, proxyURL)
 	u.requests = append(u.requests, req)
 	u.tlsFlags = append(u.tlsFlags, profile != nil)
 	if len(u.responses) == 0 {

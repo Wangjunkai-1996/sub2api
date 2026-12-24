@@ -57,6 +57,8 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: db.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	account := Account{ID: 5, Concurrency: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "fake"}}
+	account.Proxy = &Proxy{ID: 13, Status: StatusActive, Protocol: "http", Host: "proxy.example", Port: 8080}
+	account.ProxyID = &account.Proxy.ID
 	shadow, paused, apiKey, synthetic, limited := account, account, account, account, account
 	shadow.ID, shadow.ParentAccountID = 6, &account.ID
 	paused.ID, paused.Schedulable = 7, false
@@ -83,6 +85,7 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	svc.runCandyChecks(now)
 	svc.runCandyChecks(now)
 	require.Len(t, upstream.requests, 1)
+	require.Equal(t, []string{"http://proxy.example:8080"}, upstream.proxyURLs)
 	payload, err := io.ReadAll(upstream.requests[0].Body)
 	require.NoError(t, err)
 	require.Equal(t, candyPrompt, gjson.GetBytes(payload, "input.0.content.0.text").Str)
@@ -130,6 +133,8 @@ func TestCandyChatCompletions(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: db.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	a := Account{ID: 98, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 3, Credentials: map[string]any{"api_key": "fake", "base_url": "https://api.example.com"}, Extra: map[string]any{"openai_responses_supported": false}}
+	a.Proxy = &Proxy{ID: 14, Status: StatusActive, Protocol: "http", Host: "key.example", Port: 8081}
+	a.ProxyID = &a.Proxy.ID
 	repo := &candyRepo{accounts: []Account{a}}
 	repo.accountsByID = map[int64]*Account{a.ID: &a}
 	const delta = `data: {"choices":[{"delta":{"reasoning_content":"21","content":"2"}}]}
@@ -142,6 +147,7 @@ func TestCandyChatCompletions(t *testing.T) {
 		svc.checkCandy(ctx, &a)
 	}
 	require.Len(t, up.requests, 5)
+	require.Equal(t, "http://key.example:8081", up.proxyURLs[0])
 	body, err := io.ReadAll(up.requests[0].Body)
 	require.NoError(t, err)
 	require.Equal(t, candyPrompt, gjson.GetBytes(body, "messages.0.content").Str)
@@ -155,4 +161,90 @@ func TestCandyChatCompletions(t *testing.T) {
 	require.Equal(t, "passed", checks[4].Status)
 	require.Zero(t, repo.setErrorID)
 	require.Zero(t, repo.rateLimitedID)
+}
+
+func TestCandyFrequency(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	a := &Account{CreatedAt: now.Add(-time.Hour)}
+	require.Empty(t, candyFrequencyReason(a, nil, now))
+	history := []CandyCheck{{At: now.Unix(), Status: "passed"}}
+	require.Equal(t, "idle", candyFrequencyReason(a, history, now))
+	a.LastUsedAt = &now
+	for _, tc := range []struct {
+		status         string
+		count, minutes int
+	}{
+		{"passed", 2, 3}, {"passed", 3, 15}, {"passed", 6, 18},
+		{"calculation", 1, 3}, {"format", 3, 18}, {"failed", 3, 18},
+	} {
+		history = nil
+		for i := tc.count - 1; i >= 0; i-- {
+			history = append(history, CandyCheck{At: now.Unix() - int64(180*i), Status: tc.status})
+		}
+		for m := 3; m < tc.minutes; m += 3 {
+			tick := now.Add(time.Duration(m) * time.Minute)
+			require.Equal(t, "frequency", candyFrequencyReason(a, history, tick), tc.status)
+			history = append(history, CandyCheck{At: tick.Unix(), Status: "skipped", Reason: "frequency"})
+		}
+		require.Empty(t, candyFrequencyReason(a, history, now.Add(time.Duration(tc.minutes)*time.Minute)))
+	}
+	for _, reason := range []string{"limited", "idle", "busy"} {
+		require.Empty(t, candyFrequencyReason(a, append(history, CandyCheck{Status: "skipped", Reason: reason}), now.Add(3*time.Minute)))
+	}
+}
+
+func TestCandyThrottledRoundRecordsWithoutSending(t *testing.T) {
+	db := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: db.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	now := time.Now().Truncate(3 * time.Minute).Add(3 * time.Minute)
+	a := Account{ID: 17, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, CreatedAt: now}
+	repo := &candyRepo{accounts: []Account{a}}
+	up := &queuedHTTPUpstream{}
+	svc := &AccountTestService{accountRepo: repo, candyRedis: client, httpUpstream: up, openaiGatewayService: &OpenAIGatewayService{concurrencyService: NewConcurrencyService(&stubConcurrencyCacheForTest{acquireResult: true})}}
+	for i := 3; i > 0; i-- {
+		svc.saveCandy(t.Context(), a.ID, CandyCheck{At: now.Unix() - int64(i*180), Status: "passed"})
+	}
+	svc.runCandyChecks(now)
+	checks := svc.CandyHistory(t.Context(), repo.accounts)[a.ID]
+	require.Len(t, checks, 4)
+	require.Equal(t, "frequency", checks[3].Reason)
+	require.Empty(t, up.requests)
+}
+
+func TestCandyOriginalEgress(t *testing.T) {
+	db := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: db.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	expired := time.Now().Add(-time.Hour)
+	for _, kind := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+		t.Run(kind, func(t *testing.T) {
+			a := Account{ID: 21, Platform: PlatformOpenAI, Type: kind, Status: StatusActive, Schedulable: true, Concurrency: 2, Credentials: map[string]any{"access_token": "fake", "api_key": "fake", "base_url": "https://api.example.com"}}
+			if kind == AccountTypeAPIKey {
+				a.ID = 22
+				a.Extra = map[string]any{"openai_responses_supported": false}
+			}
+			repo := &candyRepo{}
+			repo.accountsByID = map[int64]*Account{a.ID: &a}
+			up := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(401, "")}}
+			svc := &AccountTestService{cfg: &config.Config{}, accountRepo: repo, candyRedis: client, httpUpstream: up, openaiGatewayService: &OpenAIGatewayService{concurrencyService: NewConcurrencyService(&stubConcurrencyCacheForTest{acquireResult: true})}}
+			svc.checkCandy(t.Context(), &a)
+			require.Equal(t, []string{""}, up.proxyURLs)
+			id := int64(33)
+			a.ProxyFallbackOriginID = &id
+			svc.checkCandy(t.Context(), &a)
+			a.ProxyFallbackOriginID = nil
+			a.ProxyID = &id
+			for _, proxy := range []*Proxy{nil, {ID: id, Status: StatusError}, {ID: id, Status: StatusActive, ExpiresAt: &expired}, {ID: 34, Status: StatusActive}} {
+				a.Proxy = proxy
+				svc.checkCandy(t.Context(), &a)
+			}
+			require.Len(t, up.requests, 1)
+			checks := svc.CandyHistory(t.Context(), []Account{a})[a.ID]
+			require.Len(t, checks, 6)
+			for _, check := range checks[1:] {
+				require.Equal(t, "egress", check.Reason)
+			}
+		})
+	}
 }
