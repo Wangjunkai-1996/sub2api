@@ -576,6 +576,7 @@ function mountView() {
       stubs: {
         AppLayout: AppLayoutStub,
         AdminAccessKeysSettings: true,
+        CandySettingsPanel: true,
         Select: SelectStub,
         Toggle: ToggleStub,
         Icon: true,

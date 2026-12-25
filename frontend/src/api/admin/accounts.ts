@@ -35,6 +35,31 @@ import type {
   OpenCodeGoUsageState
 } from '@/types'
 
+interface AccountListFilters {
+  platform?: string
+  type?: string
+  status?: string
+  group?: string
+  search?: string
+  privacy_mode?: string
+  lite?: string
+  include_scheduler_score?: string
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
+  candy_status?: string
+  candy_exit?: string
+  candy_model?: string
+  candy_hours?: number
+}
+
+// During rollout an older server can ignore runtime filters. Never let its
+// unfiltered page become the input for bulk edits, exports or select-all.
+function checkCandyFilter(data: PaginatedResponse<AccountListItem>, filtered: boolean) {
+  if (filtered && data.items.some(row => !row.candy_state)) {
+    throw new Error('Candy filter unavailable')
+  }
+}
+
 /**
  * List all accounts with pagination
  * @param page - Page number (default: 1)
@@ -45,22 +70,12 @@ import type {
 export async function list(
   page: number = 1,
   pageSize: number = 20,
-  filters?: {
-    platform?: string
-    type?: string
-    status?: string
-    group?: string
-    search?: string
-    privacy_mode?: string
-    lite?: string
-    include_scheduler_score?: string
-    sort_by?: string
-    sort_order?: 'asc' | 'desc'
-  },
+  filters?: AccountListFilters,
   options?: {
     signal?: AbortSignal
   }
 ): Promise<PaginatedResponse<AccountListItem>> {
+  const filtered = !!(filters?.candy_status || filters?.candy_exit)
   const { data } = await apiClient.get<PaginatedResponse<AccountListItem>>('/admin/accounts', {
     params: {
       page,
@@ -69,6 +84,7 @@ export async function list(
     },
     signal: options?.signal
   })
+  checkCandyFilter(data, filtered)
   return data
 }
 
@@ -120,23 +136,13 @@ export async function getUpstreamBillingRatesWithEtag(
 export async function listWithEtag(
   page: number = 1,
   pageSize: number = 20,
-  filters?: {
-    platform?: string
-    type?: string
-    status?: string
-    group?: string
-    search?: string
-    privacy_mode?: string
-    lite?: string
-    include_scheduler_score?: string
-    sort_by?: string
-    sort_order?: 'asc' | 'desc'
-  },
+  filters?: AccountListFilters,
   options?: {
     signal?: AbortSignal
     etag?: string | null
   }
 ): Promise<AccountListWithEtagResult> {
+  const filtered = !!(filters?.candy_status || filters?.candy_exit)
   const headers: Record<string, string> = {}
   if (options?.etag) {
     headers['If-None-Match'] = options.etag
@@ -162,6 +168,7 @@ export async function listWithEtag(
     }
   }
 
+  checkCandyFilter(response.data, filtered)
   return {
     notModified: false,
     etag: etagHeader,

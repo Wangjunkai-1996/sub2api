@@ -1394,9 +1394,34 @@ export interface GrokModelDiagnostics {
   mappings: GrokModelDiagnosticItem[]
 }
 
+export type CandyStatus = 'normal' | 'suspect' | 'degraded' | 'recovering' | 'unknown'
+export interface CandyState {
+  status: CandyStatus
+  passed: number
+  wrong: number
+  failures: number
+  last_at: number
+  valid_at: number
+  next_at: number
+  since: number
+  model?: string
+  exit?: string
+  exit_name?: string
+  idle?: boolean
+  protection?: 'isolate' | 'demote'
+  protected_at?: number
+  recovery_target: number
+}
 export interface CandyCheck {
+  preview?: string
+  duration_ms?: number
+  exit?: string
+  exit_name?: string
+  state?: CandyStatus
+  previous?: CandyStatus
+  manual?: boolean
   at: number
-  status: 'passed' | 'calculation' | 'format' | 'failed' | 'skipped'
+  status: 'passed' | 'calculation' | 'format' | 'failed' | 'skipped' | 'released'
   reason?: string
   http_status?: number
   model?: string
@@ -1405,6 +1430,7 @@ export interface CandyCheck {
 
 export interface Account {
   candy_checks?: CandyCheck[]
+  candy_state?: CandyState
   id: number
   name: string
   notes?: string | null

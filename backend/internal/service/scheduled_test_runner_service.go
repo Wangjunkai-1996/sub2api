@@ -84,12 +84,7 @@ func (s *ScheduledTestRunnerService) Start() {
 			logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] not started (invalid schedule): %v", err)
 			return
 		}
-		if _, err := c.AddFunc("2-59/3 * * * *", func() { s.accountTestSvc.reserveCandyRound(time.Now()) }); err != nil {
-			logger.LegacyPrintf("service.scheduled_test_runner", "cannot reserve candy rounds: %v", err)
-		}
-		if _, err := c.AddFunc("*/3 * * * *", func() { s.accountTestSvc.runCandyChecks(time.Now()) }); err != nil {
-			logger.LegacyPrintf("service.scheduled_test_runner", "cannot schedule candy checks: %v", err)
-		}
+		c.Schedule(cron.Every(10*time.Second), cron.FuncJob(func() { s.accountTestSvc.tickCandy(time.Now()) }))
 		s.cron = c
 		s.cron.Start()
 		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] started (tick=every minute)")

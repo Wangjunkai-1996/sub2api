@@ -2805,10 +2805,50 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImages(
 	return selection, decision, err
 }
 
-// selectAccountWithScheduler performs the final cross-instance Cyber cooldown
+// Apply group-specific candy exclusions before either scheduler sees a
+// candidate. The second pass is only for reserve-capacity mode.
+func (s *OpenAIGatewayService) selectAccountWithScheduler(
+	ctx context.Context,
+	groupID *int64,
+	previousResponseID string,
+	sessionHash string,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	requiredTransport OpenAIUpstreamTransport,
+	requiredCapability OpenAIEndpointCapability,
+	requiredImageCapability OpenAIImagesCapability,
+	requireCompact bool,
+	platform string,
+	previousResponseCanMove bool,
+	useUpstreamTokenCost bool,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	blocked, demote := s.candyExclusions(ctx, groupID, requestedModel, platform, previousResponseID, previousResponseCanMove, requiredCapability, requiredImageCapability)
+	if len(blocked) > 0 {
+		filtered := make(map[int64]struct{}, len(excludedIDs)+len(blocked))
+		for id := range excludedIDs {
+			filtered[id] = struct{}{}
+		}
+		for id := range blocked {
+			filtered[id] = struct{}{}
+		}
+		selected, decision, err := s.selectWithoutCandy(ctx, groupID, previousResponseID, sessionHash, requestedModel, filtered, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+		// Never bypass a hard continuation, auth, or routing error. Only retry
+		// capacity failures; keep all exclusions supplied by the caller.
+		waiting := selected != nil && !selected.Acquired && selected.WaitPlan != nil
+		if !demote || (!waiting && !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts)) {
+			return selected, decision, err
+		}
+		if selected != nil && selected.ReleaseFunc != nil {
+			selected.ReleaseFunc()
+		}
+	}
+	return s.selectWithoutCandy(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+}
+
+// selectWithoutCandy performs the final cross-instance Cyber cooldown
 // admission after either scheduler returns. A blocked account is released and
 // excluded before retrying; Redis state failures stop selection.
-func (s *OpenAIGatewayService) selectAccountWithScheduler(
+func (s *OpenAIGatewayService) selectWithoutCandy(
 	ctx context.Context,
 	groupID *int64,
 	previousResponseID string,

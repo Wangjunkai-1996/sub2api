@@ -11,6 +11,11 @@
     <Select :model-value="filters.platform" class="min-w-0 sm:w-40" :options="pOpts" @update:model-value="updatePlatform" @change="$emit('change')" />
     <Select :model-value="filters.type" class="min-w-0 sm:w-40" :options="tOpts" @update:model-value="updateType" @change="$emit('change')" />
     <Select :model-value="filters.status" class="min-w-0 sm:w-40" :options="sOpts" @update:model-value="updateStatus" @change="$emit('change')" />
+    <Select v-if="!filters.platform || filters.platform === 'openai'" :model-value="filters.candy_status" class="min-w-0 sm:w-40"
+      :options="candyOptions" @update:model-value="value => emit('update:filters', { ...filters, candy_status: value })" @change="$emit('change')" />
+    <button v-if="filters.candy_exit" class="btn btn-secondary" type="button" @click="clearExit">
+      {{ filters.candy_exit }} · {{ t('admin.accounts.candy.clear') }}
+    </button>
     <Select :model-value="filters.privacy_mode" class="min-w-0 sm:w-48" :options="privacyOpts" @update:model-value="updatePrivacyMode" @change="$emit('change')" />
     <Select :model-value="filters.group" class="col-span-2 min-w-0 sm:w-40" :options="gOpts" @update:model-value="updateGroup" @change="$emit('change')" />
   </div>
@@ -22,7 +27,21 @@ import type { AdminGroup } from '@/types'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 const props = defineProps<{ searchQuery: string; filters: Record<string, any>; groups?: AdminGroup[] }>()
 const emit = defineEmits(['update:searchQuery', 'update:filters', 'change']); const { t } = useI18n()
-const updatePlatform = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, platform: value }) }
+const candyOptions = computed(() => [
+  { value: '', label: t('admin.accounts.candy.all') },
+  ...['normal', 'suspect', 'degraded', 'recovering', 'error', 'unknown', 'isolate', 'demote'].map(value => ({
+    value, label: t('admin.accounts.candy.' + value)
+  }))
+])
+const clearCandyExit = { candy_exit: '', candy_model: '', candy_hours: undefined }
+function clearExit() {
+  emit('update:filters', { ...props.filters, ...clearCandyExit })
+  emit('change')
+}
+const updatePlatform = (value: string | number | boolean | null) => {
+  const clear = value && value !== 'openai' ? { candy_status: '', ...clearCandyExit } : {}
+  emit('update:filters', { ...props.filters, platform: value, ...clear })
+}
 const updateType = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, type: value }) }
 const updateStatus = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, status: value }) }
 const updatePrivacyMode = (value: string | number | boolean | null) => { emit('update:filters', { ...props.filters, privacy_mode: value }) }

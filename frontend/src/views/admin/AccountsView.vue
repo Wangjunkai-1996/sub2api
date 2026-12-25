@@ -17,6 +17,9 @@
             @create="openCreate"
           >
             <template #after>
+              <button class="btn btn-secondary" type="button" @click="showCandyStats = true">
+                {{ t('admin.accounts.candy.stats') }}
+              </button>
               <!-- Auto Refresh Dropdown -->
               <div class="relative" ref="autoRefreshDropdownRef">
                 <button
@@ -263,9 +266,11 @@
                 {{ accountDisplayEmail(row) }}
               </span>
               <AccountCandyHistory
-                v-if="row.candy_checks"
+                v-if="row.candy_checks || row.candy_state"
                 :key="row.id"
-                :checks="row.candy_checks"
+                :checks="row.candy_checks ?? []"
+                :state="row.candy_state"
+                @open="candyAccount = { id: row.id, name: row.name }"
                 :name="row.name"
               />
             </div>
@@ -502,6 +507,8 @@
       </template>
       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
     </TablePageLayout>
+    <CandyDetailDialog v-if="candyAccount" v-bind="candyAccount" @changed="load()" @close="candyAccount = null" />
+    <CandyStatsDialog v-if="showCandyStats" @filter="filterCandyExit" @close="showCandyStats = false" />
     <CreateAccountModal
       :show="showCreate"
       :proxies="proxyOptions"
@@ -597,6 +604,8 @@ import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
+import CandyDetailDialog from '@/components/admin/account/CandyDetailDialog.vue'
+import CandyStatsDialog from '@/components/admin/account/CandyStatsDialog.vue'
 import AccountCandyHistory from '@/components/admin/account/AccountCandyHistory.vue'
 import AccountStatsModal from '@/components/admin/account/AccountStatsModal.vue'
 import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.vue'
@@ -692,6 +701,8 @@ const selTypes = computed<AccountType[]>(() => {
   )
   return [...types]
 })
+const showCandyStats = ref(false)
+const candyAccount = ref<{ id: number; name: string } | null>(null)
 const showCreate = ref(false)
 const showEdit = ref(false)
 const showSync = ref(false)
@@ -1274,6 +1285,7 @@ const {
   fetchFn: adminAPI.accounts.list,
   initialParams: {
     ...loadInitialAccountFilterValues(),
+    candy_status: '', candy_exit: '', candy_model: '', candy_hours: undefined,
     type: '',
     privacy_mode: '',
     group: '',
@@ -1437,7 +1449,7 @@ const applyUpstreamBillingRateSnapshots = async (
 }
 
 const refreshUpstreamBillingRates = async (force = false) => {
-  if (upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
+  if (candyFiltered.value || upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
   if (!force && (
     probingUpstreamBilling.size > 0 ||
     isAnyModalOpen.value ||
@@ -1501,6 +1513,15 @@ const debouncedReload = () => {
   baseDebouncedReload()
 }
 
+function filterCandyExit(exit: string, hours: number, model: string) {
+  Object.assign(params, {
+    platform: 'openai', type: '', group: '', status: '', privacy_mode: '', search: '',
+    candy_status: '', candy_exit: exit, candy_hours: hours, candy_model: model
+  })
+  showCandyStats.value = false
+  debouncedReload()
+}
+
 const handlePageChange = (page: number) => {
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
@@ -1561,6 +1582,7 @@ watch(accounts, (rows) => {
 
 const isAnyModalOpen = computed(() => {
   return (
+    showCandyStats.value || !!candyAccount.value ||
     showCreate.value ||
     showEdit.value ||
     showSync.value ||
@@ -1594,6 +1616,7 @@ const egressCapacityBreakdownKey = (account: Account) => (
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
+    JSON.stringify(current.candy_state) !== JSON.stringify(next.candy_state) ||
     current.candy_checks?.[current.candy_checks.length - 1]?.at !== next.candy_checks?.[next.candy_checks.length - 1]?.at ||
     current.candy_checks?.length !== next.candy_checks?.length ||
     current.current_concurrency !== next.current_concurrency ||
@@ -2323,6 +2346,7 @@ const handleBulkToggleSchedulable = async (schedulable: boolean) => {
     appStore.showError(t('common.error'))
   }
 }
+const candyFiltered = computed(() => !!(params.candy_status || params.candy_exit))
 const buildBulkEditFilterSnapshot = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const sortOrder: AccountSortOrder = rawParams.sort_order === 'desc' ? 'desc' : 'asc'
@@ -2334,7 +2358,11 @@ const buildBulkEditFilterSnapshot = () => {
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
     sort_by: typeof rawParams.sort_by === 'string' ? rawParams.sort_by : '',
-    sort_order: sortOrder
+    sort_order: sortOrder,
+    ...(candyFiltered.value ? {
+      candy_status: params.candy_status, candy_exit: params.candy_exit,
+      candy_hours: params.candy_hours, candy_model: params.candy_model
+    } : {})
   }
 }
 
@@ -2382,6 +2410,14 @@ const openBulkEditSelected = async () => {
 }
 
 const openBulkEditFiltered = async () => {
+  // The bulk mutation API only understands persisted account fields.
+  // Freeze the runtime selection to explicit IDs before opening the editor.
+  if (candyFiltered.value) {
+    clearSelection()
+    await handleSelectAllResults()
+    if (selIds.value.length) await openBulkEditSelected()
+    return
+  }
   const filters = buildBulkEditFilterSnapshot()
   const [preview] = await Promise.all([
     adminAPI.accounts.list(1, 100, filters),
@@ -2462,6 +2498,7 @@ const accountMatchesCurrentFilters = (account: Account) => {
 }
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...updatedAccount,
+  candy_state: updatedAccount.candy_state ?? oldAccount.candy_state,
   candy_checks: updatedAccount.candy_checks ?? oldAccount.candy_checks,
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
   openai_concurrency: updatedAccount.openai_concurrency ?? oldAccount.openai_concurrency,
@@ -2578,9 +2615,14 @@ const handleExportData = async () => {
   if (exportingData.value) return
   exportingData.value = true
   try {
+    const runtimeFilter = candyFiltered.value
+    const ids = !selIds.value.length && runtimeFilter
+      ? await fetchAllAccountIds((page, size, filters) => adminAPI.accounts.list(page, size, filters), buildBulkEditFilterSnapshot())
+      : [...selIds.value]
+    if (!ids.length && runtimeFilter) throw new Error(t('admin.accounts.candy.empty'))
     const dataPayload = await accountExportStepUp.run(() => adminAPI.accounts.exportData(
-      selIds.value.length > 0
-        ? { ids: selIds.value, includeProxies: includeProxyOnExport.value }
+      ids.length > 0
+        ? { ids, includeProxies: includeProxyOnExport.value }
         : {
             includeProxies: includeProxyOnExport.value,
             filters: buildAccountQueryFilters()

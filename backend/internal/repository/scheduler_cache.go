@@ -988,6 +988,7 @@ func (c *schedulerCache) SetAccount(ctx context.Context, account *service.Accoun
 	if len(accountIDs) == 0 {
 		return c.DeleteAccount(ctx, account.ID)
 	}
+	service.ScheduleNewCandy(ctx, c.rdb, account)
 	return nil
 }
 
@@ -1058,6 +1059,9 @@ func (c *schedulerCache) UpdateLastUsed(ctx context.Context, updates map[int64]t
 	_, err := pipe.Exec(ctx)
 	// 写入结束（含部分失败）后才推进本进程的代际：此后发起的 last_used 读取都排在写入之后。
 	c.lastUsedGeneration.Add(1)
+	if err == nil {
+		service.WakeIdleCandy(ctx, c.rdb, updates)
+	}
 	return err
 }
 

@@ -3,21 +3,16 @@ package service
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/tidwall/gjson"
 )
 
@@ -36,12 +31,28 @@ var candyInteger = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
 // CandyCheck contains only the final assistant answer, never upstream diagnostics.
 type CandyCheck struct {
+	Preview    string `json:"preview,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
+	Exit       string `json:"exit,omitempty"`
+	ExitName   string `json:"exit_name,omitempty"`
+	State      string `json:"state,omitempty"`
+	Previous   string `json:"previous,omitempty"`
+	Manual     bool   `json:"manual,omitempty"`
 	At         int64  `json:"at"`
 	Status     string `json:"status"`
 	Reason     string `json:"reason,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
 	Model      string `json:"model,omitempty"`
 	Answer     string `json:"answer,omitempty"`
+}
+
+// Keep list payloads bounded. Full answers are fetched only in the detail view.
+func (c CandyCheck) summary() CandyCheck {
+	text := strings.TrimSpace(c.Answer)
+	if runes := []rune(text); len(runes) > 24 {
+		text = string(runes[:24]) + "…"
+	}
+	return CandyCheck{At: c.At, Status: c.Status, Model: c.Model, DurationMS: c.DurationMS, Preview: text}
 }
 
 func (check *CandyCheck) readResponse(body io.Reader) {
@@ -149,26 +160,6 @@ func (check *CandyCheck) readChat(body io.Reader) {
 	}
 }
 
-// The previous release uses SETNX with value 1. Reserve its key ahead of
-// the tick so rollback replicas cannot steal a round. Any current replica
-// can consume the reservation, even if the reserving process exited.
-func (s *AccountTestService) reserveCandyRound(now time.Time) {
-	if s == nil || s.candyRedis == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := s.candyRedis.SetNX(ctx, fmt.Sprintf("account:candy:round:%d", now.Unix()/180+1), "reserved", 90*time.Second).Err(); err != nil {
-		logger.LegacyPrintf("service.account_candy", "reserve round failed: %v", err)
-	}
-}
-
-var claimCandyRound = redis.NewScript(`
-local v=redis.call('GET',KEYS[1])
-if v and v~='reserved' then return 0 end
-redis.call('SET',KEYS[1],'running','EX',360)
-return 1`)
-
 func candySkipReason(a *Account) string {
 	switch {
 	case !a.IsActive():
@@ -189,138 +180,16 @@ func candySkipReason(a *Account) string {
 	return ""
 }
 
-// The scheduler runs every three minutes. Six rounds is the longest
-// interval below twenty minutes, leaving room for the two-minute spread.
-func candyFrequencyReason(a *Account, history []CandyCheck, now time.Time) string {
-	if len(history) == 0 {
-		return ""
-	}
-	lastUse := a.CreatedAt
-	if a.LastUsedAt != nil {
-		lastUse = *a.LastUsedAt
-	}
-	if !lastUse.IsZero() && now.Sub(lastUse) >= time.Hour {
-		return "idle"
-	}
-	var streak string
-	var lastRound int64
-	count := 0
-	for i := len(history) - 1; i >= 0; i-- {
-		c := history[i]
-		if c.Status == "skipped" {
-			if c.Reason == "frequency" {
-				continue
-			}
-			break // Resume promptly after idle, limits or unavailable capacity.
-		}
-		status := c.Status
-		if status == "format" {
-			status = "calculation"
-		}
-		if count == 0 {
-			streak, lastRound = status, c.At/180
-		} else if status != streak {
-			break
-		}
-		count++
-	}
-	if count < 3 {
-		return ""
-	}
-	// Any stable three-result streak, including wrong answers, uses the
-	// same adaptive interval as successful answers. Six rounds reach 18 minutes.
-	rounds := int64(5)
-	if count >= 6 {
-		rounds = 6
-	}
-	if now.Unix()/180-lastRound < rounds {
-		return "frequency"
-	}
-	return ""
-}
-
-func (s *AccountTestService) runCandyChecks(now time.Time) {
-	if s == nil || s.candyRedis == nil || s.openaiGatewayService == nil || s.openaiGatewayService.concurrencyService == nil {
-		return
-	}
-	ctx, cancel := context.WithDeadline(context.Background(), now.Truncate(3*time.Minute).Add(175*time.Second))
-	defer cancel()
-	// Keep the round claim until expiry so a later replica cannot repeat a fast round.
-	key := fmt.Sprintf("account:candy:round:%d", now.Unix()/180)
-	won, err := claimCandyRound.Run(ctx, s.candyRedis, []string{key}).Int()
-	if err != nil {
-		logger.LegacyPrintf("service.account_candy", "round claim failed: %v", err)
-	}
-	if won != 1 {
-		return
-	}
-	accounts, err := s.accountRepo.ListAllWithFilters(ctx, PlatformOpenAI, "", "", "", 0, "")
-	if err != nil {
-		logger.LegacyPrintf("service.account_candy", "cannot list accounts: %v", err)
-		return
-	}
-	var active []Account
-	for i := range accounts {
-		a := &accounts[i]
-		if !supportsOpenAITextProbe(a, candyModel) {
-			continue
-		}
-		if reason := candySkipReason(a); reason != "" {
-			s.saveCandy(ctx, a.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: reason})
-		} else {
-			active = append(active, *a)
-		}
-	}
-	history := s.CandyHistory(ctx, active)
-	var targets []*Account
-	for i := range active {
-		a := &active[i]
-		if reason := candyFrequencyReason(a, history[a.ID], now); reason != "" {
-			s.saveCandy(ctx, a.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: reason})
-			continue
-		}
-		targets = append(targets, a)
-	}
-	if len(targets) == 0 {
-		return
-	}
-	// Keep start times stable across rounds and reserve the last minute for responses.
-	sort.Slice(targets, func(i, j int) bool { return targets[i].ID < targets[j].ID })
-	interval := 2 * time.Minute / time.Duration(len(targets))
-	slots := make(chan struct{}, 30)
-	var workers sync.WaitGroup
-	defer workers.Wait()
-	for i, candidate := range targets {
-		if ctx.Err() != nil {
-			s.saveCandy(ctx, candidate.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: "budget"})
-			continue
-		}
-		if i > 0 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Until(now.Add(time.Duration(i) * interval))):
-			}
-		}
-		select {
-		case <-ctx.Done():
-			s.saveCandy(ctx, candidate.ID, CandyCheck{At: now.Unix(), Status: "skipped", Reason: "budget"})
-			continue
-		case slots <- struct{}{}:
-		}
-		workers.Go(func() {
-			defer func() { <-slots }()
-			s.checkCandy(ctx, candidate)
-		})
-	}
-}
-
 func candyHistoryKey(id int64) string {
 	return fmt.Sprintf("account:candy:history:%d", id)
 }
 
-func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account) {
-	result := CandyCheck{At: time.Now().Unix(), Status: "skipped"}
-	defer func() { s.saveCandy(ctx, candidate.ID, result) }()
+func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account) CandyCheck {
+	start := time.Now()
+	result := CandyCheck{At: start.Unix(), Status: "skipped"}
+	if result.Reason = candySkipReason(candidate); result.Reason != "" {
+		return result
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
 	// Use the normal concurrency and egress limits, without claiming a 429 recovery probe.
@@ -328,7 +197,7 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 	concurrency := gateway.concurrencyService
 	if concurrency.OpenAI429Statuses(probeCtx, []Account{*candidate})[candidate.ID] != nil {
 		result.Reason = "recovery"
-		return
+		return result
 	}
 	// A background probe has no user session to select a pool route.
 	// Pin it to the primary binding instead of rotating to a spare exit.
@@ -342,7 +211,7 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 		}
 		if bindingID == "" {
 			result.Reason = "egress"
-			return
+			return result
 		}
 	}
 	slot, err := acquireAccountSlotForSelectionWithBinding(probeCtx, concurrency, s.settingService, candidate, bindingID)
@@ -351,26 +220,26 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 		if err != nil && !errors.Is(err, ErrAccountEgressCapacityFull) {
 			result.Reason = "egress"
 		}
-		return
+		return result
 	}
 	defer slot.ReleaseFunc()
 	// Recheck before sending: credentials or scheduling may change during the round.
 	account, err := s.accountRepo.GetByID(probeCtx, candidate.ID)
 	if err != nil || account == nil || !supportsOpenAITextProbe(account, candyModel) {
 		result.Reason = "changed"
-		return
+		return result
 	}
 	if result.Reason = candySkipReason(account); result.Reason != "" {
-		return
+		return result
 	}
 	account, err = PreserveSelectedAccountEgress(account, slot.Account)
 	if err != nil || account.ProxyFallbackOriginID != nil || gateway.isOpenAIProxyStreamQuarantined(probeCtx, account) {
 		result.Reason = "egress"
-		return
+		return result
 	}
 	if id, proxy := account.ProxyID, account.Proxy; id != nil && (proxy == nil || proxy.ID != *id || !proxy.IsActive() || proxy.IsExpired(time.Now())) {
 		result.Reason = "egress"
-		return
+		return result
 	}
 	probeCtx = ContextWithSelectedAccountEgress(probeCtx, account)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -378,6 +247,7 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 	c.Set(accountTestBackgroundKey, true)
 	initAccountTestLogger(c, account.ID, candyModel, AccountTestModeDefault)
 	bindAccountTestPlatform(c, account)
+	result.Exit, result.ExitName = candyExit(account)
 	result.Status = "failed"
 	result.Reason = "invalid"
 	if err := s.runOpenAIAccountTest(c, account, candyModel, candyPrompt, AccountTestModeDefault, &result); err != nil {
@@ -388,63 +258,21 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 	} else if probeCtx.Err() != nil {
 		result.Reason = "timeout"
 	}
+	result.DurationMS = time.Since(start).Milliseconds()
+	return result
 }
 
-func (s *AccountTestService) saveCandy(parent context.Context, id int64, result CandyCheck) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
-	defer cancel()
-	key := candyHistoryKey(id)
-	data, err := json.Marshal(result)
-	if err != nil {
-		return
-	}
-	_, err = s.candyRedis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.RPush(ctx, key, data)
-		pipe.LTrim(ctx, key, -candyHistoryLimit, -1)
-		pipe.Expire(ctx, key, 7*24*time.Hour)
-		return nil
-	})
-	if err != nil {
-		logger.LegacyPrintf("service.account_candy", "account=%d history write failed: %v", id, err)
-	}
-}
-
-// CandyHistory fetches one page in a single pipeline, oldest first.
-// Only wrong answers need their text and model in the list response.
-func (s *AccountTestService) CandyHistory(ctx context.Context, accounts []Account) map[int64][]CandyCheck {
-	if s == nil || s.candyRedis == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	pipe := s.candyRedis.Pipeline()
-	reads := make(map[int64]*redis.StringSliceCmd)
-	for i := range accounts {
-		a := &accounts[i]
-		if supportsOpenAITextProbe(a, candyModel) {
-			reads[a.ID] = pipe.LRange(ctx, candyHistoryKey(a.ID), -candyHistoryLimit, -1)
-		}
-	}
-	if len(reads) == 0 {
-		return nil
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		return nil
-	}
-	history := make(map[int64][]CandyCheck, len(reads))
-	for id, cmd := range reads {
-		history[id] = make([]CandyCheck, 0, len(cmd.Val()))
-		for _, data := range cmd.Val() {
-			var check CandyCheck
-			if json.Unmarshal([]byte(data), &check) != nil {
-				continue
+func candyExit(a *Account) (string, string) {
+	if e := a.SelectedEgress; e != nil && e.RouteID > 0 {
+		for _, b := range a.EgressBindings {
+			if b.RouteID == e.RouteID && b.Route != nil && b.Route.Proxy != nil {
+				return fmt.Sprintf("route:%d", e.RouteID), b.Route.Proxy.Name
 			}
-			if check.Status == "passed" || check.Status == "failed" {
-				check.Answer = ""
-				check.Model = ""
-			}
-			history[id] = append(history[id], check)
 		}
+		return fmt.Sprintf("route:%d", e.RouteID), ""
 	}
-	return history
+	if a.ProxyID != nil && a.Proxy != nil {
+		return fmt.Sprintf("proxy:%d", *a.ProxyID), a.Proxy.Name
+	}
+	return "direct", ""
 }

@@ -254,6 +254,7 @@ type AccountWithConcurrency struct {
 	*dto.Account
 	simpleMode         bool                            `json:"-"`
 	CurrentConcurrency int                             `json:"current_concurrency"`
+	CandyState         *service.CandyState             `json:"candy_state,omitempty"`
 	CandyChecks        []service.CandyCheck            `json:"candy_checks,omitzero"`
 	OpenAI429          *service.OpenAI429Status        `json:"openai_429,omitempty"`
 	OpenAIConcurrency  *service.OpenAIConcurrencyStats `json:"openai_concurrency,omitempty"`
@@ -271,6 +272,7 @@ type AccountWithConcurrency struct {
 type AccountListItemWithConcurrency struct {
 	*dto.AccountListItem
 	CurrentConcurrency int                             `json:"current_concurrency"`
+	CandyState         *service.CandyState             `json:"candy_state,omitempty"`
 	CandyChecks        []service.CandyCheck            `json:"candy_checks,omitzero"`
 	OpenAI429          *service.OpenAI429Status        `json:"openai_429,omitempty"`
 	OpenAIConcurrency  *service.OpenAIConcurrencyStats `json:"openai_concurrency,omitempty"`
@@ -744,7 +746,12 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	accounts, total, err := h.adminService.ListAccounts(c.Request.Context(), page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
+	listCtx, err := h.accountTestService.CandyFilter(c.Request.Context(), c.Query("candy_status"), c.Query("candy_exit"), c.Query("candy_model"), candyHours(c), groupID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	accounts, total, err := h.adminService.ListAccounts(listCtx, page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -871,7 +878,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		_ = g.Wait()
 	}
 
-	candyChecks := h.accountTestService.CandyHistory(c.Request.Context(), accounts)
+	candyChecks, candyStates := h.accountTestService.CandyList(c.Request.Context(), accounts, groupID)
 
 	// Build response with concurrency info
 	result := make([]AccountWithConcurrency, len(accounts))
@@ -889,6 +896,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			simpleMode:         h.isSimpleMode(),
 			CurrentConcurrency: concurrencyCounts[acc.ID],
 			CandyChecks:        candyChecks[acc.ID],
+			CandyState:         candyStates[acc.ID],
 			OpenAI429:          openAI429[acc.ID],
 			OpenAIConcurrency:  stats[acc.ID],
 			SchedulerScore:     schedulerScores[acc.ID],
@@ -934,6 +942,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 				AccountListItem:    dto.AccountListItemFromAccount(item.Account),
 				CurrentConcurrency: item.CurrentConcurrency,
 				CandyChecks:        item.CandyChecks,
+				CandyState:         item.CandyState,
 				OpenAI429:          item.OpenAI429,
 				OpenAIConcurrency:  item.OpenAIConcurrency,
 				SchedulerScore:     item.SchedulerScore,

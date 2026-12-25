@@ -409,12 +409,12 @@ describe('admin AccountsView lite account list', () => {
     listAccounts.mockResolvedValue({ items: [row], total: 1, page: 1, page_size: 20, pages: 1 })
     const wrapper = mountView()
     await flushPromises()
-    expect(wrapper.find('[role="group"] button').exists()).toBe(false)
+    expect(wrapper.get('[role="group"]').element.lastElementChild?.className).toContain("bg-emerald")
     const next = { ...row, candy_checks: [...checks.slice(1), { at: 10980, status: 'calculation', answer: '29' }] }
     listWithEtag.mockResolvedValue({ notModified: false, etag: 'candy', data: { items: [next], total: 1, pages: 1 } })
     await vi.advanceTimersByTimeAsync(6000)
     await flushPromises()
-    expect(wrapper.get('[role="group"]').element.lastElementChild?.tagName).toBe('BUTTON')
+    expect(wrapper.get('[role="group"]').element.lastElementChild?.className).toContain("bg-red")
     wrapper.unmount()
   })
 
