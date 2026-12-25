@@ -111,6 +111,30 @@ func (s *AccountTestService) ownsCandyRound(ctx context.Context, now time.Time) 
 	return owned == 1, err
 }
 
+// Legacy candy workers claim a round with an owner value. A v2 round is
+// already protected by the per-account lease in claimCandy and must not block
+// an explicit manual check.
+func (s *AccountTestService) legacyCandyRoundActive(ctx context.Context, now time.Time) (bool, error) {
+	round := now.Unix() / 180
+	keys := []string{candyKey("round", round)}
+	if now.Unix()%180 >= 110 {
+		keys = append(keys, candyKey("round", round+1))
+	}
+	for _, key := range keys {
+		value, err := s.candyRedis.Get(ctx, key).Result()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if value != "" && value != "v2" && value != "reserved" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *AccountTestService) CandyAction(ctx context.Context, id int64, op string) error {
 	if s == nil || s.candyRedis == nil || (op != "manual" && op != "release") {
 		return errCandyUnavailable
@@ -120,11 +144,11 @@ func (s *AccountTestService) CandyAction(ctx context.Context, id int64, op strin
 		return err
 	}
 	if op == "manual" {
-		owned, err := s.ownsCandyRound(ctx, time.Now())
+		legacyActive, err := s.legacyCandyRoundActive(ctx, time.Now())
 		if err != nil {
 			return err
 		}
-		if !owned {
+		if legacyActive {
 			return errCandyBusy
 		}
 	}
@@ -180,7 +204,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 	case s.openaiGatewayService == nil || s.openaiGatewayService.concurrencyService == nil:
 		return errCandyUnavailable
 	default:
-		c = s.checkCandy(ctx, a)
+		c = s.checkCandy(ctx, a, op == "manual")
 	}
 	c.Manual = op != "auto"
 	persist, stop := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)

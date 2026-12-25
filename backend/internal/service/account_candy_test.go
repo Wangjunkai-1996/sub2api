@@ -45,6 +45,25 @@ type candyRepo struct {
 	accounts []Account
 }
 
+type candyManualRecoveryCache struct {
+	stubConcurrencyCacheForTest
+	accepted int
+	statuses map[int64]*OpenAI429Status
+}
+
+func (c *candyManualRecoveryCache) AcquireOpenAI429Attempt(context.Context, int64, string, string, time.Duration) (OpenAI429Admission, error) {
+	return OpenAI429Admission{Allowed: true, Generation: "probe", Probe: true}, nil
+}
+
+func (c *candyManualRecoveryCache) AcceptOpenAI429Attempt(context.Context, int64, string, string, string, string) (bool, error) {
+	c.accepted++
+	return true, nil
+}
+
+func (c *candyManualRecoveryCache) GetOpenAI429RecoveryBatch(context.Context, []int64) (map[int64]*OpenAI429Status, error) {
+	return c.statuses, nil
+}
+
 func (r *candyRepo) ListAllWithFilters(_ context.Context, platform, typ, status, search string, group int64, privacy string) ([]Account, error) {
 	if platform != PlatformOpenAI {
 		return nil, fmt.Errorf("unexpected platform %s", platform)
@@ -127,11 +146,34 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	require.Equal(t, "proxy:13", d.Valid[59].Exit)
 	require.Equal(t, []int64{5, 5, 5}, cache.releasedAccountIDs)
 	cache.acquireResult = false
-	require.Equal(t, "busy", svc.checkCandy(ctx, &account).Reason)
+	require.Equal(t, "busy", svc.checkCandy(ctx, &account, false).Reason)
 	cache.acquireResult = true
 	account.Schedulable = false
-	require.Equal(t, "paused", svc.checkCandy(ctx, &account).Reason)
+	require.Equal(t, "paused", svc.checkCandy(ctx, &account, false).Reason)
 	require.Len(t, upstream.requests, 3)
+}
+
+func TestManualCandyCheckClaimsRecoveryProbe(t *testing.T) {
+	db := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: db.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	account := Account{ID: 55, Concurrency: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "fake"}}
+	repo := &candyRepo{accounts: []Account{account}}
+	repo.accountsByID = map[int64]*Account{account.ID: &account}
+	cache := &candyManualRecoveryCache{stubConcurrencyCacheForTest: stubConcurrencyCacheForTest{acquireResult: true}}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"21"}]}]}}`)}}
+	svc := &AccountTestService{
+		accountRepo: repo, candyRedis: client, httpUpstream: upstream,
+		openaiGatewayService: &OpenAIGatewayService{concurrencyService: NewConcurrencyService(cache)},
+	}
+
+	cache.statuses = map[int64]*OpenAI429Status{account.ID: {Phase: "pending"}}
+	check := svc.checkCandy(t.Context(), &account, false)
+	require.Equal(t, "recovery", check.Reason)
+	cache.statuses = nil
+	check = svc.checkCandy(t.Context(), &account, true)
+	require.Equal(t, "passed", check.Status)
+	require.Equal(t, 1, cache.accepted)
 }
 
 func TestCandyChatCompletions(t *testing.T) {
@@ -152,7 +194,7 @@ func TestCandyChatCompletions(t *testing.T) {
 	svc := &AccountTestService{cfg: &config.Config{}, candyRedis: client, httpUpstream: up, accountRepo: repo, openaiGatewayService: &OpenAIGatewayService{concurrencyService: NewConcurrencyService(&stubConcurrencyCacheForTest{acquireResult: true})}}
 	var checks []CandyCheck
 	for range 5 {
-		checks = append(checks, svc.checkCandy(ctx, &a))
+		checks = append(checks, svc.checkCandy(ctx, &a, false))
 	}
 	require.Len(t, up.requests, 5)
 	require.Equal(t, "http://key.example:8081", up.proxyURLs[0])
@@ -187,16 +229,16 @@ func TestCandyOriginalEgress(t *testing.T) {
 			repo.accountsByID = map[int64]*Account{a.ID: &a}
 			up := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(401, "")}}
 			svc := &AccountTestService{cfg: &config.Config{}, accountRepo: repo, candyRedis: client, httpUpstream: up, openaiGatewayService: &OpenAIGatewayService{concurrencyService: NewConcurrencyService(&stubConcurrencyCacheForTest{acquireResult: true})}}
-			require.Equal(t, "http", svc.checkCandy(t.Context(), &a).Reason)
+			require.Equal(t, "http", svc.checkCandy(t.Context(), &a, false).Reason)
 			require.Equal(t, []string{""}, up.proxyURLs)
 			id := int64(33)
 			a.ProxyFallbackOriginID = &id
-			require.Equal(t, "egress", svc.checkCandy(t.Context(), &a).Reason)
+			require.Equal(t, "egress", svc.checkCandy(t.Context(), &a, false).Reason)
 			a.ProxyFallbackOriginID = nil
 			a.ProxyID = &id
 			for _, proxy := range []*Proxy{nil, {ID: id, Status: StatusError}, {ID: id, Status: StatusActive, ExpiresAt: &expired}, {ID: 34, Status: StatusActive}} {
 				a.Proxy = proxy
-				require.Equal(t, "egress", svc.checkCandy(t.Context(), &a).Reason)
+				require.Equal(t, "egress", svc.checkCandy(t.Context(), &a, false).Reason)
 			}
 			require.Len(t, up.requests, 1)
 		})

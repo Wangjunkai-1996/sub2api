@@ -92,6 +92,8 @@ func TestCandySettingsAndQueue(t *testing.T) {
 	require.EqualValues(t, 1, s.candyRedis.ZCard(ctx, candyDue).Val())
 	require.Nil(t, s.openaiGatewayService.candyPolicy.Load())
 	a.Schedulable = false
+	round := time.Now().Unix() / 180
+	require.NoError(t, s.candyRedis.Set(ctx, candyKey("round", round), "v2", time.Minute).Err())
 	require.NoError(t, s.CandyAction(ctx, 1, "manual"))
 	require.ErrorIs(t, s.CandyAction(ctx, 1, "manual"), errCandyBusy)
 	d, err := s.CandyDetail(ctx, 1)

@@ -184,7 +184,7 @@ func candyHistoryKey(id int64) string {
 	return fmt.Sprintf("account:candy:history:%d", id)
 }
 
-func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account) CandyCheck {
+func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account, manual bool) CandyCheck {
 	start := time.Now()
 	result := CandyCheck{At: start.Unix(), Status: "skipped"}
 	if result.Reason = candySkipReason(candidate); result.Reason != "" {
@@ -192,10 +192,13 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
-	// Use the normal concurrency and egress limits, without claiming a 429 recovery probe.
+	// Use the normal concurrency and egress limits. Manual checks may claim the
+	// one shared recovery probe after cooldown, so an explicit check can clear a
+	// stale "waiting for probe" state without allowing parallel probes.
 	gateway := s.openaiGatewayService
 	concurrency := gateway.concurrencyService
-	if concurrency.OpenAI429Statuses(probeCtx, []Account{*candidate})[candidate.ID] != nil {
+	var recoveryAttempt *OpenAI429Attempt
+	if !manual && concurrency.OpenAI429Statuses(probeCtx, []Account{*candidate})[candidate.ID] != nil {
 		result.Reason = "recovery"
 		return result
 	}
@@ -237,6 +240,17 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 		result.Reason = "egress"
 		return result
 	}
+	if manual {
+		recoveryAttempt, _, err = concurrency.BeginOpenAI429Attempt(probeCtx, account.ID, "")
+		if err != nil || recoveryAttempt == nil {
+			result.Reason = "recovery"
+			return result
+		}
+		defer recoveryAttempt.Release()
+	}
+	if recoveryAttempt != nil {
+		account.OpenAI429Attempt = recoveryAttempt
+	}
 	if id, proxy := account.ProxyID, account.Proxy; id != nil && (proxy == nil || proxy.ID != *id || !proxy.IsActive() || proxy.IsExpired(time.Now())) {
 		result.Reason = "egress"
 		return result
@@ -252,6 +266,13 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account)
 	result.Reason = "invalid"
 	if err := s.runOpenAIAccountTest(c, account, candyModel, candyPrompt, AccountTestModeDefault, &result); err != nil {
 		result.Reason = "request"
+	}
+	if recoveryAttempt != nil && recoveryAttempt.Probe() {
+		if result.valid() {
+			_, _ = recoveryAttempt.Accepted(probeCtx)
+		} else if result.HTTPStatus == http.StatusTooManyRequests {
+			_, _ = recoveryAttempt.RateLimited(probeCtx, 0)
+		}
 	}
 	if result.Status != "failed" {
 		result.Reason = ""
