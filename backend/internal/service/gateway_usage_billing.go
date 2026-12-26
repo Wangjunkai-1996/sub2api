@@ -463,6 +463,11 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 		return false, nil
 	}
 
+	finishUsageBilling(ctx, p, deps, result)
+	return true, nil
+}
+
+func finishUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
 	// Apply 可能在按用户合并的结算通道中排队，结算后的缓存同步使用独立的超时。
 	billingCtx, cancel := detachedBillingContext(ctx)
 	defer cancel()
@@ -474,7 +479,6 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	}
 
 	finalizePostUsageBilling(billingCtx, p, deps, result)
-	return true, nil
 }
 
 func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
@@ -510,21 +514,27 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 
 	deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 
-	// Redis is updated before returning so subsequent preflight checks observe the
-	// charge. Without the batch flusher, persist inline with the usage task (in a
-	// worker or its synchronous overflow caller), without spawning detached work.
-	// Synchronous overflow remains backpressure, not a global DB concurrency cap.
-	if !p.IsSubscriptionBill && p.Platform != "" && p.Cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil && deps.billingCacheService != nil {
-		if deps.billingCacheService.HasUserPlatformQuotaLimit(ctx, p.User.ID, p.Platform) {
-			deps.billingCacheService.IncrementUserPlatformQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost)
-			if deps.cfg == nil || !deps.cfg.Database.UserPlatformQuotaFlusherEnabled {
-				persistPostUsagePlatformQuota(ctx, deps.userPlatformQuotaRepo, p.User.ID, p.Platform, p.Cost.ActualCost)
-			}
-		}
+	if !p.IsSubscriptionBill && p.User != nil {
+		updateUsagePlatformQuota(ctx, deps, p.User.ID, p.Platform, p.Cost.ActualCost)
 	}
 
 	if deps.balanceNotifyService != nil {
 		deps.balanceNotifyService.submitUsageNotifications(p, deps, result)
+	}
+}
+
+func updateUsagePlatformQuota(ctx context.Context, deps *billingDeps, userID int64, platform string, cost float64) {
+	// Redis is updated before returning so subsequent preflight checks observe the
+	// charge. Without the batch flusher, persist inline with the usage task (in a
+	// worker or its synchronous overflow caller), without spawning detached work.
+	// Synchronous overflow remains backpressure, not a global DB concurrency cap.
+	if platform != "" && cost > 0 && deps.userPlatformQuotaRepo != nil && deps.billingCacheService != nil {
+		if deps.billingCacheService.HasUserPlatformQuotaLimit(ctx, userID, platform) {
+			deps.billingCacheService.IncrementUserPlatformQuotaUsage(userID, platform, cost)
+			if deps.cfg == nil || !deps.cfg.Database.UserPlatformQuotaFlusherEnabled {
+				persistPostUsagePlatformQuota(ctx, deps.userPlatformQuotaRepo, userID, platform, cost)
+			}
+		}
 	}
 }
 

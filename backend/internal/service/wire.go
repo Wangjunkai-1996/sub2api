@@ -935,14 +935,17 @@ func ProvideConfiguredOpenAIGatewayService(
 	balanceNotifyService *BalanceNotifyService,
 	settingService *SettingService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	keys *APIKeyService,
 ) *OpenAIGatewayService {
-	return NewOpenAIGatewayService(
+	gateway := NewOpenAIGatewayService(
 		accountRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo,
 		userGroupRateRepo, cache, cfg, schedulerSnapshot, concurrencyService,
 		billingService, rateLimitService, billingCacheService, httpUpstream,
 		deferredService, openAITokenProvider, grokTokenProvider, resolver,
 		channelService, balanceNotifyService, settingService, userPlatformQuotaRepo,
 	)
+	gateway.startImageUsageRecovery(keys)
+	return gateway
 }
 
 // ProviderSet is the Wire provider set for all services

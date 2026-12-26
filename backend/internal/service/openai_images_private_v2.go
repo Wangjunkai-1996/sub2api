@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -182,6 +183,22 @@ func (s *OpenAIGatewayService) handlePrivateImageV2JSON(ctx context.Context, res
 	if marshalErr != nil {
 		return 0, marshalErr
 	}
-	c.Data(http.StatusOK, contentType, encoded)
+	if parsed.DeferPrivateJSON {
+		parsed.privateJSON = encoded
+	} else {
+		c.Data(http.StatusOK, contentType, encoded)
+	}
 	return len(output.Data), err
+}
+
+// TakePrivateJSON transfers the already validated response to the handler.
+// Neither the durable intent nor a queued task retains the image.
+func (r *OpenAIImagesRequest) TakePrivateJSON() []byte {
+	body := r.privateJSON
+	r.privateJSON = nil
+	return body
+}
+
+func (s *OpenAIGatewayService) RequireImageUsageIntent(key *APIKey) bool {
+	return s.cfg == nil || s.cfg.RunMode != config.RunModeSimple || simpleModeKeyRateLimitBillingEnabled(s.cfg, key)
 }

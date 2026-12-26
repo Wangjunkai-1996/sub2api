@@ -498,6 +498,9 @@ type OpenAIGatewayService struct {
 	liveAttestation       liveattestation.Provider
 	liveAttestationCipher SecretEncryptor
 
+	imageUsageRepo         ImageUsageRepository
+	stopImageUsageRecovery func()
+
 	openaiWSPoolOnce               sync.Once
 	openaiWSStateStoreOnce         sync.Once
 	openaiSchedulerOnce            sync.Once
@@ -621,6 +624,13 @@ func NewOpenAIGatewayService(
 	}
 	if openAITokenProvider != nil {
 		openAITokenProvider.SetAccountRuntimeBlocker(svc)
+	}
+	// Image settlement owns its transaction (including the usage row).
+	// It must not be merged into a batch of unrelated text charges.
+	if lanes, ok := usageBillingRepo.(*UsageBillingLaneCombiner); ok {
+		svc.imageUsageRepo, _ = lanes.repo.(ImageUsageRepository)
+	} else {
+		svc.imageUsageRepo, _ = usageBillingRepo.(ImageUsageRepository)
 	}
 	svc.logOpenAIWSModeBootstrap()
 	return svc
@@ -763,6 +773,9 @@ func (s *OpenAIGatewayService) billingDeps() *billingDeps {
 func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	if s == nil {
 		return
+	}
+	if s.stopImageUsageRecovery != nil {
+		s.stopImageUsageRecovery()
 	}
 	s.openaiCompatSessionResponses.Close()
 	s.openaiCompatAnthropicDigestSessions.Close()

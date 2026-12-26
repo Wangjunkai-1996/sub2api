@@ -113,6 +113,11 @@ type OpenAIImagesRequest struct {
 	MarkupUpload       *OpenAIImagesUpload
 	Body               []byte
 	bodyHash           string
+
+	// Hand the image to the handler only after parsing. It must persist the charge before delivery.
+	DeferPrivateJSON bool
+	privateJSON      []byte
+
 	// Sticky across account attempts; OAuth/SSE do not supply this protocol's
 	// terminal proof. Never infer a safe replay from this flag.
 	hasUnprovenOutcome bool
@@ -845,6 +850,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		parsed.Endpoint,
 		account.Type,
 	)
+	if webImage && parsed.DeferPrivateJSON && !parsed.EffectiveStream() && !s.imageUsageReady(ctx) {
+		err := &OpenAIImagesUpstreamError{
+			StatusCode: http.StatusServiceUnavailable, ErrorType: "upstream_error",
+			Code: "image_billing_unavailable", Message: "Image billing is temporarily unavailable.",
+		}
+		MarkOpenAIImagesRetryExhausted(c)
+		writeOpenAIImagesUpstreamErrorResponse(c, err)
+		return nil, err
+	}
 	forceNonStreamingBatch := parsed.Stream && parsed.N > 1
 	forwardBody, forwardContentType, err := rewriteOpenAIImagesRequest(body, parsed.ContentType, upstreamModel, forceNonStreamingBatch)
 	if err != nil {
