@@ -3,14 +3,13 @@
     :aria-label="[name, t('admin.accounts.candy.title'), status, rate].join(' · ')" @click.stop="$emit('open')">
     <span class="flex items-center justify-between gap-1">
       <span>{{ t('admin.accounts.candy.short') }}</span>
-      <span class="font-medium" :class="color">{{ status }}</span>
+      <span class="font-medium" :class="color" :title="t('admin.accounts.candy.accountStatus')">{{ status }}</span>
       <span :title="t('admin.accounts.candy.hint')">{{ rate }} ({{ valid.length }})</span>
     </span>
     <span class="my-1 grid h-3 grid-cols-[repeat(60,1fr)] items-end" role="group" :aria-label="t('admin.accounts.candy.hint')">
       <span v-for="n in 60 - valid.length" :key="-n" class="mr-px h-1 rounded-sm bg-gray-200 dark:bg-dark-600" />
-      <span v-for="(check, i) in valid" :key="i" class="mr-px rounded-sm"
-        :class="check.status === 'passed' ? 'h-3 bg-emerald-600 dark:bg-emerald-400' : 'h-2 bg-red-500 dark:bg-red-400'"
-        :title="describe(check)" />
+      <span v-for="(bar, i) in bars" :key="i" class="mr-px rounded-sm" role="img"
+        :class="bar.color" :aria-label="bar.title" :title="bar.title" />
     </span>
     <span v-if="state" class="flex justify-between gap-1 text-[11px]">
       <span>{{ streak }}</span>
@@ -30,6 +29,7 @@ import { computed } from 'vue'
 import { createSharedComposable, useTimestamp } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import type { CandyCheck, CandyState } from '@/types'
+import { candyResult } from './candyResult'
 
 const props = defineProps<{ checks: CandyCheck[]; name: string; state?: CandyState; now?: number }>()
 defineEmits<{ open: [] }>()
@@ -58,11 +58,18 @@ const timing = computed(() => {
   const s = props.state
   if (s?.next_at && (s.status !== 'normal' || s.failures)) {
     const n = Math.ceil(s.next_at - now.value)
+    if (n >= 120) return t('admin.accounts.candy.retryMinutes', { n: Math.ceil(n / 60) })
     return n > 0 ? t('admin.accounts.candy.retryIn', { n }) : t('admin.accounts.candy.due')
   }
   return s?.last_at ? t('admin.accounts.candy.ago', { time: elapsed(s.last_at) }) : '—'
 })
-function describe(c: CandyCheck) {
-  return [new Date(c.at * 1000).toLocaleString(), c.model, t('admin.accounts.candy.' + c.status), c.preview || c.answer, c.duration_ms && c.duration_ms + ' ms'].filter(Boolean).join(' · ')
-}
+const bars = computed(() => valid.value.map(c => {
+  const result = candyResult(c)
+  const title = [
+    new Date(c.at * 1000).toLocaleString(), c.model, t('admin.accounts.candy.' + result.label),
+    c.preview || c.answer, result.hint && t('admin.accounts.candy.' + result.hint),
+    c.duration_ms && c.duration_ms + ' ms'
+  ].filter(Boolean).join(' · ')
+  return { color: result.bar, title }
+}))
 </script>

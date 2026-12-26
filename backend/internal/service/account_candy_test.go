@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,7 +43,18 @@ func TestCandyGrading(t *testing.T) {
 
 type candyRepo struct {
 	openAIAccountTestRepo
-	accounts []Account
+	accounts      []Account
+	assignments   [][]int64
+	assignmentErr error
+}
+
+func (r *candyRepo) ValidateCandyGroups(_ context.Context, _ []int64) error {
+	return r.assignmentErr
+}
+
+func (r *candyRepo) ApplyCandyGroups(_ context.Context, _ int64, targets []int64) (bool, error) {
+	r.assignments = append(r.assignments, targets)
+	return true, r.assignmentErr
 }
 
 type candyManualRecoveryCache struct {
@@ -105,6 +117,7 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	require.True(t, owned)
 	require.False(t, client.SetNX(ctx, fmt.Sprintf("account:candy:round:%d", now.Unix()/180), 1, time.Minute).Val())
 	require.NoError(t, svc.syncCandy(ctx, now, defaultCandySettings()))
+	require.Empty(t, repo.assignments)
 	for _, id := range []int64{5, 7, 8, 10} {
 		require.NoError(t, client.ZAdd(ctx, candyDue, redis.Z{Score: 1, Member: id}).Err())
 	}
@@ -118,11 +131,19 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	require.Equal(t, candyModel, gjson.GetBytes(payload, "model").Str)
 	require.False(t, gjson.GetBytes(payload, "tools").Exists())
 	run := func() {
+		// Advance both stored deadlines rather than simulating a stale queue entry.
+		st, err := svc.candyState(ctx, account.ID)
+		require.NoError(t, err)
+		st.NextAt = time.Now().Unix() - 1
+		state, err := json.Marshal(st)
+		require.NoError(t, err)
+		require.NoError(t, client.Set(ctx, candyKey("state", account.ID), state, candyLifetime).Err())
 		client.ZAdd(ctx, candyDue, redis.Z{Score: 1, Member: account.ID})
 		require.NoError(t, svc.doCandy(ctx, account.ID, defaultCandySettings(), "auto"))
 	}
 	run()
 	run()
+	require.Equal(t, [][]int64{{13}}, repo.assignments)
 	require.Zero(t, repo.setErrorID)
 	require.Zero(t, repo.rateLimitedID)
 	require.Empty(t, repo.updatedExtra)
@@ -243,4 +264,72 @@ func TestCandyOriginalEgress(t *testing.T) {
 			require.Len(t, up.requests, 1)
 		})
 	}
+}
+
+func TestCandyGroupRouting(t *testing.T) {
+	rules := CandyGroupRouting{Enabled: true, Normal: []int64{12, 44}, Suspect: []int64{64}, Degraded: []int64{13}}
+	for _, tc := range []struct {
+		answer string
+		want   []int64
+	}{
+		{" 29\n", rules.Degraded}, {"21", rules.Normal}, {"答案是21个", rules.Normal},
+		{"129", rules.Suspect}, {"-29", rules.Suspect}, {"29.5", rules.Suspect}, {"0", rules.Suspect},
+		{"29 或 30", nil}, {"", nil}, {"?", nil},
+	} {
+		c := CandyCheck{Status: "failed"}
+		c.grade(tc.answer)
+		require.Equal(t, tc.want, rules.targets(c), tc.answer)
+	}
+	for _, status := range []string{"skipped", "failed", "released"} {
+		require.Empty(t, rules.targets(CandyCheck{Status: status, Answer: "29"}))
+	}
+	s, a := candyFixture(t)
+	ctx := t.Context()
+	repo := s.accountRepo.(*candyRepo)
+	p := defaultCandySettings()
+	p.GroupRouting = rules
+	require.NoError(t, s.UpdateCandySettings(ctx, p))
+	saved, err := s.CandySettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, rules, saved.GroupRouting)
+	c := CandyCheck{Status: "calculation", Answer: "29"}
+	require.NoError(t, s.applyCandyGroups(ctx, a, c, rules))
+	require.Empty(t, repo.assignments, "API keys must never move")
+	a.Type = AccountTypeOAuth
+	require.NoError(t, s.applyCandyGroups(ctx, a, CandyCheck{Status: "passed", Answer: "21"}, rules))
+	require.NoError(t, s.applyCandyGroups(ctx, a, CandyCheck{Status: "calculation", Answer: "31"}, rules))
+	require.Equal(t, [][]int64{{12, 44}, {64}}, repo.assignments)
+	p.GroupRouting.Enabled = false
+	require.NoError(t, s.UpdateCandySettings(ctx, p))
+	require.NoError(t, s.applyCandyGroups(ctx, a, c, rules))
+	require.Empty(t, p.GroupRouting.targets(c))
+	require.Len(t, repo.assignments, 2, "disabled while check was running")
+	for _, invalid := range [][]int64{nil, {0}, {-2}, {13, 13}} {
+		p.GroupRouting = CandyGroupRouting{Enabled: true, Degraded: invalid}
+		require.Error(t, s.UpdateCandySettings(ctx, p))
+	}
+	repo.assignmentErr = ErrGroupNotFound
+	require.ErrorIs(t, s.UpdateCandySettings(ctx, defaultCandySettings()), ErrGroupNotFound)
+}
+
+func TestCandyManualGroupAssignment(t *testing.T) {
+	s, a := candyFixture(t)
+	ctx := t.Context()
+	a.Type = AccountTypeOAuth
+	a.Credentials = map[string]any{"access_token": "fake"}
+	repo := s.accountRepo.(*candyRepo)
+	stream := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"29"}]}]}}`
+	s.httpUpstream = &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, stream), newJSONResponse(200, stream)}}
+	require.NoError(t, s.CandyAction(ctx, a.ID, "manual"))
+	require.Equal(t, [][]int64{{13}}, repo.assignments)
+	d, err := s.CandyDetail(ctx, a.ID)
+	require.NoError(t, err)
+	require.Equal(t, "suspect", d.State.Status, "one answer is sufficient for routing, independent of the streak")
+	require.True(t, d.Valid[0].Manual)
+	repo.assignmentErr = ErrGroupNotFound
+	require.NoError(t, s.candyRedis.Del(ctx, candyKey("manual", a.ID)).Err())
+	require.Error(t, s.CandyAction(ctx, a.ID, "manual"))
+	d, err = s.CandyDetail(ctx, a.ID)
+	require.NoError(t, err)
+	require.Equal(t, 2, d.State.Wrong, "failed group assignment must not lose the check")
 }

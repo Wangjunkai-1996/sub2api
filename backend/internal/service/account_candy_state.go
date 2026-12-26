@@ -13,25 +13,29 @@ import (
 const candySettingsKey = "openai_candy_settings"
 const candyLifetime = 7 * 24 * time.Hour
 const candyWindow = 30 * 60
+const candyConfirmedInterval = 30 * 60
 
 type CandySettings struct {
-	Enabled         bool   `json:"enabled"`
-	Mode            string `json:"mode"`
-	Wrong           int    `json:"wrong"`
-	Recovery        int    `json:"recovery"`
-	NormalMinutes   int    `json:"normal_minutes"`
-	MaxMinutes      int    `json:"max_minutes"`
-	RetrySeconds    int    `json:"retry_seconds"`
-	DegradedMinutes int    `json:"degraded_minutes"`
-	IdleMinutes     int    `json:"idle_minutes"`
-	MaxPercent      int    `json:"max_percent"`
-	MinAvailable    int    `json:"min_available"`
-	BurstGuard      bool   `json:"burst_guard"`
+	GroupRouting    CandyGroupRouting `json:"group_routing"`
+	Enabled         bool              `json:"enabled"`
+	Mode            string            `json:"mode"`
+	Wrong           int               `json:"wrong"`
+	Recovery        int               `json:"recovery"`
+	NormalMinutes   int               `json:"normal_minutes"`
+	MaxMinutes      int               `json:"max_minutes"`
+	RetrySeconds    int               `json:"retry_seconds"`
+	DegradedMinutes int               `json:"degraded_minutes"`
+	IdleMinutes     int               `json:"idle_minutes"`
+	MaxPercent      int               `json:"max_percent"`
+	MinAvailable    int               `json:"min_available"`
+	BurstGuard      bool              `json:"burst_guard"`
 }
 
 func defaultCandySettings() CandySettings {
 	return CandySettings{
-		Enabled: true, Mode: "monitor", Wrong: 3, Recovery: 3,
+		// GPT - Plus. Empty lists leave the current memberships untouched.
+		GroupRouting: CandyGroupRouting{Enabled: true, Normal: []int64{}, Suspect: []int64{}, Degraded: []int64{13}},
+		Enabled:      true, Mode: "monitor", Wrong: 3, Recovery: 3,
 		NormalMinutes: 3, MaxMinutes: 18, RetrySeconds: 30, DegradedMinutes: 5, IdleMinutes: 60,
 		MaxPercent: 30, MinAvailable: 1, BurstGuard: true,
 	}
@@ -76,6 +80,9 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 	if s.settingService == nil || s.settingService.settingRepo == nil {
 		return errCandyUnavailable
 	}
+	if err := s.validateCandyGroups(ctx, p.GroupRouting); err != nil {
+		return err
+	}
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -89,6 +96,7 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 // State tracks reasoning independently of transport errors. Skips don't extend
 // evidence lifetimes or change the consecutive-answer window.
 type CandyState struct {
+	LastResult     string  `json:"last_result,omitempty"`
 	Status         string  `json:"status"`
 	Passed         int     `json:"passed"`
 	Wrong          int     `json:"wrong"`
@@ -126,6 +134,7 @@ func (st *CandyState) expire(now int64) {
 		st.Since = 0
 		st.Status = "unknown"
 		st.ValidAt = 0
+		st.LastResult = ""
 		st.Wrong = 0
 		st.Passed = 0
 		st.Streak = nil
@@ -145,7 +154,16 @@ func (st *CandyState) expire(now int64) {
 
 func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 	st.expire(now)
+	previousDue := st.NextAt
 	st.NextAt = now + int64(p.NormalMinutes)*60
+	// A failed or skipped manual retest must not shorten a 29 cooldown.
+	if c.Manual && st.LastResult == "degraded" && (c.Status == "failed" || c.Status == "skipped") && previousDue > now {
+		defer func() {
+			if st.NextAt < previousDue {
+				st.NextAt = previousDue
+			}
+		}()
+	}
 	if c.Status == "released" {
 		*st = CandyState{Status: "unknown", NextAt: now + 30, LastAt: st.LastAt, Model: st.Model, Exit: st.Exit, ExitName: st.ExitName}
 		return
@@ -182,6 +200,7 @@ func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 	}
 	st.Failures = 0
 	st.ValidAt = c.At
+	st.LastResult = c.answerResult()
 	st.Model = c.Model
 	st.Exit = c.Exit
 	st.ExitName = c.ExitName
@@ -239,5 +258,27 @@ func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 		if st.Wrong == 1 {
 			st.NextAt = now + int64(p.RetrySeconds)
 		}
+	}
+	if st.LastResult == "degraded" {
+		st.NextAt = now + candyConfirmedInterval
+	}
+}
+
+// Older states recorded the last valid time but not its result. Only use an
+// exact sample at that time to repair the schedule, never to assign groups.
+func (st *CandyState) restoreCandyInterval(samples []CandyCheck) {
+	if st.LastResult != "" || st.Wrong == 0 || st.NextAt == 0 || len(samples) == 0 {
+		return
+	}
+	c := samples[len(samples)-1]
+	if c.At != st.ValidAt {
+		return
+	}
+	if c.Answer == "" {
+		c.Answer = c.Preview
+	}
+	st.LastResult = c.answerResult()
+	if st.LastResult == "degraded" && st.NextAt < st.ValidAt+candyConfirmedInterval {
+		st.NextAt = st.ValidAt + candyConfirmedInterval
 	}
 }

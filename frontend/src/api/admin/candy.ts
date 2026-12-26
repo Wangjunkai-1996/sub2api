@@ -8,7 +8,15 @@ export interface CandyDetail {
   changes: CandyCheck[]
 }
 
+export interface CandyGroupRouting {
+  enabled: boolean
+  normal: number[]
+  suspect: number[]
+  degraded: number[]
+}
+
 export interface CandySettings {
+  group_routing?: CandyGroupRouting
   enabled: boolean
   mode: 'monitor' | 'demote' | 'isolate'
   wrong: number

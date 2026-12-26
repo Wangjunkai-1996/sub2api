@@ -1616,6 +1616,7 @@ const egressCapacityBreakdownKey = (account: Account) => (
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
+    JSON.stringify(current.group_ids) !== JSON.stringify(next.group_ids) ||
     JSON.stringify(current.candy_state) !== JSON.stringify(next.candy_state) ||
     current.candy_checks?.[current.candy_checks.length - 1]?.at !== next.candy_checks?.[next.candy_checks.length - 1]?.at ||
     current.candy_checks?.length !== next.candy_checks?.length ||

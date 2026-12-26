@@ -27,6 +27,7 @@ const candyPrompt = `在一个黑色的袋子里放有三种口味的糖果，�
 
 // Match a whole number even next to words or units, never part of 121, -21 or 21.5.
 var candyNumber = regexp.MustCompile(`[-−]?[0-9]+(?:\.[0-9]+)?`)
+var candyNumericAnswer = regexp.MustCompile(`^[+−-]?[0-9]+(?:\.[0-9]+)?$`)
 var candyInteger = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
 // CandyCheck contains only the final assistant answer, never upstream diagnostics.
@@ -44,6 +45,27 @@ type CandyCheck struct {
 	HTTPStatus int    `json:"http_status,omitempty"`
 	Model      string `json:"model,omitempty"`
 	Answer     string `json:"answer,omitempty"`
+}
+
+// Single-answer classification is independent of the protection streak.
+func (c CandyCheck) answerResult() string {
+	if !c.valid() {
+		return ""
+	}
+	answer := strings.TrimSpace(c.Answer)
+	if answer == "" {
+		return "format"
+	}
+	switch {
+	case c.Status == "passed":
+		return "normal"
+	case answer == "29":
+		return "degraded"
+	case candyNumericAnswer.MatchString(answer):
+		return "suspect"
+	default:
+		return "format"
+	}
 }
 
 // Keep list payloads bounded. Full answers are fetched only in the detail view.

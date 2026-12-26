@@ -6,6 +6,7 @@ import AccountCandyHistory from '../AccountCandyHistory.vue'
 import CandyDetailDialog from '../CandyDetailDialog.vue'
 import CandyStatsDialog from '../CandyStatsDialog.vue'
 import CandySettingsPanel from '../../settings/CandySettingsPanel.vue'
+import { candyResult } from '../candyResult'
 
 vi.mock('vue-chartjs', () => ({ Line: { template: '<div />' } }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
@@ -27,6 +28,52 @@ const global = { stubs: {
 } }
 
 describe('AccountCandyHistory', () => {
+  it('keeps the list and details consistent without changing the account state or pass rate', async () => {
+    const valid: CandyCheck[] = [
+      { at: 1, status: 'passed', answer: '21' },
+      { at: 2, status: 'calculation', answer: ' 29\n' },
+      { at: 3, status: 'calculation', answer: '30' }
+    ]
+    const previews = valid.map(({ answer, ...c }) => ({ ...c, preview: answer?.trim() }))
+    const list = mount(AccountCandyHistory, { props: { checks: previews, state, name: 'A' } })
+    const bars = list.findAll('[role="img"]')
+    expect(bars.map(b => b.classes())).toEqual([
+      expect.arrayContaining(['bg-emerald-600', 'dark:bg-emerald-400']),
+      expect.arrayContaining(['bg-red-600', 'dark:bg-red-400']),
+      expect.arrayContaining(['bg-orange-600', 'dark:bg-orange-400'])
+    ])
+    expect(bars[2].attributes('title')).toContain('candy.resultSuspect · 30 · admin.accounts.candy.resultHint')
+    expect(bars[2].attributes('aria-label')).toBe(bars[2].attributes('title'))
+    expect(list.text()).toContain('candy.degraded')
+    expect(list.text()).toContain('33.3% (3)')
+
+    vi.mocked(candyAPI.detail).mockResolvedValue({ state, valid, events: valid, changes: valid })
+    const dialog = mount(CandyDetailDialog, { props: { id: 9, name: 'A' }, global })
+    await flushPromises()
+    const answers = dialog.findAll('pre')
+    expect(answers.map(a => a.text())).toEqual(['30', '29', '21'])
+    expect(answers[0].classes()).toContain('text-orange-700')
+    expect(answers[0].attributes('title')).toContain('candy.resultHint')
+    expect(answers[1].classes()).toContain('text-red-700')
+    expect(answers[2].classes()).toContain('text-emerald-700')
+    expect(dialog.text()).toContain('candy.resultSuspect')
+    expect(dialog.text()).toContain('candy.resultNormal')
+  })
+
+  it('respects accepted replies and only marks a standalone 29 as clearly degraded', () => {
+    expect(candyResult({ at: 1, status: 'passed', preview: '答案是21个' }).label).toBe('resultNormal')
+    for (const answer of ['129', '-29', '0', '290']) {
+      expect(candyResult({ at: 1, status: 'calculation', answer }).label).toBe('resultSuspect')
+    }
+    expect(candyResult({ at: 1, status: 'format', answer: '29.5' }).label).toBe('resultSuspect')
+    for (const answer of ['无法回答', '29 或 30', '先取 29 个…', '']) {
+      expect(candyResult({ at: 1, status: 'format', answer }).label).toBe('format')
+    }
+    for (const status of ['failed', 'skipped', 'released'] as const) {
+      expect(candyResult({ at: 1, status, answer: '29', http_status: 429 }).label).toBe(status)
+    }
+  })
+
   it('right-aligns 60 slots, excludes skipped and failed results, and opens details', async () => {
     const w = mount(AccountCandyHistory, { props: { checks, state, name: 'A', now: 1800000 } })
     const bars = w.get('[role="group"]')
@@ -35,8 +82,14 @@ describe('AccountCandyHistory', () => {
     expect(bars.element.lastElementChild?.getAttribute('title')).toContain('gpt-test')
     expect(w.text()).toContain('33.3% (3)')
     expect(w.text()).toContain('candy.isolate')
+    expect(bars.findAll('[aria-label]').map(bar => bar.attributes('aria-label'))).toEqual(expect.arrayContaining([
+      expect.stringContaining('candy.resultNormal'),
+      expect.stringContaining('candy.resultDegraded')
+    ]))
     await w.get('button').trigger('click')
     expect(w.emitted('open')).toHaveLength(1)
+    await w.setProps({ state: { ...state, next_at: 3600 } })
+    expect(w.text()).toContain('candy.retryMinutes')
     await w.setProps({ checks: [], state: { ...state, failures: 3 } })
     expect(w.text()).toContain('— (0)')
     expect(w.text()).toContain('candy.error')
@@ -51,6 +104,7 @@ describe('AccountCandyHistory', () => {
     expect(w.get('pre').element.textContent).toBe('<b>?</b>')
     expect(w.find('pre b').exists()).toBe(false)
     expect(w.text()).toContain('gpt-test')
+    expect(w.text()).toContain('candy.resultDegraded')
     const click = async (key: string) => {
       await w.findAll('button').find(b => b.text().includes('candy.' + key))!.trigger('click')
       await flushPromises()
@@ -71,6 +125,11 @@ describe('AccountCandyHistory', () => {
     vi.mocked(candyAPI.detail).mockRejectedValueOnce({ status: 409 })
     await click('retest')
     expect(w.get('[role="alert"]').text()).toContain('cooldown')
+    vi.mocked(candyAPI.detail).mockRejectedValueOnce({ status: 503, reason: 'CANDY_GROUP_ASSIGNMENT_FAILED' })
+    await click('retest')
+    expect(w.get('[role="alert"]').text()).toContain('groupAssignmentFailed')
+    expect(candyAPI.detail).toHaveBeenLastCalledWith(9)
+    expect(w.emitted('changed')).toHaveLength(3)
   })
 
   it('reports burst groups, sorts exits and drills down with the historical window and model', async () => {
@@ -88,6 +147,39 @@ describe('AccountCandyHistory', () => {
     await w.get('thead button').trigger('click')
     await w.get('tbody button').trigger('click')
     expect(w.emitted('filter')).toEqual([['proxy:2', 6, 'gpt-test']])
+  })
+
+  it('assigns multiple active OpenAI groups per result, and keeps rules while disabled', async () => {
+    vi.mocked(candyAPI.settings).mockResolvedValue({ enabled: false, mode: 'monitor', wrong: 3, recovery: 3,
+      normal_minutes: 3, max_minutes: 18, retry_seconds: 30, degraded_minutes: 5, idle_minutes: 60,
+      max_percent: 30, min_available: 1, burst_guard: true,
+      group_routing: { enabled: true, normal: [], suspect: [], degraded: [13] } })
+    const w = mount(CandySettingsPanel, { props: { groups: [
+      { id: 12, name: 'Pro', platform: 'openai', status: 'active' },
+      { id: 13, name: 'Plus', platform: 'openai', status: 'active' },
+      { id: 14, name: 'Hidden', platform: 'openai', status: 'inactive' },
+      { id: 15, name: 'Other', platform: 'gemini', status: 'active' }
+    ] } })
+    await flushPromises()
+    expect(w.findAll('tbody tr')).toHaveLength(2)
+    const cells = w.findAll('tbody input')
+    expect(cells[5].attributes('aria-label')).toContain('Plus · admin.accounts.candy.resultDegraded')
+    expect((cells[5].element as HTMLInputElement).checked).toBe(true)
+    await cells[5].setValue(false)
+    expect(w.get('button').attributes('disabled')).toBeDefined()
+    expect(w.get('[role="alert"]').text()).toContain('selectGroups')
+    for (const i of [0, 3, 4, 5]) await cells[i].setValue(true)
+    await w.get('button').trigger('click')
+    await flushPromises()
+    const targets = { normal: [12, 13], suspect: [13], degraded: [13] }
+    expect(candyAPI.settings).toHaveBeenLastCalledWith(expect.objectContaining({ group_routing: { enabled: true, ...targets } }))
+    await w.setProps({ groups: [{ id: 12, name: 'Pro', platform: 'openai', status: 'active' }] })
+    expect(w.get('[role="alert"]').text()).toContain('invalidGroups')
+    expect(w.get('button').attributes('disabled')).toBeDefined()
+    await w.get('input[name="candy-group-routing"]').setValue(false)
+    expect(w.find('table').exists()).toBe(false)
+    await w.get('button').trigger('click')
+    expect(candyAPI.settings).toHaveBeenLastCalledWith(expect.objectContaining({ group_routing: { enabled: false, ...targets } }))
   })
 
   it('validates settings before saving and never activates protection by default', async () => {

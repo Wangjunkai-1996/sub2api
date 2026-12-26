@@ -90,12 +90,14 @@ return 0`)
 // Older replicas claim a whole three-minute round and drain before its end.
 // Never overwrite a live v1 claim. Reserve the next round before the boundary
 // even while waiting for a v1 round to finish or when monitoring is disabled.
+// Rollback replicas still run cron. Fence v2 (which shares per-account leases
+// but cannot route groups) and refresh every tick. A rollback without v3
+// workers can take over again within 40 seconds.
 var fenceCandyRound = redis.NewScript(`
 local function reserve(key)
  local v=redis.call("GET",key)
- if v=="v2" then return 1 end
- if v and v~="reserved" then return 0 end
- redis.call("SET",key,"v2","EX",360)
+ if v and v~="reserved" and v~="v2" and v~="v3" then return 0 end
+ redis.call("SET",key,"v3","EX",40)
  return 1
 end
 if KEYS[2] then reserve(KEYS[2]) end
@@ -111,7 +113,7 @@ func (s *AccountTestService) ownsCandyRound(ctx context.Context, now time.Time) 
 	return owned == 1, err
 }
 
-// Legacy candy workers claim a round with an owner value. A v2 round is
+// Legacy candy workers claim a round with an owner value. A v2 or v3 round is
 // already protected by the per-account lease in claimCandy and must not block
 // an explicit manual check.
 func (s *AccountTestService) legacyCandyRoundActive(ctx context.Context, now time.Time) (bool, error) {
@@ -128,7 +130,7 @@ func (s *AccountTestService) legacyCandyRoundActive(ctx context.Context, now tim
 		if err != nil {
 			return false, err
 		}
-		if value != "" && value != "v2" && value != "reserved" {
+		if value != "" && value != "v2" && value != "v3" && value != "reserved" {
 			return true, nil
 		}
 	}
@@ -188,6 +190,9 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 		return err
 	}
 	now := time.Now()
+	if op == "auto" && st.LastResult == "degraded" && st.NextAt > now.Unix() {
+		return s.saveCandyState(ctx, id, token, st, nil)
+	}
 	c := CandyCheck{At: now.Unix(), Status: "skipped"}
 	last := a.CreatedAt
 	if a.LastUsedAt != nil {
@@ -199,7 +204,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 			return infraerrors.Conflict("CANDY_NOT_PROTECTED", "Account is not degraded")
 		}
 		c.Status = "released"
-	case op == "auto" && st.Since == 0 && st.Status != "suspect" && st.LastAt > 0 && !last.IsZero() && now.Sub(last) >= time.Duration(p.IdleMinutes)*time.Minute:
+	case op == "auto" && st.Since == 0 && st.Status != "suspect" && st.LastResult != "degraded" && st.LastAt > 0 && !last.IsZero() && now.Sub(last) >= time.Duration(p.IdleMinutes)*time.Minute:
 		c.Reason = "idle"
 	case s.openaiGatewayService == nil || s.openaiGatewayService.concurrencyService == nil:
 		return errCandyUnavailable
@@ -209,7 +214,14 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 	c.Manual = op != "auto"
 	persist, stop := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
 	defer stop()
-	return s.commitCandy(persist, id, token, st, c, p)
+	if err := s.commitCandy(persist, id, token, st, c, p); err != nil {
+		return err
+	}
+	if err := s.applyCandyGroups(persist, a, c, p.GroupRouting); err != nil {
+		logger.LegacyPrintf("service.account_candy", "account=%d group assignment failed: %v", id, err)
+		return infraerrors.ServiceUnavailable("CANDY_GROUP_ASSIGNMENT_FAILED", "Check saved, group assignment failed")
+	}
+	return nil
 }
 
 func (s *AccountTestService) candyState(ctx context.Context, id int64) (CandyState, error) {
@@ -220,7 +232,15 @@ func (s *AccountTestService) candyState(ctx context.Context, id int64) (CandySta
 	} else if err == nil {
 		err = json.Unmarshal(b, &st)
 	}
-	st.expire(time.Now().Unix())
+	now := time.Now().Unix()
+	st.expire(now)
+	if err == nil && st.LastResult == "" && st.Wrong > 0 && st.ValidAt+candyConfirmedInterval > now {
+		last := s.candyRedis.ZRange(ctx, candyKey("bars", id), -1, -1)
+		if last.Err() != nil {
+			return st, last.Err()
+		}
+		st.restoreCandyInterval(decodeCandy(last))
+	}
 	return st, err
 }
 
@@ -232,15 +252,39 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 	if before.displayStatus() != c.State || c.Status == "released" {
 		c.Previous = before.displayStatus()
 	}
-	state, err := json.Marshal(st)
-	if err != nil {
-		return err
-	}
 	event, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
 	bar, err := json.Marshal(c.summary())
+	if err != nil {
+		return err
+	}
+	return s.saveCandyState(ctx, id, token, st, func(q redis.Pipeliner) {
+		appendSample := func(kind string, data []byte, n int64) {
+			key := candyKey(kind, id)
+			q.ZAdd(ctx, key, redis.Z{Score: float64(c.At), Member: string(data)})
+			q.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now-int64(candyLifetime/time.Second), 10))
+			q.ZRemRangeByRank(ctx, key, 0, -n-1)
+			q.Expire(ctx, key, candyLifetime)
+		}
+		appendSample("events", event, 200)
+		if c.valid() {
+			appendSample("valid", event, candyHistoryLimit)
+			appendSample("bars", bar, candyHistoryLimit)
+			writeCandyHour(ctx, q, id, c)
+		}
+		if c.Previous != "" {
+			appendSample("changes", event, 200)
+		}
+		if st.Since != before.Since {
+			q.Set(ctx, candyDirty, 1, candyLifetime)
+		}
+	})
+}
+
+func (s *AccountTestService) saveCandyState(ctx context.Context, id int64, token string, st CandyState, record func(redis.Pipeliner)) error {
+	state, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
@@ -251,7 +295,7 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 		}
 		_, err := tx.TxPipelined(ctx, func(q redis.Pipeliner) error {
 			q.Set(ctx, candyKey("state", id), state, candyLifetime)
-			if st.NextAt > 0 && (st.Status == "suspect" || st.Status == "recovering") {
+			if st.NextAt > 0 && st.LastResult != "degraded" && (st.Status == "suspect" || st.Status == "recovering") {
 				q.ZAdd(ctx, candyRetry, redis.Z{Score: float64(st.NextAt), Member: id})
 			} else {
 				q.ZRem(ctx, candyRetry, id)
@@ -263,24 +307,8 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 				q.SRem(ctx, candyIdle, id)
 				q.ZAdd(ctx, candyDue, redis.Z{Score: float64(st.NextAt), Member: id})
 			}
-			appendSample := func(kind string, data []byte, n int64) {
-				key := candyKey(kind, id)
-				q.ZAdd(ctx, key, redis.Z{Score: float64(c.At), Member: string(data)})
-				q.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now-int64(candyLifetime/time.Second), 10))
-				q.ZRemRangeByRank(ctx, key, 0, -n-1)
-				q.Expire(ctx, key, candyLifetime)
-			}
-			appendSample("events", event, 200)
-			if c.valid() {
-				appendSample("valid", event, candyHistoryLimit)
-				appendSample("bars", bar, candyHistoryLimit)
-				writeCandyHour(ctx, q, id, c)
-			}
-			if c.Previous != "" {
-				appendSample("changes", event, 200)
-			}
-			if st.Since != before.Since {
-				q.Set(ctx, candyDirty, 1, candyLifetime)
+			if record != nil {
+				record(q)
 			}
 			return nil
 		})
@@ -348,7 +376,8 @@ func (s *AccountTestService) tickCandy(now time.Time) {
 
 func (s *AccountTestService) dispatchCandy(ctx context.Context, now time.Time) error {
 	r := s.candyRedis
-	won, err := r.SetNX(ctx, fmt.Sprintf("account:candy:tick:%d", now.Unix()/10), 1, 20*time.Second).Result()
+	// A v2 replica can still win its own tick before seeing the round fence.
+	won, err := r.SetNX(ctx, candyKey("tick:v3", now.Unix()/10), 1, 20*time.Second).Result()
 	if err != nil || !won {
 		s.refreshCandyPolicy(ctx)
 		return err

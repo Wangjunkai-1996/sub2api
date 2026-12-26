@@ -115,6 +115,7 @@ func (s *AccountTestService) CandyList(ctx context.Context, accounts []Account, 
 	out := map[int64]*CandyState{}
 	for id, st := range states {
 		bars[id] = decodeCandy(reads[id])
+		st.restoreCandyInterval(bars[id])
 		out[id] = &st
 	}
 	return bars, out
@@ -149,6 +150,7 @@ func (s *AccountTestService) CandyDetail(ctx context.Context, id int64) (CandyDe
 		return d, err
 	}
 	d.Valid = decodeCandy(valid)
+	d.State.restoreCandyInterval(d.Valid)
 	d.Events = decodeCandy(events)
 	d.Changes = decodeCandy(changes)
 	return d, nil

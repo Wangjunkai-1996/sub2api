@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"sort"
 	"time"
 
@@ -66,7 +67,7 @@ func (s *AccountTestService) publishCandyPolicy(ctx context.Context, accounts []
 			return err
 		}
 		current, err := s.CandySettings(ctx)
-		if err != nil || current != p {
+		if err != nil || !reflect.DeepEqual(current, p) {
 			return err
 		}
 		_, err = tx.TxPipelined(ctx, func(q redis.Pipeliner) error {

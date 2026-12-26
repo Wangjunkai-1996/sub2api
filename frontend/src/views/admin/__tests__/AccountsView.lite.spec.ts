@@ -418,6 +418,23 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
+  it('refreshes a candy group reassignment received after the check result', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    getAllGroups.mockResolvedValue([{ id: 7, name: 'codex', platform: 'openai' }, { id: 13, name: 'GPT - Plus', platform: 'openai' }])
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('[data-test="account-groups"]').text()).toBe('codex')
+    listWithEtag.mockResolvedValue({ notModified: false, etag: 'groups', data: {
+      items: [{ ...listRow, group_ids: [13] }], total: 1, pages: 1
+    } })
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(wrapper.get('[data-test="account-groups"]').text()).toBe('GPT - Plus')
+    wrapper.unmount()
+  })
+
   it('refreshes a concurrency observation without a change to the account or live count', async () => {
     vi.useFakeTimers()
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

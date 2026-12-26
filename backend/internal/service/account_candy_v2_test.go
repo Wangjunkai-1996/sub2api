@@ -340,9 +340,106 @@ func TestCandyLegacyRoundHandoff(t *testing.T) {
 		require.False(t, owned)
 		require.Equal(t, claim, s.candyRedis.Get(ctx, key).Val())
 		require.ErrorIs(t, s.CandyAction(ctx, 1, "manual"), errCandyBusy)
-		require.Equal(t, "v2", s.candyRedis.Get(ctx, next).Val())
+		require.Equal(t, "v3", s.candyRedis.Get(ctx, next).Val())
 		owned, err = s.ownsCandyRound(ctx, now.Add(time.Minute))
 		require.NoError(t, err)
 		require.True(t, owned)
 	}
+}
+
+func TestCandyMixedVersionRound(t *testing.T) {
+	s, _ := candyFixture(t)
+	ctx := t.Context()
+	now := time.Now().Truncate(3 * time.Minute).Add(170 * time.Second)
+	r := s.candyRedis
+	round := now.Unix() / 180
+	for _, id := range []int64{round, round + 1} {
+		require.NoError(t, r.Set(ctx, candyKey("round", id), "v2", 6*time.Minute).Err())
+	}
+	require.NoError(t, r.Set(ctx, candyKey("tick", now.Unix()/10), 1, 20*time.Second).Err())
+	require.NoError(t, s.dispatchCandy(ctx, now))
+	for _, id := range []int64{round, round + 1} {
+		key := candyKey("round", id)
+		require.Equal(t, "v3", r.Get(ctx, key).Val())
+		require.Positive(t, r.TTL(ctx, key).Val())
+		require.LessOrEqual(t, r.TTL(ctx, key).Val(), 40*time.Second)
+	}
+	active, err := s.legacyCandyRoundActive(ctx, now)
+	require.NoError(t, err)
+	require.False(t, active)
+	owned, err := s.ownsCandyRound(ctx, now.Add(10*time.Second))
+	require.NoError(t, err)
+	require.True(t, owned)
+}
+
+func TestCandyConfirmedInterval(t *testing.T) {
+	p := defaultCandySettings()
+	now := time.Now().Unix()
+	for _, since := range []int64{0, now - 60, now - 3600} {
+		st := CandyState{Since: since}
+		st.advance(CandyCheck{At: now, Status: "calculation", Answer: " 29\n"}, p, now)
+		require.Equal(t, now+1800, st.NextAt)
+		st.advance(CandyCheck{At: now + 40, Manual: true, Status: "failed", HTTPStatus: 429}, p, now+40)
+		require.Equal(t, now+1800, st.NextAt)
+		st.advance(CandyCheck{At: now + 80, Manual: true, Status: "skipped", Reason: "busy"}, p, now+80)
+		require.Equal(t, now+1800, st.NextAt)
+		st.advance(CandyCheck{At: now + 120, Manual: true, Status: "passed", Answer: "21"}, p, now+120)
+		require.Equal(t, "normal", st.LastResult)
+		require.Less(t, st.NextAt, now+1800)
+	}
+	st := CandyState{}
+	st.advance(CandyCheck{At: now, Status: "calculation", Answer: "129"}, p, now)
+	require.Equal(t, now+30, st.NextAt)
+}
+
+func TestCandyLegacyConfirmedDeadline(t *testing.T) {
+	s, a := candyFixture(t)
+	a.Type = AccountTypeOAuth
+	a.Schedulable = false
+	r := s.candyRedis
+	ctx := t.Context()
+	at := time.Now().Unix() - 610
+	state := CandyState{Status: "degraded", ValidAt: at, LastAt: at, NextAt: at + 600, Since: at - 3600, Wrong: 4}
+	raw, err := json.Marshal(state)
+	require.NoError(t, err)
+	require.NoError(t, r.Set(ctx, candyKey("state", a.ID), raw, candyLifetime).Err())
+	sample := CandyCheck{At: at, Status: "calculation", Answer: "29"}
+	for _, kind := range []string{"valid", "bars"} {
+		c := sample
+		if kind == "bars" {
+			c = c.summary()
+		}
+		data, err := json.Marshal(c)
+		require.NoError(t, err)
+		require.NoError(t, r.ZAdd(ctx, candyKey(kind, a.ID), redis.Z{Score: float64(at), Member: data}).Err())
+	}
+	for _, key := range []string{candyDue, candyRetry} {
+		require.NoError(t, r.ZAdd(ctx, key, redis.Z{Score: float64(at + 600), Member: a.ID}).Err())
+	}
+	d, err := s.CandyDetail(ctx, a.ID)
+	require.NoError(t, err)
+	require.Equal(t, at+1800, d.State.NextAt)
+	_, states := s.CandyList(ctx, []Account{*a}, 0)
+	require.Equal(t, at+1800, states[a.ID].NextAt)
+	require.NoError(t, s.doCandy(ctx, a.ID, defaultCandySettings(), "auto"))
+	require.Equal(t, float64(at+1800), r.ZScore(ctx, candyDue, "1").Val())
+	require.Zero(t, r.ZCard(ctx, candyRetry).Val())
+	require.Zero(t, r.ZCard(ctx, candyKey("events", a.ID)).Val())
+	require.Empty(t, s.accountRepo.(*candyRepo).assignments)
+	require.NoError(t, s.CandyAction(ctx, a.ID, "manual"))
+	require.EqualValues(t, 1, r.ZCard(ctx, candyKey("events", a.ID)).Val())
+	require.Equal(t, float64(at+1800), r.ZScore(ctx, candyDue, "1").Val())
+}
+
+func TestCandyExistingSettingsDefaultGroups(t *testing.T) {
+	s, _ := candyFixture(t)
+	ctx := t.Context()
+	require.NoError(t, s.settingService.settingRepo.Set(ctx, candySettingsKey, `{"mode":"isolate","wrong":4,"degraded_minutes":10}`))
+	p, err := s.CandySettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 4, p.Wrong)
+	require.True(t, p.GroupRouting.Enabled)
+	require.Equal(t, []int64{13}, p.GroupRouting.Degraded)
+	require.Empty(t, p.GroupRouting.Normal)
+	require.Empty(t, p.GroupRouting.Suspect)
 }

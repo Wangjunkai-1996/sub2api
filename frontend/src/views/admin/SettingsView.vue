@@ -4704,7 +4704,7 @@
             </div>
           </div>
 
-          <CandySettingsPanel v-if="activeTab === 'gateway'" />
+          <CandySettingsPanel v-if="activeTab === 'gateway'" :groups="cyberAccountCooldownGroups" />
           <!-- Upstream Billing Probe Settings -->
           <div class="card" data-testid="upstream-billing-probe-settings">
             <div

@@ -23,10 +23,25 @@ func (h *AccountHandler) CandySettings(c *gin.Context) {
 }
 
 func (h *AccountHandler) UpdateCandySettings(c *gin.Context) {
-	var p service.CandySettings
-	if c.ShouldBindJSON(&p) != nil {
+	var input struct {
+		service.CandySettings
+		Routing *service.CandyGroupRouting `json:"group_routing"`
+	}
+	if c.ShouldBindJSON(&input) != nil {
 		response.BadRequest(c, "Invalid settings")
 		return
+	}
+	p := input.CandySettings
+	if input.Routing == nil {
+		// An older settings page must not implicitly disable or reset routing.
+		current, err := h.accountTestService.CandySettings(c.Request.Context())
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		p.GroupRouting = current.GroupRouting
+	} else {
+		p.GroupRouting = *input.Routing
 	}
 	if err := h.accountTestService.UpdateCandySettings(c.Request.Context(), p); err != nil {
 		response.ErrorFrom(c, err)

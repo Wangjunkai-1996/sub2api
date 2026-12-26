@@ -21,14 +21,15 @@
       <p class="text-xs text-gray-600 dark:text-dark-300">{{ t(k + 'expected') }} · {{ t(k + 'latestFirst') }}</p>
       <div class="max-h-[42vh] divide-y divide-gray-100 overflow-auto dark:divide-dark-700">
         <p v-if="!rows.length">{{ t(k + 'empty') }}</p>
-        <div v-for="(c, i) in rows" :key="i" class="grid gap-x-3 gap-y-1 py-2 sm:grid-cols-[10rem_1fr_auto]">
+        <div v-for="({ c, result }, i) in rows" :key="i" class="grid gap-x-3 gap-y-1 py-2 sm:grid-cols-[10rem_1fr_auto]">
           <time>{{ date(c.at) }}</time>
           <div class="min-w-0">
             <span v-if="tab === 'changes' && c.previous">{{ t(k + c.previous) }} → {{ t(k + c.state) }} · </span>
-            <span :class="{ 'text-red-600 dark:text-red-300': ['format', 'calculation'].includes(c.status) }">{{ t(k + c.status) }}</span>
+            <span class="font-medium" :class="result.text" :title="result.hint && t(k + result.hint)">{{ t(k + result.label) }}</span>
+            <span v-if="c.status === 'format' && result.label !== 'format'"> · {{ t(k + 'format') }}</span>
             <span v-if="c.manual"> · {{ t(k + 'manual') }}</span>
             <span v-if="c.reason"> · {{ t(k + 'reasons.' + c.reason, { code: c.http_status }) }}</span>
-            <pre v-if="c.answer" class="max-h-32 overflow-auto whitespace-pre-wrap break-words font-sans">{{ c.answer }}</pre>
+            <pre v-if="c.answer" :class="result.text" :title="result.hint && t(k + result.hint)" class="max-h-32 overflow-auto whitespace-pre-wrap break-words font-sans">{{ c.answer }}</pre>
             <p class="break-all text-xs text-gray-600 dark:text-dark-300">{{ [c.model, exit(c)].filter(Boolean).join(' · ') }}</p>
           </div>
           <span>{{ c.duration_ms ? c.duration_ms + ' ms' : '—' }}</span>
@@ -49,6 +50,7 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { candyAPI, type CandyDetail } from '@/api/admin/candy'
 import type { CandyCheck } from '@/types'
+import { candyResult } from './candyResult'
 
 const props = defineProps<{ id: number; name: string }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
@@ -60,7 +62,7 @@ const data = ref<CandyDetail>()
 const busy = ref(false)
 const error = ref('')
 const state = computed(() => data.value?.state)
-const rows = computed(() => data.value?.[tab.value].slice().reverse() ?? [])
+const rows = computed(() => data.value?.[tab.value].map(c => ({ c, result: candyResult(c) })).reverse() ?? [])
 const date = (at?: number) => at ? new Date(at * 1000).toLocaleString(undefined, {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
 }) : '—'
@@ -74,7 +76,7 @@ const metrics = computed(() => {
   const ms = valid.reduce((sum, c) => sum + (c.duration_ms ?? 0), 0)
   const timed = valid.filter(c => c.duration_ms).length
   return [
-    ['status', t(k + s.status)], ['rate', n ? (100 * passed / n).toFixed(1) + '% (' + passed + '/' + n + ')' : '—'],
+    ['accountStatus', t(k + s.status)], ['rate', n ? (100 * passed / n).toFixed(1) + '% (' + passed + '/' + n + ')' : '—'],
     ['average', timed ? Math.round(ms / timed) + ' ms' : '—'],
     ['model', s.model || '—'], ['exit', exit(s) || '—'], ['nextAt', date(s.next_at)],
     ['protection', s.protection ? t(k + s.protection) : '—'],
@@ -93,8 +95,21 @@ async function load(op?: 'manual' | 'release') {
       emit('changed')
     }
   } catch (e) {
-    error.value = t(k + ((e as { status?: number }).status === 409 ? 'cooldown' : 'requestError'))
+    const { status, reason } = e as { status?: number; reason?: string }
+    if (reason === 'CANDY_GROUP_ASSIGNMENT_FAILED') {
+      emit('changed')
+      await loadAfterGroupFailure()
+    } else {
+      error.value = t(k + (status === 409 ? 'cooldown' : 'requestError'))
+    }
   } finally { busy.value = false }
+}
+async function loadAfterGroupFailure() {
+  error.value = t(k + 'groupAssignmentFailed')
+  try {
+    data.value = await candyAPI.detail(props.id)
+    tab.value = 'events'
+  } catch { /* The alert already offers a manual refresh. */ }
 }
 function release() {
   if (window.confirm(t(k + 'releaseConfirm'))) void load('release')
