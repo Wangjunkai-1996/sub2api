@@ -2140,6 +2140,10 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	}
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
+	case OpenAIEndpointCapabilitySkydive:
+		return a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey && !a.IsShadow() &&
+			a.Extra["skydive_enabled"] == true && a.Concurrency == 1 &&
+			strings.HasPrefix(a.GetCredential("base_url"), "https://")
 	case OpenAIEndpointCapabilityLive:
 		return a.Platform == PlatformOpenAI &&
 			a.Type == AccountTypeOAuth &&
