@@ -30,6 +30,7 @@ func TestResponsesHeaderPromptCacheKey(t *testing.T) {
 		}}
 		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, toolCorrector: NewCodexToolCorrector()}
 		account := newTestOAuthAccount(1, map[string]any{"openai_oauth_passthrough": passthrough})
+		account.Status = StatusActive
 		account.Credentials = map[string]any{"access_token": "test", "chatgpt_account_id": credential}
 		_, err := svc.Forward(context.Background(), c, account, body)
 		require.NoError(t, err)

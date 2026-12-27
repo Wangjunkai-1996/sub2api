@@ -79,6 +79,7 @@ func TestForwardAsAnthropic_PreContentReadErrorFailsOver(t *testing.T) {
 		{"http2 reset", errStreamReadFailoverHTTP2, 0, OpenAIUpstreamHTTP2StreamErrorCode},
 		{"http2 reset, keepalive loop", errStreamReadFailoverHTTP2, 30, OpenAIUpstreamHTTP2StreamErrorCode},
 		{"unexpected EOF", io.ErrUnexpectedEOF, 0, OpenAIUpstreamStreamReadErrorCode},
+		{"line limit before output", bufio.ErrTooLong, 0, OpenAIUpstreamStreamReadErrorCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := rawChatCompletionsTestConfig()
@@ -132,7 +133,7 @@ func TestForwardAsAnthropic_PreContentReadErrorAfterFailedPingDoesNotFailOver(t 
 	require.Empty(t, streamReadFailoverEvents(c))
 }
 
-func TestForwardAsAnthropic_PreContentReadErrorDoesNotFailOverOnClientCancelOrLineLimit(t *testing.T) {
+func TestForwardAsAnthropic_PreContentReadErrorDoesNotFailOverOnClientCancel(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tc := range []struct {
@@ -141,7 +142,7 @@ func TestForwardAsAnthropic_PreContentReadErrorDoesNotFailOverOnClientCancelOrLi
 		err  error
 	}{
 		{"client cancel", canceled, errStreamReadFailoverHTTP2},
-		{"local line limit", context.Background(), bufio.ErrTooLong},
+		{"line limit after client cancel", canceled, bufio.ErrTooLong},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec, c, body := newPreContentContext()
@@ -154,7 +155,7 @@ func TestForwardAsAnthropic_PreContentReadErrorDoesNotFailOverOnClientCancelOrLi
 			var failoverErr *UpstreamFailoverError
 			require.False(t, errors.As(err, &failoverErr))
 			require.Empty(t, streamReadFailoverEvents(c))
-			require.Contains(t, rec.Body.String(), "message_start")
+			require.Empty(t, rec.Body.String(), "do not write a prelude after client cancellation")
 		})
 	}
 }

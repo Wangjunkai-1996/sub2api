@@ -61,8 +61,8 @@ func shouldClassifyOpenAIUpstreamStreamReadError(err error, contexts ...context.
 	return true
 }
 
-// isOpenAIUpstreamStreamReadFailure additionally excludes the local line-size
-// limit, which another account cannot fix.
+// Exclude local line limits from post-output upstream failure diagnostics.
+// Pre-output replay is decided separately while the root request is live.
 func isOpenAIUpstreamStreamReadFailure(err error, contexts ...context.Context) bool {
 	return !errors.Is(err, bufio.ErrTooLong) && shouldClassifyOpenAIUpstreamStreamReadError(err, contexts...)
 }

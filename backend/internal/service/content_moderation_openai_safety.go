@@ -610,9 +610,12 @@ func MarkOpenAIResponsesStructRefusal(c *gin.Context, resp *apicompat.ResponsesR
 // OpenAISafetyRecordInput carries fields for recording a non-cyber OpenAI model
 // upstream safety rejection or structured refusal in the risk control center.
 type OpenAISafetyRecordInput struct {
-	LogOnly           bool // Trusted platform user: retain evidence without penalties or notifications.
 	IsImageModel      bool // Dedicated image-generation model (including mapped upstream model): always log-only image_safety.
 	IsImageGeneration bool // Explicit image-generation request: 400 safety rejections stay log-only image_safety.
+	NewAPIRequestID   string
+	NewAPIOrigin      string
+	NewAPIUserID      int64
+	NewAPITokenID     int64
 	RequestID         string
 	UserID            int64
 	UserEmail         string
@@ -669,18 +672,20 @@ func isImageSafetyOpenAIRecord(in OpenAISafetyRecordInput) bool {
 }
 
 // RecordOpenAISafetyEvent writes a non-cyber OpenAI model upstream safety
-// rejection or LLM refusal to content_moderation_logs, applies violation
-// counting / auto-ban policy (unless allowlisted or excluded by config), and
-// sends configured violation / ban notifications. Image-generation safety
-// rejections are routed to RecordImageSafetyEvent (log-only, never counted
-// toward auto-ban). Does not write to the input hash blacklist; client response
-// is unchanged.
+// rejection to content_moderation_logs as risk_control_log_only evidence
+// (parity with RecordImageSafetyEvent: no hash blacklist, no auto-ban count,
+// no email, client response unchanged).
 func (s *ContentModerationService) RecordOpenAISafetyEvent(ctx context.Context, in OpenAISafetyRecordInput) {
 	if s == nil || s.repo == nil {
 		return
 	}
 	if isImageSafetyOpenAIRecord(in) {
 		s.RecordImageSafetyEvent(ctx, ImageSafetyRecordInput{
+			NewAPIRequestID: in.NewAPIRequestID,
+			NewAPIOrigin:    in.NewAPIOrigin,
+			NewAPIUserID:    in.NewAPIUserID,
+			NewAPITokenID:   in.NewAPITokenID,
+
 			RequestID:         in.RequestID,
 			UserID:            in.UserID,
 			UserEmail:         in.UserEmail,
@@ -708,7 +713,6 @@ func (s *ContentModerationService) RecordOpenAISafetyEvent(ctx context.Context, 
 	if !runtimeSnapshot.riskControlEnabled {
 		return
 	}
-	cfg := runtimeSnapshot.config
 	if !runtimeSnapshot.includesGroup(in.GroupID) || !runtimeSnapshot.includesModel(in.Model) {
 		return
 	}
@@ -739,7 +743,7 @@ func (s *ContentModerationService) RecordOpenAISafetyEvent(ctx context.Context, 
 		Endpoint:        in.Endpoint,
 		Provider:        provider,
 		Model:           in.Model,
-		Mode:            "post_upstream",
+		Mode:            ContentModerationModeRiskControlLogOnly,
 		Action:          ContentModerationActionOpenAISafety,
 		Flagged:         true,
 		HighestCategory: category,
@@ -748,42 +752,8 @@ func (s *ContentModerationService) RecordOpenAISafetyEvent(ctx context.Context, 
 		Error:           trimRunes(redactContentModerationSecrets(formatOpenAISafetyUpstreamDetail(in)), maxFlaggedModerationExcerptRunes),
 		CreatedAt:       time.Now(),
 	}
-	_, allowlisted := runtimeSnapshot.allowlistedUsers[in.UserID]
-	logOnly := in.LogOnly || allowlisted
-	autoBanned := false
-	if logOnly {
-		log.Mode = ContentModerationModeCyberLogOnly
-	}
-	if !logOnly && !cfg.CyberPolicyExcludeFromBanCount {
-		autoBanned = s.applyFlaggedAccountSideEffects(ctx, cfg, log)
-	}
-	log.EmailSent = false
-	logPersisted := true
 	if err := s.repo.CreateLog(ctx, log); err != nil {
-		logPersisted = false
 		slog.Warn("content_moderation.openai_safety_create_log_failed", "user_id", in.UserID, "endpoint", in.Endpoint, "error", err)
-	}
-	emailSent := false
-	if !logOnly && s.emailService != nil && strings.TrimSpace(log.UserEmail) != "" {
-		if cfg.EmailOnHit {
-			if err := s.sendViolationEmail(ctx, cfg, log); err != nil {
-				slog.Warn("content_moderation.openai_safety_email_failed", "user_id", in.UserID, "error", err)
-			} else {
-				emailSent = true
-			}
-		}
-		if autoBanned {
-			if err := s.sendAccountDisabledEmail(ctx, cfg, log); err != nil {
-				slog.Warn("content_moderation.openai_safety_ban_email_failed", "user_id", in.UserID, "error", err)
-			} else {
-				emailSent = true
-			}
-		}
-	}
-	if logPersisted && emailSent {
-		if err := s.repo.UpdateLogEmailSent(ctx, log.ID, true); err != nil {
-			slog.Warn("content_moderation.openai_safety_update_email_sent_failed", "log_id", log.ID, "error", err)
-		}
 	}
 }
 
@@ -814,5 +784,5 @@ func formatOpenAISafetyUpstreamDetail(in OpenAISafetyRecordInput) string {
 		}
 		detail += body
 	}
-	return detail
+	return withVerifiedNewAPIAttribution(detail, in.NewAPIOrigin, in.NewAPIUserID, in.NewAPITokenID, in.NewAPIRequestID)
 }

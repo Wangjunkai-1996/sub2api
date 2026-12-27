@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
@@ -346,7 +347,7 @@ func TestCyberSessionExplicitBlockKey_ClaudeCodeSignals(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		c.Request.Header.Set("X-Claude-Code-Session-Id", "550e8400-e29b-41d4-a716-446655440000")
 		key := CyberSessionExplicitBlockKey(7, c, []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
-		require.NotEmpty(t, key)
+		require.Empty(t, key, "unverified Claude session hints must not block a shared relay")
 	})
 
 	t.Run("structured_json_metadata_user_id", func(t *testing.T) {
@@ -354,7 +355,7 @@ func TestCyberSessionExplicitBlockKey_ClaudeCodeSignals(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		body := []byte(`{"metadata":{"user_id":"{\"device_id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"session_id\":\"550e8400-e29b-41d4-a716-446655440000\"}"},"messages":[]}`)
 		key := CyberSessionExplicitBlockKey(7, c, body)
-		require.NotEmpty(t, key)
+		require.Empty(t, key, "unverified Claude session hints must not block a shared relay")
 	})
 
 	t.Run("bare_static_metadata_user_id_is_not_treated_as_session", func(t *testing.T) {
@@ -865,7 +866,7 @@ func TestDetectOpenAIUpstreamSafetyRefusal_StructuredModelRefusals(t *testing.T)
 	})
 }
 
-func TestUpstreamRefusals_UnifiedAutoBanPolicyAcrossOpenAIAndClaude(t *testing.T) {
+func TestUpstreamRefusals_OpenAISafetyLogOnlyPreservesClaudePolicy(t *testing.T) {
 	repo := &contentModerationTestRepo{}
 	userRepo := &contentModerationTestUserRepo{user: &User{ID: 501, Role: RoleUser, Status: StatusActive}}
 	svc := NewContentModerationService(
@@ -956,7 +957,7 @@ func TestUpstreamRefusals_UnifiedAutoBanPolicyAcrossOpenAIAndClaude(t *testing.T
 	})
 	require.Equal(t, StatusActive, userRepo.user.Status)
 
-	// Hit 3: OpenAI model-level refusal -> reaches threshold=3 and auto-bans user
+	// A model refusal remains evidence even after a counted Claude event.
 	svc.RecordOpenAISafetyEvent(context.Background(), OpenAISafetyRecordInput{
 		RequestID:       "req-hit-3",
 		UserID:          501,
@@ -973,19 +974,30 @@ func TestUpstreamRefusals_UnifiedAutoBanPolicyAcrossOpenAIAndClaude(t *testing.T
 
 	logs := repo.snapshotLogs()
 	require.Len(t, logs, 6)
-	require.Equal(t, 1, logs[0].ViolationCount)
-	require.False(t, logs[0].AutoBanned)
-	require.Equal(t, 2, logs[1].ViolationCount)
+	for _, idx := range []int{0, 5} {
+		require.Equal(t, ContentModerationActionOpenAISafety, logs[idx].Action)
+	}
+	require.Equal(t, 1, logs[1].ViolationCount)
 	require.False(t, logs[1].AutoBanned)
 	for _, idx := range []int{2, 3, 4} {
 		require.Equal(t, ContentModerationActionImageSafety, logs[idx].Action)
+	}
+	for _, idx := range []int{0, 2, 3, 4, 5} {
 		require.Equal(t, ContentModerationModeRiskControlLogOnly, logs[idx].Mode)
 		require.Zero(t, logs[idx].ViolationCount)
 		require.False(t, logs[idx].AutoBanned)
+		require.False(t, logs[idx].EmailSent)
 	}
-	require.Equal(t, 3, logs[5].ViolationCount)
-	require.True(t, logs[5].AutoBanned)
-	require.Equal(t, StatusDisabled, userRepo.user.Status)
+	require.Equal(t, StatusActive, userRepo.user.Status)
+	for _, exclude := range []bool{false, true} {
+		count, err := repo.CountFlaggedByUserSince(context.Background(), 501, time.Time{}, exclude)
+		require.NoError(t, err)
+		if exclude {
+			require.Zero(t, count)
+		} else {
+			require.Equal(t, 1, count)
+		}
+	}
 }
 
 func TestPolicyErrorAndSafetyExclusions_AvoidFalsePositives(t *testing.T) {

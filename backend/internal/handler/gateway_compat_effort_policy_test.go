@@ -141,15 +141,20 @@ func TestOpenAIResponsesUsageReportsPersistentModesAndAliases(t *testing.T) {
 			wantForwarded: "low",
 		},
 		{
-			name:          "aliased model mapped to non-gpt63 ignores disabled",
+			name:          "aliased gpt-6.2 applies KKAI low fallback for disabled",
 			upstreamModel: "gpt-6.2-astra",
 			body:          `{"model":"public","input":"hello","reasoning":{"effort":"disabled"}}`,
 			ceiling:       "high",
 			modelMapping:  map[string]any{"public": "gpt-6.2-astra"},
+			wantRequested: "low",
+			wantForwarded: "low",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, usage := captureResponsesEffortUsage(t, tc.upstreamModel, tc.body, tc.ceiling, tc.modelMapping)
+			wire, usage := captureResponsesEffortUsage(t, tc.upstreamModel, tc.body, tc.ceiling, tc.modelMapping)
+			if tc.upstreamModel == "gpt-6.2-astra" && gjson.Get(tc.body, "reasoning.effort").String() == "disabled" {
+				require.Equal(t, "low", gjson.GetBytes(wire, "reasoning.effort").String())
+			}
 			user := dto.UsageLogFromService(usage)
 			admin := dto.UsageLogFromServiceAdmin(usage)
 			if tc.wantRequested == "" {

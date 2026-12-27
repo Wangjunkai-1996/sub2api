@@ -35,6 +35,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/tidwall/gjson"
 )
 
@@ -138,6 +139,7 @@ func normalizeGrokAccountTestMode(mode string) string {
 
 // AccountTestService handles account testing operations
 type AccountTestService struct {
+	candyRedis                *redis.Client
 	accountRepo               AccountRepository
 	geminiTokenProvider       *GeminiTokenProvider
 	claudeTokenProvider       *ClaudeTokenProvider
@@ -416,6 +418,31 @@ func (s *AccountTestService) applyClaudeAccountTestHeaders(req *http.Request, ac
 // modelID is optional - if empty, defaults to claude.DefaultTestModel
 // mode is optional - "compact" routes OpenAI accounts to the /responses/compact probe path
 // opts is optional media (image/audio data URLs for real generation / STT).
+// ProbeOpenAIOAuthAccount only performs the bounded text probe used by AUTH.
+// It retains failures and cooldowns and never runs successful-test recovery.
+// Media tests stay on the existing image-role /test route.
+func (s *AccountTestService) ProbeOpenAIOAuthAccount(c *gin.Context, accountID int64, modelID string) error {
+	initAccountTestLogger(c, accountID, modelID, AccountTestModeDefault)
+	account, err := s.accountRepo.GetByID(c.Request.Context(), accountID)
+	if err != nil {
+		return s.sendErrorAndEnd(c, "Account not found")
+	}
+	bindAccountTestPlatform(c, account)
+	if !account.IsOpenAIOAuth() || !supportsOpenAITextProbe(account, modelID) {
+		return s.sendErrorAndEnd(c, "Probe requires an OpenAI OAuth text account")
+	}
+	return s.testOpenAIAccountConnection(c, account, modelID, "", AccountTestModeDefault)
+}
+
+func supportsOpenAITextProbe(account *Account, modelID string) bool {
+	if account == nil || !account.IsOpenAI() {
+		return false
+	}
+	isOAuthOrAPIKey := account.IsOpenAIOAuth() || account.Type == AccountTypeAPIKey
+	return isOAuthOrAPIKey && !account.IsCredentialShadow() && !account.IsOpenAIAgentIdentity() &&
+		!account.IsSyntheticUITest() && !isOpenAIImageModel(account.GetMappedModel(modelID))
+}
+
 func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
 	initAccountTestLogger(c, accountID, modelID, mode)
 	ctx := c.Request.Context()
@@ -602,7 +629,7 @@ func (s *AccountTestService) testCNProviderChatCompletionsConnection(c *gin.Cont
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 	}
 
-	return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
+	return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken, nil)
 }
 
 // testClaudeAccountConnection tests an Anthropic Claude account's connection
@@ -890,6 +917,10 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 
 // testOpenAIAccountConnection tests an OpenAI account's connection
 func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string) error {
+	return s.runOpenAIAccountTest(c, account, modelID, prompt, mode, nil)
+}
+
+func (s *AccountTestService) runOpenAIAccountTest(c *gin.Context, account *Account, modelID, prompt, mode string, candy *CandyCheck) error {
 	ctx := c.Request.Context()
 	mode = normalizeAccountTestMode(mode)
 
@@ -962,7 +993,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
 		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
-			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
+			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken, candy)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
 	} else {
@@ -985,7 +1016,12 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// A standard Platform API connectivity test must not identify as Codex:
 	// an organization can have Responses access without Codex API-key access.
 	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
-	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
+	text := "hi"
+	if candy != nil {
+		text = candyPrompt
+		candy.Model = upstreamTestModelID
+	}
+	payload := createOpenAITextTestPayload(upstreamTestModelID, isOAuth, text)
 	if officialAPIKey {
 		delete(payload, "instructions")
 	}
@@ -1049,11 +1085,30 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		proxyURL = account.Proxy.URL()
 	}
 
+	if account.SelectedEgress != nil && account.SelectedEgress.Lease != nil {
+		releaseUse, useErr := account.SelectedEgress.Lease.AcquireUse()
+		if useErr != nil {
+			return s.sendErrorAndEnd(c, "账号出口租约已失效")
+		}
+		defer releaseUse()
+	}
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
+
 	defer func() { _ = resp.Body.Close() }()
+
+	// Observation only. Never apply probe headers, cooldowns or auth errors to the account.
+	if candy != nil {
+		if resp.StatusCode == http.StatusOK {
+			candy.readResponse(resp.Body)
+		} else {
+			candy.Reason = "http"
+			candy.HTTPStatus = resp.StatusCode
+		}
+		return nil
+	}
 
 	if isOAuth && s.accountRepo != nil {
 		if updates, err := extractOpenAICodexProbeUpdates(resp); err == nil && len(updates) > 0 {
@@ -2220,6 +2275,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	prompt string,
 	normalizedBaseURL string,
 	authToken string,
+	candy *CandyCheck,
 ) error {
 	ctx := c.Request.Context()
 	apiURL := buildOpenAIChatCompletionsURL(normalizedBaseURL)
@@ -2230,6 +2286,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
+	if candy != nil {
+		candy.Model = testModelID
+		prompt = candyPrompt
+	}
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
 	payloadBytes, _ := json.Marshal(payload)
 
@@ -2263,6 +2323,15 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if candy != nil {
+		if resp.StatusCode == http.StatusOK {
+			candy.readChat(resp.Body)
+		} else {
+			candy.Reason = "http"
+			candy.HTTPStatus = resp.StatusCode
+		}
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -2881,6 +2950,10 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 // createOpenAITestPayload creates a test payload for OpenAI Responses API
 func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
+	return createOpenAITextTestPayload(modelID, isOAuth, "hi")
+}
+
+func createOpenAITextTestPayload(modelID string, isOAuth bool, text string) map[string]any {
 	payload := map[string]any{
 		"model": modelID,
 		"input": []map[string]any{
@@ -2889,7 +2962,7 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
 				"content": []map[string]any{
 					{
 						"type": "input_text",
-						"text": "hi",
+						"text": text,
 					},
 				},
 			},
@@ -3166,6 +3239,10 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	}
 
 	baseURL := account.GetOpenAIBaseURL()
+	privateV2, supported := privateImageBaseURL(baseURL)
+	if privateV2 && !supported {
+		return s.sendErrorAndEnd(c, errPrivateImageBaseURL.Error())
+	}
 	if baseURL == "" {
 		baseURL = "https://api.openai.com"
 	}
@@ -3185,10 +3262,11 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: modelID})
 
 	// GPT Image models return base64 images by default and reject response_format.
+	const requestedImages = 1
 	payload := map[string]any{
 		"model":  modelID,
 		"prompt": prompt,
-		"n":      1,
+		"n":      requestedImages,
 	}
 	if size := account.OpenAIImageTestSize(); size != "" {
 		payload["size"] = size
@@ -3200,6 +3278,9 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+	if privateV2 {
+		req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(req.Context()))
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
@@ -3211,11 +3292,46 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		proxyURL = account.Proxy.URL()
 	}
 
+	finishImageHTTP := privateImageHTTP.begin(req, "self_test")
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	finishImageHTTP(resp, err)
 	if err != nil {
+		if privateV2 {
+			return s.sendErrorAndEnd(c, "Image service did not return a completed result")
+		}
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if privateV2 {
+		if !isPrivateImageV2JSON(resp) || (resp.StatusCode != http.StatusOK && resp.StatusCode < http.StatusBadRequest) {
+			return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+		}
+		limit := resolveUpstreamResponseReadLimit(s.cfg)
+		if resp.StatusCode != http.StatusOK {
+			limit = openAIUpstreamErrorBodyReadLimitForConfig(s.cfg)
+		}
+		body, readErr := readUpstreamResponseBodyLimited(resp.Body, limit)
+		if readErr != nil {
+			return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, protocolErr := privateImageV2ErrorBody(body, requestedImages)
+			if protocolErr != nil {
+				return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+			}
+			message := sanitizeOpenAIImagesFailureMessage(extractUpstreamErrorMessage(body), authToken, baseURL, proxyURL)
+			return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, message))
+		}
+		output, _, protocolErr := privateImageV2JSONBody(body, requestedImages)
+		for _, item := range output.Data {
+			s.sendEvent(c, TestEvent{Type: "image", ImageURL: "data:image/png;base64," + item.Base64, MimeType: "image/png"})
+		}
+		if protocolErr != nil {
+			return s.sendErrorAndEnd(c, errPrivateImageV2Protocol.Error())
+		}
+		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+		return nil
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

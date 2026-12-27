@@ -51,6 +51,10 @@ func (r compatibleImagesAccounts) ListModelAvailabilityCandidates(context.Contex
 	return r.accounts, nil
 }
 
+func (r compatibleImagesAccounts) ListAllWithFilters(context.Context, string, string, string, string, int64, string) ([]service.Account, error) {
+	return r.accounts, nil
+}
+
 type compatibleImagesUpstream struct {
 	service.HTTPUpstream
 	accountIDs []int64

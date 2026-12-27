@@ -333,7 +333,7 @@ func TestResponsesRequestFilteredRedirect(t *testing.T) {
 	}{
 		{"source", 1, 502, []string{"a.example"}},
 		{"alternate", 2, 400, []string{"a.example", "b.example"}},
-		{"disabled", 1, 400, []string{"a.example", "other.example"}},
+		{"disabled", 1, 502, []string{"a.example"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			transport := &filteredRedirectTransport{redirectAt: tc.at}
@@ -346,7 +346,7 @@ func TestResponsesRequestFilteredRedirect(t *testing.T) {
 			h.Responses(c)
 			require.Equal(t, tc.hosts, transport.hosts)
 			for _, disabled := range transport.disabled {
-				require.Equal(t, tc.name != "disabled", disabled)
+				require.True(t, disabled, "native Responses dispatch budget forbids redirects independently of the filtered retry feature")
 			}
 			require.Equal(t, tc.status, rec.Code, rec.Body.String())
 			require.Empty(t, f.logs.created)
@@ -481,6 +481,8 @@ func TestResponsesRequestFilteredTerminalCheck(t *testing.T) {
 				if id != 1 {
 					if tc.name == "hydrated revoked no gate" {
 						require.Equal(t, 1, state.reads[id])
+					} else if tc.name == "advanced projection" {
+						require.Equal(t, 3, state.reads[id], "advanced scheduling revalidates again after acquiring the slot")
 					} else {
 						require.Equal(t, 2, state.reads[id])
 					}

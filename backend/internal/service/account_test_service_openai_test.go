@@ -23,6 +23,7 @@ import (
 // --- shared test helpers ---
 
 type queuedHTTPUpstream struct {
+	proxyURLs []string
 	responses []*http.Response
 	requests  []*http.Request
 	tlsFlags  []bool
@@ -32,7 +33,8 @@ func (u *queuedHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*htt
 	return nil, fmt.Errorf("unexpected Do call")
 }
 
-func (u *queuedHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+func (u *queuedHTTPUpstream) DoWithTLS(req *http.Request, proxyURL string, _ int64, _ int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	u.proxyURLs = append(u.proxyURLs, proxyURL)
 	u.requests = append(u.requests, req)
 	u.tlsFlags = append(u.tlsFlags, profile != nil)
 	if len(u.responses) == 0 {
@@ -161,6 +163,29 @@ func TestAccountTestService_OpenAIOAuthTestNormalizesGPT56Alias(t *testing.T) {
 	body, err := io.ReadAll(upstream.requests[0].Body)
 	require.NoError(t, err)
 	require.Equal(t, "gpt-5.6-sol", gjson.GetBytes(body, "model").String())
+}
+
+func TestAccountTestService_OpenAIRetiredTicketsNeverGateOrInject(t *testing.T) {
+	for _, legacyState := range []string{"", "retired-state"} {
+		t.Run(legacyState, func(t *testing.T) {
+			ctx, _ := newTestContext()
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{
+				newJSONResponse(http.StatusOK, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\"}\n\n"),
+			}}
+			svc := &AccountTestService{httpUpstream: upstream, openaiGatewayService: &OpenAIGatewayService{}}
+			account := &Account{
+				ID: 91, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "test-token"},
+				Extra: map[string]any{
+					"codex_ticket_config":           map[string]any{"enabled": true, "model": "gpt-6-astra"},
+					"codex_turn_ticket:gpt-6-astra": map[string]any{"state": legacyState},
+				},
+			}
+			require.NoError(t, svc.testOpenAIAccountConnection(ctx, account, "gpt-6-astra", "", ""))
+			require.Len(t, upstream.requests, 1)
+			require.Empty(t, upstream.requests[0].Header.Get(openAICodexTurnStateHeader))
+		})
+	}
 }
 
 func TestAccountTestService_OpenAIShadowUsesParentCredentialsAndShadowModel(t *testing.T) {

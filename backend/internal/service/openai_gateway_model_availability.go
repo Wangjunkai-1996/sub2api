@@ -78,6 +78,7 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 		}
 
 		diag := ModelAvailabilityDiagnosis{}
+		privateImagesOnly := !poolActive && cachePlatform == PlatformOpenAI && IsGPTImageGenerationModel(requestedModel)
 		var earliestRecovery time.Duration
 		// A supporting account with no persisted cooldown is waiting on a runtime
 		// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
@@ -96,6 +97,12 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 			}
 			if supported {
 				diag.HasModelSupport = true
+				if privateImagesOnly {
+					account := &accounts[i]
+					private, valid := privateImageBaseURL(account.GetOpenAIBaseURL())
+					privateImagesOnly = account.IsOpenAIApiKey() && private && valid &&
+						!account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses)
+				}
 				if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
 					if earliestRecovery == 0 || remaining < earliestRecovery {
 						earliestRecovery = remaining
@@ -105,6 +112,7 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 				}
 			}
 		}
+		diag.PrivateImagesOnly = diag.HasModelSupport && privateImagesOnly
 		if hasUncooledCandidate {
 			earliestRecovery = 0
 		}

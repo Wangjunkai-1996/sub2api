@@ -300,6 +300,10 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	token string,
 ) (*http.Request, []byte, error) {
 	body = stripDeferredToolCacheControl(body)
+	if isAnthropicMessagesEndpoint(c) {
+		body = injectAnthropicMetadataUserID(ctx, account, body)
+	}
+
 	// 与 buildUpstreamRequest 同源的 base 协议化：CN/多协议账号按协议 base 拼
 	// /v1/messages（无 ?beta=true）；classic anthropic 保持
 	// GetBaseURL()+"/v1/messages?beta=true"。认证 / clamp 与本次实际选用的 base 同源。

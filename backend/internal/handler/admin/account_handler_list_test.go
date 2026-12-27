@@ -3,6 +3,7 @@ package admin
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -20,14 +21,23 @@ func TestAccountHandlerListLiteUsesCompactDTOAndETag(t *testing.T) {
 	router, adminSvc := setupAccountListRouter()
 	now := time.Now().UTC()
 	groupID := int64(77)
+	egressBindings := []service.AccountEgressBinding{
+		accountHandlerEgressBinding(501, 101, 201, "51.81.109.154", service.DefaultDirectEgressRuntimeScope),
+		accountHandlerEgressBinding(501, 102, 202, "67.215.237.47", service.DefaultDirectEgressRuntimeScope),
+		accountHandlerEgressBinding(501, 103, 203, "104.223.77.152", service.DefaultDirectEgressRuntimeScope),
+	}
+	for i := range egressBindings {
+		egressBindings[i].Route.VerifiedAt = &now
+	}
 	adminSvc.accounts = []service.Account{{
 		ID: 501, Name: "compact-account", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
 		Credentials: map[string]any{"email": "compact@example.com", "access_token": strings.Repeat("x", 4096)},
 		Extra:       map[string]any{"privacy_mode": "training_off"}, Status: service.StatusActive,
-		Schedulable: true, Concurrency: 4, GroupIDs: []int64{groupID},
-		Groups:        []*service.Group{{ID: groupID, Name: "codex", Platform: service.PlatformOpenAI}},
-		AccountGroups: []service.AccountGroup{{AccountID: 501, GroupID: groupID, Priority: 2, Group: &service.Group{ID: groupID, Name: "codex", Platform: service.PlatformOpenAI}}},
-		CreatedAt:     now, UpdatedAt: now,
+		Schedulable: true, Concurrency: 4, EgressMode: service.EgressModePool, EgressRevision: 9, GroupIDs: []int64{groupID},
+		EgressBindings: egressBindings,
+		Groups:         []*service.Group{{ID: groupID, Name: "codex", Platform: service.PlatformOpenAI}},
+		AccountGroups:  []service.AccountGroup{{AccountID: 501, GroupID: groupID, Priority: 2, Group: &service.Group{ID: groupID, Name: "codex", Platform: service.PlatformOpenAI}}},
+		CreatedAt:      now, UpdatedAt: now,
 	}}
 
 	rec := httptest.NewRecorder()
@@ -47,6 +57,23 @@ func TestAccountHandlerListLiteUsesCompactDTOAndETag(t *testing.T) {
 	require.Equal(t, float64(501), liteItem["id"])
 	require.Equal(t, []any{float64(groupID)}, liteItem["group_ids"])
 	require.Equal(t, true, liteItem["schedulable"])
+	require.Equal(t, service.EgressModePool, liteItem["egress_mode"])
+	require.Equal(t, float64(9), liteItem["egress_revision"])
+	egressSummary, ok := liteItem["egress_summary"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, float64(3), egressSummary["configured_route_count"])
+	require.Equal(t, float64(3), egressSummary["eligible_route_count"])
+	require.Equal(t, float64(4), egressSummary["concurrency_per_egress"])
+	require.Equal(t, float64(12), egressSummary["effective_capacity"])
+	routes, ok := egressSummary["routes"].([]any)
+	require.True(t, ok)
+	require.Len(t, routes, 3)
+	egressPool, ok := liteItem["egress_pool"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, float64(4), egressPool["concurrency_per_egress"])
+	routeIDs, ok := egressPool["route_ids"].([]any)
+	require.True(t, ok)
+	require.Len(t, routeIDs, 3)
 	require.NotContains(t, liteItem, "groups")
 	require.NotContains(t, liteItem, "account_groups")
 	credentials, ok := liteItem["credentials"].(map[string]any)
@@ -404,4 +431,76 @@ func TestAccountHandlerListSchedulerScoreIgnoresPagination(t *testing.T) {
 	require.Equal(t, int64(301), payload.Data.Items[0].ID)
 	require.Less(t, payload.Data.Items[0].SchedulerScore.BaseScore, 3.75)
 	require.Empty(t, payload.Data.Items[0].SchedulerScores)
+}
+
+type accountListRecoveryCache struct {
+	service.ConcurrencyCache
+	phase   string
+	samples int
+}
+
+func (*accountListRecoveryCache) GetAccountConcurrencyBatch(context.Context, []int64) (map[int64]int, error) {
+	return nil, nil
+}
+func (c *accountListRecoveryCache) GetOpenAI429RecoveryBatch(_ context.Context, ids []int64) (map[int64]*service.OpenAI429Status, error) {
+	return map[int64]*service.OpenAI429Status{ids[0]: {Phase: c.phase}}, nil
+}
+
+func TestAccountHandlerListRecoveryChangesETag(t *testing.T) {
+	adminSvc := newStubAdminService()
+	adminSvc.accounts = []service.Account{{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}}
+	cache := &accountListRecoveryCache{}
+	handler := &AccountHandler{adminService: adminSvc, concurrencyService: service.NewConcurrencyService(cache)}
+	router := gin.New()
+	router.GET("/accounts", handler.List)
+	for _, query := range []string{"", "?lite=1"} {
+		etag := ""
+		for _, phase := range []string{"pending", "probing"} {
+			cache.phase = phase
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/accounts"+query, nil)
+			req.Header.Set("If-None-Match", etag)
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Contains(t, rec.Body.String(), `"openai_429":{"phase":"`+phase+`"}`)
+			etag = rec.Header().Get("ETag")
+			require.NotEmpty(t, etag)
+		}
+	}
+}
+
+func (c *accountListRecoveryCache) GetOpenAIConcurrencyStatsBatch(_ context.Context, ids []int64) (map[int64]*service.OpenAIConcurrencyStats, error) {
+	if c.samples == 0 {
+		return nil, nil
+	}
+	return map[int64]*service.OpenAIConcurrencyStats{ids[0]: {Samples: c.samples, Recommended: 35, Last: &service.OpenAIConcurrencyLimit{Current: 42}}}, nil
+}
+
+func TestAccountHandlerListConcurrencyStatsETag(t *testing.T) {
+	adminSvc := newStubAdminService()
+	adminSvc.accounts = []service.Account{{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Concurrency: 50}}
+	cache := &accountListRecoveryCache{}
+	handler := &AccountHandler{adminService: adminSvc, concurrencyService: service.NewConcurrencyService(cache)}
+	router := gin.New()
+	router.GET("/accounts", handler.List)
+	for _, query := range []string{"", "?lite=1"} {
+		etag := ""
+		for _, samples := range []int{0, 100, 101, 0} {
+			cache.samples = samples
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/accounts"+query, nil)
+			req.Header.Set("If-None-Match", etag)
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			if samples == 0 {
+				require.NotContains(t, rec.Body.String(), "openai_concurrency")
+			} else {
+				require.Contains(t, rec.Body.String(), `"current":42`)
+				require.Contains(t, rec.Body.String(), `"recommended":35`)
+				require.Contains(t, rec.Body.String(), `"concurrency":50`)
+			}
+			etag = rec.Header().Get("ETag")
+			require.NotEmpty(t, etag)
+		}
+	}
 }
