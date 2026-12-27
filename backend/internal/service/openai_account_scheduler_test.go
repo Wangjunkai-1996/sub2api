@@ -2493,6 +2493,16 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseSticky(
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}
+
+	// Selecting a continuation never commits a session binding while the
+	// account is still busy. The caller can abandon the wait without a write.
+	svc.concurrencyService = NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{account.ID: false}})
+	selection, _, err = svc.SelectAccountWithScheduler(ctx, &groupID, "resp_prev_001", "pending", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.WaitPlan)
+	require.False(t, selection.Acquired)
+	require.NotContains(t, cache.sessionBindings, "openai:pending")
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionSticky(t *testing.T) {

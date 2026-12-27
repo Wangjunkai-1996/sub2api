@@ -36,6 +36,9 @@ type Usage struct {
 }
 
 type RelayResult struct {
+	// UnfinishedTurn is separate from the connection totals and the previous
+	// terminal response ID. Only a known active response can be attributed.
+	UnfinishedTurn        *RelayTurnResult
 	RequestModel          string
 	ResponseModel         string
 	ResponseModelConflict bool
@@ -389,7 +392,19 @@ func Relay(
 	<-upstreamDone
 
 	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, nowFn()))
-	enrichResult(&result, state, nowFn().Sub(startAt))
+	endedAt := nowFn()
+	enrichResult(&result, state, endedAt.Sub(startAt))
+	// The adapter has one image counter per turn. If multiple upstream IDs
+	// are still open, none can safely claim the accumulated images or usage.
+	if id := openAIWSRelayActiveTurnID(state); len(state.turnTimingByID) == 1 && id != "" && id != state.lastResponseID {
+		timing := state.activeTurn
+		result.UnfinishedTurn = &RelayTurnResult{
+			RequestID: id, RequestModel: result.RequestModel, Usage: state.turnUsage,
+			ResponseModel: relayTurnResponseModel(timing), ResponseModelConflict: timing.responseModelConflict,
+			StartedAt: timing.startAt, Duration: max(endedAt.Sub(timing.startAt), 0),
+			FirstTokenMs: openAIWSRelayCloneIntPtr(timing.firstTokenMs),
+		}
+	}
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
 	result.UpstreamToClientFrames = upstreamToClientFrames.Load()
 	result.DroppedDownstreamFrames = droppedDownstreamFrames.Load()

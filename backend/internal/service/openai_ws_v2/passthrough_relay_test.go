@@ -362,7 +362,7 @@ func TestRelay_UpstreamNormalCloseBeforeTerminalIsFailure(t *testing.T) {
 			},
 			{
 				msgType: coderws.MessageText,
-				payload: []byte(`{"type":"response.in_progress","response":{"id":"resp_incomplete","status":"in_progress"}}`),
+				payload: []byte(`{"type":"response.in_progress","response":{"id":"resp_incomplete","status":"in_progress","usage":{"input_tokens":7}}}`),
 			},
 		}, true),
 		err: coderws.CloseError{Code: coderws.StatusNormalClosure},
@@ -380,6 +380,28 @@ func TestRelay_UpstreamNormalCloseBeforeTerminalIsFailure(t *testing.T) {
 	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
 	require.Empty(t, result.TerminalEventType)
 	require.Len(t, clientConn.Writes(), 2)
+	require.NotNil(t, result.UnfinishedTurn)
+	require.Equal(t, "resp_incomplete", result.UnfinishedTurn.RequestID)
+	require.Equal(t, 7, result.UnfinishedTurn.Usage.InputTokens)
+	require.Zero(t, result.Usage, "connection totals contain only settled turns")
+	require.Empty(t, result.RequestID, "the unfinished response is not a completed turn")
+}
+
+func TestRelay_InterruptedTurnWithConflictingResponseIDsIsUnattributed(t *testing.T) {
+	t.Parallel()
+
+	client := newPassthroughTestFrameConn(nil, false)
+	upstream := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.created","response":{"id":"resp_a"}}`)},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.output_item.done","item":{"type":"image_generation_call","result":"image"}}`)},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.in_progress","response":{"id":"resp_b"}}`)},
+	}, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result, exit := Relay(ctx, client, upstream, []byte(`{"type":"response.create","model":"gpt-5.4","input":[]}`), RelayOptions{})
+	require.NotNil(t, exit)
+	require.Len(t, client.Writes(), 3)
+	require.Nil(t, result.UnfinishedTurn, "a later ID cannot take ownership of an earlier image")
 }
 
 func TestRelay_ClientDisconnect(t *testing.T) {

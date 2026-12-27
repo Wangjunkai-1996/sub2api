@@ -181,13 +181,28 @@ func bridgeHistoryTestCompleted(id string) string {
 }
 
 func TestOpenAIWSHTTPBridgeCompactionContinuation(t *testing.T) {
+	t.Run("encrypted window stays on its account", func(t *testing.T) {
+		testBridgeCompactionContinuation(t, true)
+	})
+	t.Run("missing window keeps self-contained replay", func(t *testing.T) {
+		testBridgeCompactionContinuation(t, false)
+	})
+}
+
+func testBridgeCompactionContinuation(t *testing.T, encrypted bool) {
+	const first = `{"type":"message","role":"user","content":"first"}`
 	const compacted = `{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"}`
 	const update = `{"type":"configuration_update","reasoning":{"effort":"high"}}`
 	const next = `{"type":"message","role":"user","content":"next"}`
 	const trigger = `{"type":"compaction_trigger"}`
+	output, history := "", first
+	if encrypted {
+		output = compacted + "," + update
+		history = output
+	}
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		bridgeHistoryTestResponse(http.StatusOK, bridgeHistoryTestCompleted("resp_first")),
-		bridgeHistoryTestResponse(http.StatusOK, `data: {"type":"response.completed","response":{"id":"resp_compact","output":[`+compacted+`,`+update+`]}}`+"\n\n"),
+		bridgeHistoryTestResponse(http.StatusOK, `data: {"type":"response.completed","response":{"id":"resp_compact","output":[`+output+`]}}`+"\n\n"),
 		bridgeHistoryTestResponse(http.StatusOK, bridgeHistoryTestCompleted("resp_next")),
 		bridgeHistoryTestResponse(http.StatusTooManyRequests, `{"error":{"message":"rate limited"}}`),
 	}}
@@ -218,7 +233,7 @@ func TestOpenAIWSHTTPBridgeCompactionContinuation(t *testing.T) {
 		require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(frame)))
 	}
 	for _, turn := range []struct{ parent, input, id string }{
-		{"", `{"type":"message","role":"user","content":"first"}`, "resp_first"},
+		{"", first, "resp_first"},
 		{"resp_first", trigger, "resp_compact"},
 		{"resp_compact", next, "resp_next"},
 	} {
@@ -227,7 +242,7 @@ func TestOpenAIWSHTTPBridgeCompactionContinuation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, turn.id, gjson.GetBytes(event, "response.id").String())
 	}
-	// A fresh compaction must still work, including a retry on another account.
+	// A fresh compaction must work on this account even if its history cannot move.
 	send("resp_next", trigger)
 	select {
 	case err = <-done:
@@ -236,12 +251,17 @@ func TestOpenAIWSHTTPBridgeCompactionContinuation(t *testing.T) {
 	}
 	require.Len(t, upstream.bodies, 4)
 	require.Equal(t, "compaction_trigger", gjson.GetBytes(upstream.bodies[1], "input.1.type").String())
-	require.JSONEq(t, "["+compacted+","+update+","+next+"]", gjson.GetBytes(upstream.bodies[2], "input").Raw)
+	require.JSONEq(t, "["+history+","+next+"]", gjson.GetBytes(upstream.bodies[2], "input").Raw)
+	wantInput := "[" + history + "," + next + "," + trigger + "]"
+	require.JSONEq(t, wantInput, gjson.GetBytes(upstream.bodies[3], "input").Raw)
 	retry, ok := OpenAIWSCurrentTurnRetryPayload(err)
-	require.True(t, ok, "expected retry payload, got %v", err)
-	for _, body := range [][]byte{upstream.bodies[3], retry} {
-		require.JSONEq(t, "["+compacted+","+update+","+next+","+trigger+"]", gjson.GetBytes(body, "input").Raw)
+	require.True(t, ok, "expected current-turn failover, got %v", err)
+	if encrypted {
+		require.Nil(t, retry, "compaction encrypted by one account must never be replayed on another")
+		return
 	}
+	require.JSONEq(t, wantInput, gjson.GetBytes(retry, "input").Raw)
+	require.False(t, gjson.GetBytes(retry, "previous_response_id").Exists())
 }
 
 func TestOpenAIWSHTTPBridgeCompactionHistory(t *testing.T) {

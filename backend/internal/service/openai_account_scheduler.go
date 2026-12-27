@@ -340,6 +340,8 @@ type openAISelectionProbeBudget struct {
 	lastEgressAdmissionErr error
 	limited                bool
 	stickyAdmissionFull    bool
+	weightedStickyChecked  bool
+	weightedStickyPreserve bool
 }
 
 func newOpenAISelectionProbeBudget() *openAISelectionProbeBudget {
@@ -580,7 +582,7 @@ func (s *defaultOpenAIAccountScheduler) attemptPreviousResponseLayer(
 			decision.StickyPreviousHit = true
 			decision.SelectedAccountID = selection.Account.ID
 			decision.SelectedAccountType = selection.Account.Type
-			if req.SessionHash != "" {
+			if selection.Acquired && req.SessionHash != "" {
 				_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, selection.Account.ID)
 			}
 			return selection, true, nil
@@ -1492,7 +1494,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 			release(result)
 			break
 		}
-		fresh, recheckErr := s.service.recheckSelectedOpenAIAccountFromDB(ctx, fresh, req.GroupID, req.Platform, req.RequestedModel, false, req.RequiredCapability)
+		fresh, recheckErr := s.recheckSelectionCandidate(ctx, fresh, req, false, budget)
 		if err := ctx.Err(); err != nil {
 			release(result)
 			return nil, compactBlocked, err
@@ -1541,18 +1543,15 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 				continue
 			}
 		}
-		preserveSticky := budget.preserveStickyBinding(req) || s.shouldPreserveWeightedSticky(ctx, req, fresh.ID)
-		if req.SessionHash != "" && !preserveSticky {
-			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, fresh.ID)
-		}
-		selection, selectErr := s.service.newAcquiredSelectionResult(ctx, req.GroupID, selectionAccount(result, fresh), result.ReleaseFunc)
+		preserveSticky := budget.preserveStickyBinding(req) || s.shouldPreserveWeightedSticky(ctx, req, fresh.ID, budget)
+		selection, selectErr := s.finishAcquiredSelection(ctx, req, result, fresh, preserveSticky)
 		if isAccountEgressAdmissionError(selectErr) {
 			budget.recordEgressAdmissionFailure(ctx, s.service.settingService, fresh, selectErr)
 			budget.recordStickyAdmissionFull(req, fresh.ID, selectErr)
 			lastEgressAdmissionErr = preferEarlierOpenAI429Cooldown(lastEgressAdmissionErr, selectErr)
 			continue
 		}
-		return markPreserveStickyBinding(selection, preserveSticky), compactBlocked, selectErr
+		return selection, compactBlocked, selectErr
 	}
 	if lastEgressAdmissionErr != nil {
 		return nil, compactBlocked, lastEgressAdmissionErr
@@ -1602,10 +1601,44 @@ func (s *defaultOpenAIAccountScheduler) shouldPreserveSticky(
 	)
 }
 
+// A slot can still be rejected during final route hydration or recovery admission.
+// Do not change the durable session until those checks have succeeded.
+func (s *defaultOpenAIAccountScheduler) finishAcquiredSelection(ctx context.Context, req OpenAIAccountScheduleRequest, result *AcquireResult, account *Account, preserve bool) (*AccountSelectionResult, error) {
+	selection, err := s.service.newAcquiredSelectionResult(ctx, req.GroupID, selectionAccount(result, account), result.ReleaseFunc)
+	if err != nil {
+		return nil, err
+	}
+	if req.SessionHash != "" && !preserve {
+		_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, selection.Account.ID)
+	}
+	return markPreserveStickyBinding(selection, preserve), nil
+}
+
+// A stale weighted sticky may be rejected because the account was disabled or
+// just because its model mapping changed. Make both decisions on the same DB
+// snapshot, keeping the original model-specific gates before using the account.
+func (s *defaultOpenAIAccountScheduler) recheckSelectionCandidate(ctx context.Context, account *Account, req OpenAIAccountScheduleRequest, requireCompact bool, budget *openAISelectionProbeBudget) (*Account, error) {
+	if !req.StickyWeighted || account.ID != req.StickyAccountID || req.RequestedModel == "" || openAICompositePoolActive(ctx) {
+		return s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, requireCompact, req.RequiredCapability)
+	}
+	ctx = s.service.withOpenAIVideoSchedulingChannelContext(ctx, req.GroupID)
+	latest, err := s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, "", requireCompact, req.RequiredCapability)
+	if err != nil {
+		return nil, err
+	}
+	budget.weightedStickyChecked = true
+	budget.weightedStickyPreserve = s.service.shouldPreserveCheckedSticky(ctx, latest, req.GroupID, req.RequestedModel, req.RequireCompact, req.RequiredImageCapability, req.RequiredTransport)
+	if latest == nil || !isOpenAICompatibleAccountEligibleForRequestBeforeProfit(ctx, latest, req.Platform, req.RequestedModel, requireCompact, req.RequiredCapability) || s.service.isOpenAIAccountRequestRuntimeBlocked(latest, req.RequestedModel, requireCompact) {
+		return nil, nil
+	}
+	return latest, nil
+}
+
 func (s *defaultOpenAIAccountScheduler) shouldPreserveWeightedSticky(
 	ctx context.Context,
 	req OpenAIAccountScheduleRequest,
 	selectedAccountID int64,
+	budget *openAISelectionProbeBudget,
 ) bool {
 	if req.StickyAccountID <= 0 {
 		return false
@@ -1618,6 +1651,9 @@ func (s *defaultOpenAIAccountScheduler) shouldPreserveWeightedSticky(
 	}
 	if _, excluded := req.ExcludedIDs[req.StickyAccountID]; excluded {
 		return false
+	}
+	if budget.weightedStickyChecked {
+		return budget.weightedStickyPreserve
 	}
 	stickyAcc, err := s.service.getSchedulableAccount(ctx, req.StickyAccountID)
 	if err != nil || stickyAcc == nil || compositePoolPlatformDenied(ctx, stickyAcc.Platform) {
@@ -1656,18 +1692,22 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 		if !s.isAccountRequestCompatible(ctx, account, *req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 			continue
 		}
-		origAccount := account
 		if !s.consumeOpenAISelectionDBRecheck(budget) {
 			continue
 		}
-		account, err = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
+		origAccount := account
+		account, err = s.recheckSelectionCandidate(ctx, account, *req, req.RequireCompact, budget)
 		if err != nil {
 			return nil, err
 		}
 		if account == nil {
 			budget.rejectEligibility(accountID)
 			if accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" && !req.PreserveStickyBinding {
-				if s.shouldPreserveSticky(ctx, origAccount, *req) {
+				preserve := budget.weightedStickyPreserve
+				if !budget.weightedStickyChecked {
+					preserve = s.shouldPreserveSticky(ctx, origAccount, *req)
+				}
+				if preserve {
 					req.PreserveStickyBinding = true
 				} else {
 					_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, req.SessionHash)
@@ -1715,13 +1755,9 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 			}
 			return nil, acquireErr
 		}
-		preserveSticky := budget.preserveStickyBinding(*req) || s.shouldPreserveWeightedSticky(ctx, *req, account.ID)
+		preserveSticky := budget.preserveStickyBinding(*req) || s.shouldPreserveWeightedSticky(ctx, *req, account.ID, budget)
 		if result != nil && result.Acquired {
-			if req.SessionHash != "" && !preserveSticky {
-				_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, account.ID)
-			}
-			selection, err := s.service.newAcquiredSelectionResult(ctx, req.GroupID, selectionAccount(result, account), result.ReleaseFunc)
-			return markPreserveStickyBinding(selection, preserveSticky), err
+			return s.finishAcquiredSelection(ctx, *req, result, account, preserveSticky)
 		}
 		if s.service.concurrencyService != nil && !accountUsesEnforcedEgressPool(ctx, s.service.settingService, account) {
 			cfg := s.service.schedulingConfig()
@@ -2289,7 +2325,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 				}
 				return nil, candidateCount, topK, loadSkew, noAvailableOpenAISelectionError(req.RequestedModel, compactBlocked, filterStats.summary("selection_order_exhausted"))
 			}
-			fresh, err := s.service.recheckSelectedOpenAIAccountFromDB(ctx, fresh, req.GroupID, req.Platform, req.RequestedModel, false, req.RequiredCapability)
+			fresh, err := s.recheckSelectionCandidate(ctx, fresh, req, false, budget)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, candidateCount, topK, loadSkew, ctxErr
 			}
@@ -2305,7 +2341,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 				budget.rejectEligibility(candidate.account.ID)
 				continue
 			}
-			preserveSticky := budget.preserveStickyBinding(req) || s.shouldPreserveWeightedSticky(ctx, req, fresh.ID)
+			preserveSticky := budget.preserveStickyBinding(req) || s.shouldPreserveWeightedSticky(ctx, req, fresh.ID, budget)
 			if budget != nil {
 				if _, rejected := budget.recoveryRejected[fresh.ID]; rejected {
 					continue
@@ -2332,8 +2368,8 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 					continue
 				}
 				if acquireErr == nil && result != nil && result.Acquired {
-					selection, selectErr := s.service.newAcquiredSelectionResult(ctx, req.GroupID, selectionAccount(result, fresh), result.ReleaseFunc)
-					return markPreserveStickyBinding(selection, preserveSticky), candidateCount, topK, loadSkew, selectErr
+					selection, selectErr := s.finishAcquiredSelection(ctx, req, result, fresh, preserveSticky)
+					return selection, candidateCount, topK, loadSkew, selectErr
 				}
 				if isAccountEgressAdmissionError(acquireErr) {
 					budget.recordEgressAdmissionFailure(ctx, s.service.settingService, fresh, acquireErr)
@@ -3139,7 +3175,7 @@ func (s *OpenAIGatewayService) selectBoundOpenAIResponseEgress(
 	decision.StickyPreviousHit = true
 	decision.SelectedAccountID = selection.Account.ID
 	decision.SelectedAccountType = selection.Account.Type
-	if sessionHash != "" {
+	if selection.Acquired && sessionHash != "" {
 		_ = s.bindOpenAIStickySessionDuringSelection(ctx, groupID, sessionHash, selection.Account.ID)
 	}
 	return selection, decision, true, nil

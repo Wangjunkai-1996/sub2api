@@ -231,14 +231,18 @@ func TestAdvancedSchedulerEgressAdmissionClassifiesBeforeProbeBudget(t *testing.
 		}, nil
 	})
 
+	cache := &schedulerTestGatewayCache{}
+	svc.cache = cache
 	requestGroupID := groupID
 	selection, _, err := svc.SelectAccountWithScheduler(
-		context.Background(), &requestGroupID, "", "", "gpt-5.1", nil,
+		context.Background(), &requestGroupID, "", "waitable", "gpt-5.1", nil,
 		OpenAIUpstreamTransportAny, false,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.Equal(t, waitableID, selection.Account.ID)
+	require.Equal(t, waitableID, cache.sessionBindings["openai:waitable"])
+	require.Equal(t, waitable.EgressBindings[0].RouteID, cache.sessionBindings[openAISessionEgressAffinityCacheKey("waitable")])
 	require.Zero(t, attempts[hardBlockedID], "hard-blocked candidates must never be probed")
 	require.Equal(t, 1, attempts[waitableID], "waitable fallback must remain reachable after the probe budget is exhausted")
 	for offset := 1; offset <= immediateCount; offset++ {

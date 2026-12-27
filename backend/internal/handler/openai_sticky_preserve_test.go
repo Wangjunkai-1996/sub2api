@@ -169,3 +169,47 @@ func TestAcquireResponsesAccountSlot_PreservesStickyBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectAccountWithSchedulerForImages_QueuedAdmissionBindsFirstPassAccount(t *testing.T) {
+	groupID := int64(93015)
+	const sessionHash = "image-size-all-queued"
+	first := service.Account{
+		ID: 81171, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID},
+	}
+	second := first
+	second.ID = 81172
+	second.Extra = map[string]any{service.AccountExtraOpenAIImageSizeTiers: []string{"4K"}}
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	cfg.Gateway.Scheduling.FallbackWaitTimeout = time.Second
+	cfg.Gateway.Scheduling.FallbackMaxWaiting = 2
+	cache := &stickyPreserveGatewayCache{}
+	// Both image size passes and the handler's quick attempt are busy.
+	slots := &helperConcurrencyCacheStub{accountSeq: []bool{false, false, false, true}}
+	concurrency := service.NewConcurrencyService(slots)
+	gw := service.NewOpenAIGatewayService(
+		stickyPreserveAccountRepo{accounts: []service.Account{first, second}},
+		nil, nil, nil, nil, nil, cache, cfg, nil, concurrency,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	h := &OpenAIGatewayHandler{gatewayService: gw, concurrencyHelper: NewConcurrencyHelper(concurrency, SSEPingFormatNone, 0)}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	ctx := service.WithOpenAIImageSizeRouting(service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context())), "")
+	c.Request = c.Request.WithContext(ctx)
+	selection, _, err := gw.SelectAccountWithSchedulerForImages(ctx, &groupID, sessionHash, "gpt-image-2", nil, service.OpenAIImagesCapabilityNative)
+	require.NoError(t, err)
+	require.NotNil(t, selection.WaitPlan)
+	require.Equal(t, first.ID, selection.WaitPlan.AccountID)
+	require.NotContains(t, cache.bindings, "openai:"+sessionHash)
+
+	streamStarted := false
+	release, result := h.acquireOpenAIAccountSlot(c, &groupID, sessionHash, selection, false, &streamStarted, zap.NewNop(), nil)
+	require.Equal(t, openAISlotAcquireOK, result)
+	require.NotNil(t, release)
+	release()
+	require.Equal(t, 1, slots.accountWaitReleases)
+	require.Equal(t, 1, slots.accountReleaseCalls)
+	require.Equal(t, first.ID, cache.bindings["openai:"+sessionHash])
+}

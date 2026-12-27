@@ -448,7 +448,7 @@ func TestOpenAIGatewayHandler_ImageGeneration400SafetyExcludedFromBanCount(t *te
 		require.Zero(t, log.ViolationCount)
 	})
 
-	t.Run("codex_passive_image_gen_namespace_text_400_still_counts_as_openai_safety", func(t *testing.T) {
+	t.Run("codex_passive_image_gen_namespace_text_400_is_log_only_openai_safety", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 		body := []byte(`{"model":"gpt-5.4","tools":[{"type":"namespace","name":"image_gen"}],"input":"text prompt violating usage policy"}`)
@@ -467,8 +467,11 @@ func TestOpenAIGatewayHandler_ImageGeneration400SafetyExcludedFromBanCount(t *te
 
 		log := modRepo.snapshot()[2]
 		require.Equal(t, service.ContentModerationActionOpenAISafety, log.Action)
-		require.Equal(t, "post_upstream", log.Mode)
-		require.Equal(t, 1, log.ViolationCount)
+		require.Equal(t, "openai_safety:invalid_prompt", log.HighestCategory)
+		require.Equal(t, service.ContentModerationModeRiskControlLogOnly, log.Mode)
+		require.Zero(t, log.ViolationCount)
+		require.False(t, log.EmailSent)
+		require.False(t, log.AutoBanned)
 	})
 
 	t.Run("aliased_upstream_image_model_200_refusal_stays_log_only_image_safety", func(t *testing.T) {

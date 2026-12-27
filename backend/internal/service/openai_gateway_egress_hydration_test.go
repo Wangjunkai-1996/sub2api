@@ -170,6 +170,17 @@ func TestOpenAISelectionFailsClosedWhenAuthoritativeEgressVersionChanges(t *test
 	require.ErrorIs(t, err, ErrAccountEgressConfigStale)
 	require.Nil(t, selection)
 	require.Equal(t, 1, released)
+
+	// The scheduler must not create a durable binding for this rejected slot.
+	cache := &schedulerTestGatewayCache{}
+	service.cache = cache
+	scheduler := &defaultOpenAIAccountScheduler{service: service}
+	result := &AcquireResult{Acquired: true, Account: selectedProjection, Egress: resolved, ReleaseFunc: func() { released++ }}
+	selection, err = scheduler.finishAcquiredSelection(context.Background(), OpenAIAccountScheduleRequest{SessionHash: "stale"}, result, selectedProjection, false)
+	require.ErrorIs(t, err, ErrAccountEgressConfigStale)
+	require.Nil(t, selection)
+	require.Equal(t, 2, released)
+	require.Empty(t, cache.sessionBindings)
 }
 
 func TestOpenAISelectionNeverFallsBackToDirectWhenSelectedProxyIsUnavailable(t *testing.T) {

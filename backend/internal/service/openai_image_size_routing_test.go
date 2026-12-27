@@ -340,7 +340,7 @@ func TestSelectAccountWithSchedulerForImages_SpilloverReplacesClearedStaleBindin
 	}
 }
 
-func TestSelectAccountWithSchedulerForImages_AllPassesQueuedKeepBindingOnReturnedAccount(t *testing.T) {
+func TestSelectAccountWithSchedulerForImages_AllPassesQueuedDeferBindingUntilAdmission(t *testing.T) {
 	for _, mode := range openAIImageSizeSchedulerModes {
 		t.Run(mode.name, func(t *testing.T) {
 			groupID := int64(93015)
@@ -367,12 +367,10 @@ func TestSelectAccountWithSchedulerForImages_AllPassesQueuedKeepBindingOnReturne
 			require.NoError(t, err)
 			require.Equal(t, int64(81171), selection.Account.ID)
 			require.NotNil(t, selection.WaitPlan)
-			bound, ok := cache.sessionBindings["openai:"+sessionHash]
-			if mode.loadBatch {
-				require.False(t, ok, "a queued selection does not bind the session")
-			} else {
-				require.Equal(t, int64(81171), bound, "eager sequential binding stays on the returned queued account")
-			}
+			require.Equal(t, selection.Account.ID, selection.WaitPlan.AccountID)
+			require.False(t, selection.Acquired)
+			require.False(t, selection.PreserveStickyBinding())
+			require.NotContains(t, cache.sessionBindings, "openai:"+sessionHash, "a queued selection must not bind before admission")
 		})
 	}
 }

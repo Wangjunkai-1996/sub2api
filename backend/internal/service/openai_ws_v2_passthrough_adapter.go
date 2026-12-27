@@ -60,6 +60,12 @@ func (t *openAIWSPassthroughImageTracker) Observe(msgType coderws.MessageType, p
 	t.mu.Unlock()
 }
 
+func (t *openAIWSPassthroughImageTracker) currentTurn() (int, []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.turn.Count(), t.turn.Sizes()
+}
+
 func (t *openAIWSPassthroughImageTracker) CompleteTurn() (int, []string) {
 	if t == nil {
 		return 0, nil
@@ -1284,6 +1290,43 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
 	imageTracker := newOpenAIWSPassthroughImageTracker()
+	// Both callbacks run on the relay reader, which is joined before RunEntry
+	// returns. Keep only the last successful write of this unfinished turn.
+	var deliveredCount int
+	var deliveredSizes []string
+	buildTurnResult := func(turn openaiwsv2.RelayTurnResult, turnImageCount int, turnImageSizes []string) *OpenAIForwardResult {
+		turnRequestModel, turnUpstreamModel := usageMeta.turnModels(turn.RequestModel)
+		return &OpenAIForwardResult{
+			RequestID: turn.RequestID,
+			Usage: OpenAIUsage{
+				InputTokens:                 turn.Usage.InputTokens,
+				ImageInputTokens:            turn.Usage.ImageInputTokens,
+				OutputTokens:                turn.Usage.OutputTokens,
+				CacheCreationInputTokens:    turn.Usage.CacheCreationInputTokens,
+				CacheCreation30mInputTokens: turn.Usage.CacheCreation30mInputTokens,
+				CacheCreation12hInputTokens: turn.Usage.CacheCreation12hInputTokens,
+				CacheReadInputTokens:        turn.Usage.CacheReadInputTokens,
+				ImageOutputTokens:           turn.Usage.ImageOutputTokens,
+			},
+			Model:                         turnRequestModel,
+			UpstreamModel:                 openAIWSDifferentModel(turnRequestModel, turnUpstreamModel),
+			UpstreamResponseModel:         turn.ResponseModel,
+			UpstreamResponseModelConflict: turn.ResponseModelConflict,
+			UpstreamResponseServiceTier:   normalizeObservedOpenAIServiceTier(turn.ResponseServiceTier),
+			ServiceTier:                   usageMeta.serviceTier.Load(),
+			ReasoningEffort:               usageMeta.reasoningEffort.Load(),
+			RequestedReasoningEffort:      usageMeta.requestedReasoningEffort.Load(),
+			Stream:                        true,
+			OpenAIWSMode:                  true,
+			UpstreamTerminalEvent:         normalizeOpenAIWSTerminalEvent(turn.TerminalEventType),
+			UpstreamTerminalStatusCode:    openAIWSTerminalHealthStatus(turn.TerminalPayload),
+			ResponseHeaders:               cloneHeader(handshakeHeaders),
+			Duration:                      turn.Duration,
+			FirstTokenMs:                  turn.FirstTokenMs,
+			ImageCount:                    turnImageCount,
+			ImageOutputSizes:              turnImageSizes,
+		}
+	}
 	lastBoundResponseID := ""
 	bindResponseRouting := func(responseID string) {
 		responseID = strings.TrimSpace(responseID)
@@ -1334,46 +1377,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if hooks != nil && hooks.TurnStarted != nil && !turn.StartedAt.IsZero() {
 					hooks.TurnStarted(turnNo, turn.StartedAt)
 				}
-				turnRequestModel, turnUpstreamModel := usageMeta.turnModels(turn.RequestModel)
 				turnImageCount, turnImageSizes := imageTracker.CompleteTurn()
-				turnResult := &OpenAIForwardResult{
-					RequestID: turn.RequestID,
-					Usage: OpenAIUsage{
-						InputTokens:                 turn.Usage.InputTokens,
-						ImageInputTokens:            turn.Usage.ImageInputTokens,
-						OutputTokens:                turn.Usage.OutputTokens,
-						CacheCreationInputTokens:    turn.Usage.CacheCreationInputTokens,
-						CacheCreation30mInputTokens: turn.Usage.CacheCreation30mInputTokens,
-						CacheCreation12hInputTokens: turn.Usage.CacheCreation12hInputTokens,
-						CacheReadInputTokens:        turn.Usage.CacheReadInputTokens,
-						ImageOutputTokens:           turn.Usage.ImageOutputTokens,
-					},
-					Model:                         turnRequestModel,
-					UpstreamModel:                 openAIWSDifferentModel(turnRequestModel, turnUpstreamModel),
-					UpstreamResponseModel:         turn.ResponseModel,
-					UpstreamResponseModelConflict: turn.ResponseModelConflict,
-					UpstreamResponseServiceTier:   normalizeObservedOpenAIServiceTier(turn.ResponseServiceTier),
-					ServiceTier:                   usageMeta.serviceTier.Load(),
-					ReasoningEffort:               usageMeta.reasoningEffort.Load(),
-					RequestedReasoningEffort:      usageMeta.requestedReasoningEffort.Load(),
-					Stream:                        true,
-					OpenAIWSMode:                  true,
-					UpstreamTerminalEvent:         normalizeOpenAIWSTerminalEvent(turn.TerminalEventType),
-					UpstreamTerminalStatusCode:    openAIWSTerminalHealthStatus(turn.TerminalPayload),
-					ResponseHeaders:               cloneHeader(handshakeHeaders),
-					Duration:                      turn.Duration,
-					FirstTokenMs:                  turn.FirstTokenMs,
-					ImageCount:                    turnImageCount,
-					ImageOutputSizes:              turnImageSizes,
-				}
+				turnResult := buildTurnResult(turn, turnImageCount, turnImageSizes)
+				deliveredCount, deliveredSizes = 0, nil
 				logOpenAIWSV2Passthrough(
 					"relay_turn_completed account_id=%d turn=%d request_id=%s terminal_event=%s turn_requested_model=%s turn_upstream_model=%s duration_ms=%d first_token_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d",
 					account.ID,
 					turnNo,
 					truncateOpenAIWSLogValue(turnResult.RequestID, openAIWSIDValueMaxLen),
 					truncateOpenAIWSLogValue(turn.TerminalEventType, openAIWSLogValueMaxLen),
-					truncateOpenAIWSLogValue(turnRequestModel, openAIWSLogValueMaxLen),
-					truncateOpenAIWSLogValue(turnUpstreamModel, openAIWSLogValueMaxLen),
+					truncateOpenAIWSLogValue(turnResult.Model, openAIWSLogValueMaxLen),
+					truncateOpenAIWSLogValue(firstNonEmpty(turnResult.UpstreamModel, turnResult.Model), openAIWSLogValueMaxLen),
 					turnResult.Duration.Milliseconds(),
 					openAIWSFirstTokenMsForLog(turnResult.FirstTokenMs),
 					turnResult.Usage.InputTokens,
@@ -1396,6 +1410,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if msgType == coderws.MessageText && writeErr == nil {
 					eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 					markOpenAIWSClientVisibleFailure(c, eventType, payload)
+					switch eventType {
+					case "response.output_item.done", "image_generation.completed", "image_edit.completed":
+						deliveredCount, deliveredSizes = imageTracker.currentTurn()
+					}
 				}
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
 					turnLifecycle.finishTerminalWrite(writeErr == nil, clientFrameConn.markTurnCompleted)
@@ -1478,7 +1496,22 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			},
 		},
 	})
+	turnCount := int(completedTurns.Load())
+	reportInterruptedImages := func(err error) bool {
+		turn := relayResult.UnfinishedTurn
+		if turn == nil || deliveredCount == 0 || hooks == nil || hooks.AfterTurn == nil {
+			return false
+		}
+		partial := buildTurnResult(*turn, deliveredCount, deliveredSizes)
+		partial.UpstreamTerminalEvent = "response.incomplete"
+		if hooks.TurnStarted != nil {
+			hooks.TurnStarted(turnCount+1, turn.StartedAt)
+		}
+		hooks.AfterTurn(turnCount+1, partial, err)
+		return true
+	}
 	if cause := context.Cause(ctx); cause != nil {
+		reportInterruptedImages(cause)
 		if isOpenAIWSSessionPreempted(ctx) {
 			return errOpenAIWSSessionPreempted
 		}
@@ -1526,7 +1559,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		ImageOutputSizes:              finalImageSizes,
 	}
 
-	turnCount := int(completedTurns.Load())
 	if relayExit == nil {
 		logOpenAIWSV2Passthrough(
 			"relay_completed account_id=%d request_id=%s terminal_event=%s duration_ms=%d c2u_frames=%d u2c_frames=%d dropped_frames=%d turns=%d",
@@ -1540,7 +1572,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			turnCount,
 		)
 		// 正常路径按 terminal 事件逐 turn 已回调；仅在零 turn 场景兜底回调一次。
-		if turnCount == 0 && hooks != nil && hooks.AfterTurn != nil {
+		if deliveredCount > 0 {
+			reportInterruptedImages(ErrOpenAIUpstreamStreamTruncated)
+		} else if turnCount == 0 && finalImageCount == 0 && hooks != nil && hooks.AfterTurn != nil {
 			if hooks.TurnStarted != nil {
 				hooks.TurnStarted(1, time.Now().Add(-result.Duration))
 			}
@@ -1614,7 +1648,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		relayErr,
 		relayExit.WroteDownstream,
 	)
-	if hooks != nil && hooks.AfterTurn != nil {
+	if !reportInterruptedImages(turnErr) && hooks != nil && hooks.AfterTurn != nil {
 		if hooks.TurnStarted != nil {
 			hooks.TurnStarted(turnCount+1, time.Now().Add(-result.Duration))
 		}

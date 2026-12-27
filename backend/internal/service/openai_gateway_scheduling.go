@@ -1122,10 +1122,14 @@ func (s *OpenAIGatewayService) shouldPreserveStickyOnUnsupportedModel(
 	if err != nil {
 		return true
 	}
+	return s.shouldPreserveCheckedSticky(ctx, latest, groupID, requestedModel, requireCompact, requiredImageCapability, requiredTransport)
+}
+
+func (s *OpenAIGatewayService) shouldPreserveCheckedSticky(ctx context.Context, latest *Account, groupID *int64, requestedModel string, requireCompact bool, requiredImageCapability OpenAIImagesCapability, requiredTransport OpenAIUpstreamTransport) bool {
 	if latest == nil || !s.openAIAccountMatchesSchedulingGroup(latest, groupID) {
 		return false
 	}
-	if !latest.SupportsOpenAIImageCapability(requiredImageCapability) {
+	if (requireCompact && openAICompactSupportTier(latest) == 0) || !latest.SupportsOpenAIImageCapability(requiredImageCapability) {
 		return false
 	}
 	if shouldClearStickySession(latest, requestedModel) || s.isOpenAIAccountRequestRuntimeBlocked(latest, "", requireCompact) {
@@ -1798,6 +1802,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			result, acquireErr := s.tryAcquireAccountSlot(ctx, fresh, requestedModel, requireCompact)
 			if acquireErr == nil && result != nil && result.Acquired {
 				selection, selectErr := s.newAcquiredSelectionResult(ctx, groupID, selectionAccount(result, fresh), result.ReleaseFunc)
+				if selectErr == nil && !stickySpillover {
+					s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, selection.Account, requiredTransport)
+				}
 				return markPreserveStickyBinding(selection, stickySpillover), selectErr
 			}
 			if isAccountEgressAdmissionError(acquireErr) {
