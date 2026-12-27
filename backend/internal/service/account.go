@@ -2141,9 +2141,18 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
 	case OpenAIEndpointCapabilitySkydive:
-		return a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey && !a.IsShadow() &&
-			a.Extra["skydive_enabled"] == true && a.Concurrency == 1 &&
-			strings.HasPrefix(a.GetCredential("base_url"), "https://")
+		if a.Platform != PlatformOpenAI || a.IsShadow() || a.Extra["skydive_enabled"] != true || a.Concurrency < 1 {
+			return false
+		}
+		switch a.Type {
+		case AccountTypeOAuth:
+			return !a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() &&
+				strings.TrimSpace(a.GetChatGPTAccountID()) != ""
+		case AccountTypeAPIKey:
+			return strings.HasPrefix(a.GetCredential("base_url"), "https://")
+		default:
+			return false
+		}
 	case OpenAIEndpointCapabilityLive:
 		return a.Platform == PlatformOpenAI &&
 			a.Type == AccountTypeOAuth &&

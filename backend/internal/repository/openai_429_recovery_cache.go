@@ -154,6 +154,26 @@ func (c *concurrencyCache) updateOpenAI429Recovery(ctx context.Context, accountI
 
 // One read-only pipeline for the visible page. Never return probe tokens or generations.
 func (c *concurrencyCache) GetOpenAI429RecoveryBatch(ctx context.Context, ids []int64) (map[int64]*service.OpenAI429Status, error) {
+	statuses, _, err := c.readOpenAI429Recovery(ctx, ids, true)
+	return statuses, err
+}
+
+// GetSkydiveRetryAfter uses the full shared deadline and Redis clock. A short
+// OAuth recovery round can allow one earlier probe on ordinary requests, but
+// that must not start a new media session before the indicated wait expires.
+func (c *concurrencyCache) GetSkydiveRetryAfter(ctx context.Context, id int64) (time.Duration, error) {
+	statuses, now, err := c.readOpenAI429Recovery(ctx, []int64{id}, false)
+	if err != nil {
+		return 0, err
+	}
+	status := statuses[id]
+	if status == nil || (status.Phase != "cooldown" && status.Phase != "probing") {
+		return 0, nil
+	}
+	return time.Duration(status.UntilMS-now) * time.Millisecond, nil
+}
+
+func (c *concurrencyCache) readOpenAI429Recovery(ctx context.Context, ids []int64, allowEarly bool) (map[int64]*service.OpenAI429Status, int64, error) {
 	pipe := c.rdb.Pipeline()
 	clock := pipe.Time(ctx)
 	cmds := make(map[int64]*redis.SliceCmd, len(ids))
@@ -161,7 +181,7 @@ func (c *concurrencyCache) GetOpenAI429RecoveryBatch(ctx context.Context, ids []
 		cmds[id] = pipe.HMGet(ctx, openAI429RecoveryKey(id, ""), "until", "early_at", "probe_until", "ramp_until", "early_for")
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	now := clock.Val().UnixMilli()
 	result := make(map[int64]*service.OpenAI429Status)
@@ -173,7 +193,7 @@ func (c *concurrencyCache) GetOpenAI429RecoveryBatch(ctx context.Context, ids []
 			return ms
 		}
 		until, early, probe, ramp := millis(0), millis(1), millis(2), millis(3)
-		if early > 0 && early < until && millis(4) == until {
+		if allowEarly && early > 0 && early < until && millis(4) == until {
 			until = early
 		}
 		switch {
@@ -187,5 +207,5 @@ func (c *concurrencyCache) GetOpenAI429RecoveryBatch(ctx context.Context, ids []
 			result[id] = &service.OpenAI429Status{Phase: "ramping", UntilMS: ramp}
 		}
 	}
-	return result, nil
+	return result, now, nil
 }
