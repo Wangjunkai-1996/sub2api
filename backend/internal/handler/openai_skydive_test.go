@@ -78,8 +78,9 @@ func TestSkydiveRestrictedAdmission(t *testing.T) {
 
 type skyRateLimitedUpstream struct {
 	service.HTTPUpstream
-	calls   int
-	payload string
+	calls       int
+	payload     string
+	beforeLimit func(context.Context)
 }
 
 func (s *skyRateLimitedUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
@@ -90,6 +91,9 @@ func (s *skyRateLimitedUpstream) Do(req *http.Request, _ string, _ int64, _ int)
 	}
 	s.payload = string(b)
 	if s.calls == 1 {
+		if s.beforeLimit != nil {
+			s.beforeLimit(req.Context())
+		}
 		return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"30"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"private reason"}}`))}, nil
 	}
 	return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(`{"session":{"id":"fixture-session"},"transport":{"type":"webrtc","sdp":"v=0"}}`))}, nil
@@ -98,6 +102,19 @@ func (s *skyRateLimitedUpstream) Do(req *http.Request, _ string, _ int64, _ int)
 // Exercise the shared Redis admission scripts with a controlled clock. Neither
 // the read-only readiness check nor a racing lease may send a second offer.
 func TestSkydiveOAuthCooldown(t *testing.T) {
+	checkSkydiveOAuthCooldown(t, "media")
+}
+
+func TestSkydiveSharedTextRecovery(t *testing.T) {
+	checkSkydiveOAuthCooldown(t, "text")
+}
+
+func TestSkydiveLate429AfterConcurrentTextLimit(t *testing.T) {
+	checkSkydiveOAuthCooldown(t, "late")
+}
+
+func checkSkydiveOAuthCooldown(t *testing.T, recovery string) {
+	t.Helper()
 	now := time.Now().Truncate(time.Millisecond)
 	redisServer := miniredis.RunT(t)
 	redisServer.SetTime(now)
@@ -145,6 +162,20 @@ func TestSkydiveOAuthCooldown(t *testing.T) {
 		require.Empty(t, w.Header().Get("X-KKAI-Lease-Ref"))
 	}
 	require.Zero(t, upstream.calls)
+	if recovery == "late" {
+		// The media offer is in flight when an ordinary request advances
+		// their shared generation first. It owns the two-second text limit.
+		upstream.beforeLimit = func(media context.Context) {
+			require.True(t, service.IsSkydiveLeaseAdmission(media))
+			other, _, err := concurrency.BeginOpenAI429Attempt(ctx, account.ID, "")
+			require.NoError(t, err)
+			require.NotNil(t, other)
+			defer other.Release()
+			applied, err := other.RateLimited(ctx, 2*time.Second)
+			require.NoError(t, err)
+			require.True(t, applied)
+		}
+	}
 	orderID := uuid.NewString()
 	w := send(fmt.Sprintf(body, orderID))
 	require.Equal(t, 429, w.Code)
@@ -163,7 +194,12 @@ func TestSkydiveOAuthCooldown(t *testing.T) {
 	require.EqualValues(t, 429, audit["upstream_status"])
 	require.NotContains(t, fmt.Sprint(audit), orderID)
 	require.NotContains(t, fmt.Sprint(audit), "private reason")
-	// Shared non-media traffic can probe at 10 s. Skydive must wait all 30 s.
+	if recovery == "late" {
+		status := concurrency.OpenAI429Statuses(ctx, []service.Account{account})[account.ID]
+		require.NotNil(t, status)
+		require.Equal(t, now.Add(2*time.Second).UnixMilli(), status.UntilMS)
+	}
+	// Shared non-media traffic can probe earlier. Skydive must wait all 30 s.
 	redisServer.SetTime(now.Add(12 * time.Second))
 	blockedProbe := send(probe)
 	require.Equal(t, 429, blockedProbe.Code)
@@ -180,6 +216,31 @@ func TestSkydiveOAuthCooldown(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, accountCount)
 
+	if recovery != "media" {
+		normal, _, err := concurrency.BeginOpenAI429Attempt(ctx, account.ID, "")
+		require.NoError(t, err)
+		require.NotNil(t, normal)
+		defer normal.Release()
+		require.True(t, normal.Probe())
+		accepted, err := normal.Accepted(ctx)
+		require.NoError(t, err)
+		require.True(t, accepted)
+		normal.Release()
+		status := concurrency.OpenAI429Statuses(ctx, []service.Account{account})[account.ID]
+		require.NotNil(t, status)
+		require.Equal(t, "ramping", status.Phase)
+		for _, payload := range []string{probe, fmt.Sprintf(body, uuid.NewString())} {
+			blocked := send(payload)
+			require.Equal(t, 429, blocked.Code)
+			require.Equal(t, "18", blocked.Header().Get("Retry-After"))
+		}
+		require.Equal(t, 1, upstream.calls)
+		redisServer.SetTime(now.Add(30 * time.Second))
+		require.Equal(t, 204, send(probe).Code)
+		require.Equal(t, 1, upstream.calls)
+		return
+	}
+
 	redisServer.SetTime(now.Add(31 * time.Second))
 	require.Equal(t, 204, send(probe).Code)
 	leaseCtx, cancel := context.WithCancel(ctx)
@@ -191,4 +252,222 @@ func TestSkydiveOAuthCooldown(t *testing.T) {
 	status := concurrency.OpenAI429Statuses(ctx, []service.Account{account})[account.ID]
 	require.NotNil(t, status)
 	require.Equal(t, "ramping", status.Phase)
+}
+
+func TestSkydiveAutoAdmissionRequiresExplicitSelector(t *testing.T) {
+	fixture := newWSGroupPricingAPIKeyRepoStub(1)
+	skydiveHandlerGroup(&fixture.group)
+	fixture.group.RequireOAuthOnly, fixture.group.RequirePrivacySet = true, true
+	keys := newWSGroupPricingAPIKeyService(fixture)
+	key, err := keys.GetByKey(t.Context(), fixture.apiKey.Key)
+	require.NoError(t, err)
+	t.Setenv("KKAI_SKYDIVE_INTERNAL_KEY_ID", fmt.Sprint(key.ID))
+	t.Setenv("KKAI_SKYDIVE_GROUP_ID", fmt.Sprint(key.Group.ID))
+	t.Setenv("KKAI_SKYDIVE_ACCOUNT_ID", "auto")
+	// Auth snapshots can omit RequireOAuthOnly. The service rechecks the live group.
+	key.Group.RequireOAuthOnly = false
+	target, ok := skydiveTarget(key, key.UserID)
+	require.True(t, ok)
+	require.Equal(t, service.SkydiveTarget{GroupID: key.Group.ID, Auto: true}, target)
+	for _, value := range []string{"", "0", "00", "+1", "01", " auto", "auto ", "AUTO", "auto,72", "9223372036854775808"} {
+		t.Run("reject_"+value, func(t *testing.T) {
+			t.Setenv("KKAI_SKYDIVE_ACCOUNT_ID", value)
+			got, valid := skydiveTarget(key, key.UserID)
+			require.False(t, valid)
+			require.Zero(t, got)
+		})
+	}
+	for _, name := range []string{"KKAI_SKYDIVE_INTERNAL_KEY_ID", "KKAI_SKYDIVE_GROUP_ID"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "auto")
+			_, valid := skydiveTarget(key, key.UserID)
+			require.False(t, valid)
+		})
+	}
+	_, ok = skydiveTarget(key, key.UserID+1)
+	require.False(t, ok)
+	key.Group.ModelAllowlist.Models = []string{"skydive", "other"}
+	_, ok = skydiveTarget(key, key.UserID)
+	require.False(t, ok)
+}
+
+func TestSkydiveAutoProbeRechecksMembership(t *testing.T) {
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	repo := skyKeys{newWSGroupPricingAPIKeyRepoStub(1)}
+	repo.apiKey.User.Balance = 100
+	repo.apiKey.User.AllowedGroups = []int64{repo.group.ID}
+	skydiveHandlerGroup(&repo.group)
+	repo.group.RequireOAuthOnly, repo.group.RequirePrivacySet = true, true
+	t.Setenv("KKAI_SKYDIVE_INTERNAL_KEY_ID", fmt.Sprint(repo.apiKey.ID))
+	t.Setenv("KKAI_SKYDIVE_GROUP_ID", fmt.Sprint(repo.group.ID))
+	t.Setenv("KKAI_SKYDIVE_ACCOUNT_ID", "auto")
+	keys := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+	billing := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
+	defer billing.Stop()
+	group := repo.group
+	accounts := &openAIWSUsageHandlerAccountRepoStub{account: service.Account{
+		ID: 72, GroupIDs: []int64{group.ID}, AccountGroups: []service.AccountGroup{{AccountID: 72, GroupID: group.ID, Group: &group}},
+		Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+		Credentials: map[string]any{"access_token": "fixture-only", "chatgpt_account_id": "workspace-fixture"},
+		Extra:       map[string]any{"privacy_mode": service.PrivacyModeTrainingOff},
+	}}
+	gateway := service.NewOpenAIGatewayService(&skyAutoAccountRepo{accounts}, nil, nil, nil, nil, nil, nil, cfg,
+		nil, nil, nil, nil, billing, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewOpenAIGatewayHandler(gateway, nil, billing, keys, nil, nil, nil, nil, cfg)
+	engine := gin.New()
+	const path = "/backend-api/codex/skydive/lease"
+	engine.POST(path, gin.HandlerFunc(middleware.NewAPIKeyAuthMiddleware(keys, nil, cfg)), h.SkydiveLease)
+	probe := func(expected int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"skydive","probe":true}`))
+		req.Header.Set("Authorization", "Bearer "+repo.apiKey.Key)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		require.Equal(t, expected, w.Code)
+		require.Empty(t, w.Header().Get("X-KKAI-Lease-Ref"))
+		require.Empty(t, w.Body.String())
+	}
+	probe(http.StatusNoContent)
+	group.RequireOAuthOnly = false
+	probe(http.StatusServiceUnavailable)
+	group.RequireOAuthOnly = true
+	group.RequirePrivacySet = false
+	probe(http.StatusServiceUnavailable)
+	group.RequirePrivacySet = true
+	accounts.account.AccountGroups = nil // Simulate stale GroupIDs after the membership is removed.
+	probe(http.StatusServiceUnavailable)
+}
+
+type skyAutoAccountRepo struct {
+	*openAIWSUsageHandlerAccountRepoStub
+}
+
+func (s *skyAutoAccountRepo) ListByGroup(context.Context, int64) ([]service.Account, error) {
+	return []service.Account{s.account}, nil
+}
+
+// Keep the initial group read stale while GetByID sees a later revocation.
+type skySnapshotPoolRepo struct {
+	*openAIWSUsageHandlerAccountRepoStub
+	listed service.Account
+}
+
+func (r *skySnapshotPoolRepo) ListByGroup(_ context.Context, groupID int64) ([]service.Account, error) {
+	if groupID != r.listed.GroupIDs[0] {
+		return nil, service.ErrGroupNotFound
+	}
+	return []service.Account{r.listed}, nil
+}
+
+type skySnapshotSignal struct {
+	service.HTTPUpstream
+	ids       []int64
+	workspace string
+}
+
+func (u *skySnapshotSignal) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+	u.ids = append(u.ids, accountID)
+	u.workspace = req.Header.Get("ChatGPT-Account-ID")
+	return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(
+		`{"session":{"id":"fixture-session"},"transport":{"type":"webrtc","sdp":"v=0"}}`))}, nil
+}
+
+type skySnapshotWriter struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (w *skySnapshotWriter) Flush() {
+	w.ResponseRecorder.Flush()
+	w.cancel()
+}
+
+func TestSkydiveAutoSchedulerSnapshotAndRevocation(t *testing.T) {
+	ctx := t.Context()
+	redisServer := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	repo := skyKeys{newWSGroupPricingAPIKeyRepoStub(1)}
+	repo.apiKey.User.Balance = 100
+	repo.apiKey.User.AllowedGroups = []int64{repo.group.ID}
+	skydiveHandlerGroup(&repo.group)
+	repo.group.RequireOAuthOnly, repo.group.RequirePrivacySet = true, true
+	t.Setenv("KKAI_SKYDIVE_INTERNAL_KEY_ID", fmt.Sprint(repo.apiKey.ID))
+	t.Setenv("KKAI_SKYDIVE_GROUP_ID", fmt.Sprint(repo.group.ID))
+	t.Setenv("KKAI_SKYDIVE_ACCOUNT_ID", "auto")
+
+	group := repo.group
+	member := service.Account{
+		ID: 72, UpdatedAt: time.Now(), GroupIDs: []int64{group.ID},
+		AccountGroups: []service.AccountGroup{{AccountID: 72, GroupID: group.ID, Group: &group}},
+		Platform:      service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+		Credentials: map[string]any{"access_token": "fixture-only", "chatgpt_account_id": "workspace-current"},
+		Extra:       map[string]any{"privacy_mode": service.PrivacyModeTrainingOff},
+	}
+	accounts := &skySnapshotPoolRepo{&openAIWSUsageHandlerAccountRepoStub{account: member}, member}
+	cache := repository.NewSchedulerCache(client)
+	bucket := service.SchedulerBucket{GroupID: group.ID, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	stale := member
+	stale.Extra = nil
+	stale.Credentials = map[string]any{"access_token": "stale-fixture", "chatgpt_account_id": "workspace-stale"}
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{stale}))
+	snapshot := service.NewSchedulerSnapshotService(cache, nil, accounts, nil, cfg)
+	projected, _, err := snapshot.ListSchedulableAccounts(ctx, &group.ID, group.Platform, false)
+	require.NoError(t, err)
+	require.Len(t, projected, 1)
+	require.False(t, projected[0].IsPrivacySet())
+	require.Equal(t, "workspace-stale", projected[0].GetChatGPTAccountID())
+
+	slots := repository.NewConcurrencyCache(client, 15, 900)
+	concurrency := service.NewConcurrencyService(slots)
+	keys := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+	billing := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
+	defer billing.Stop()
+	limiter := service.NewRateLimitService(accounts, nil, cfg, nil, nil)
+	limiter.SetSettingService(service.NewSettingService(&contentModerationHandlerSettingRepo{
+		values: map[string]string{"openai_advanced_scheduler_enabled": "true"},
+	}, cfg))
+	upstream := &skySnapshotSignal{}
+	gateway := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg,
+		snapshot, concurrency, service.NewBillingService(cfg, nil), limiter, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+	h := NewOpenAIGatewayHandler(gateway, concurrency, billing, keys, nil, nil, nil, nil, cfg)
+	engine := gin.New()
+	const path = "/backend-api/codex/skydive/lease"
+	engine.POST(path, gin.HandlerFunc(middleware.NewAPIKeyAuthMiddleware(keys, nil, cfg)), h.SkydiveLease)
+	signal := func(status int) {
+		t.Helper()
+		lease, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		const body = `{"model":"skydive","order_id":"%s","offer":{"session":{"type":"skydive"},"transport":{"type":"webrtc","sdp":"v=0"}}}`
+		req := httptest.NewRequestWithContext(lease, http.MethodPost, path, strings.NewReader(fmt.Sprintf(body, uuid.NewString())))
+		req.Header.Set("Authorization", "Bearer "+repo.apiKey.Key)
+		req.Header.Set("Content-Type", "application/json")
+		w := &skySnapshotWriter{httptest.NewRecorder(), cancel}
+		engine.ServeHTTP(w, req)
+		require.Equal(t, status, w.Code)
+		if status == http.StatusOK {
+			require.True(t, w.Flushed)
+			require.Contains(t, w.Body.String(), "fixture-session")
+		} else {
+			require.Empty(t, w.Body.String())
+		}
+		require.Equal(t, []int64{member.ID}, upstream.ids)
+		count, err := slots.GetAccountConcurrency(ctx, member.ID)
+		require.NoError(t, err)
+		require.Zero(t, count)
+		count, err = slots.GetUserConcurrency(ctx, repo.apiKey.UserID)
+		require.NoError(t, err)
+		require.Zero(t, count)
+	}
+	signal(http.StatusOK)
+	require.Equal(t, "workspace-current", upstream.workspace)
+	accounts.account.Extra = map[string]any{"privacy_mode": service.PrivacyModeTrainingOff, "skydive_enabled": false}
+	signal(http.StatusServiceUnavailable)
+	accounts.account = member
+	accounts.account.AccountGroups = nil
+	signal(http.StatusServiceUnavailable)
 }

@@ -25,6 +25,9 @@ func skydiveTarget(key *service.APIKey, userID int64) (service.SkydiveTarget, bo
 		return service.SkydiveTarget{}, false
 	}
 	raw := os.Getenv("KKAI_SKYDIVE_ACCOUNT_ID")
+	if raw == "auto" {
+		return service.SkydiveTarget{GroupID: key.Group.ID, Auto: true}, true
+	}
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw {
 		return service.SkydiveTarget{}, false
@@ -75,6 +78,7 @@ func (h *OpenAIGatewayHandler) SkydiveLease(c *gin.Context) {
 				zap.String("order_ref", service.SkydiveReference(in.OrderID)),
 				zap.String("lease_ref", leaseRef),
 				zap.String("provider_session_ref", result.ProviderSessionRef),
+				zap.Int64("account_id", result.AccountID),
 				zap.Int64("lease_ms", result.LeaseMS),
 				zap.Int("http_status", c.Writer.Status()),
 				zap.Int("upstream_status", result.UpstreamStatus),

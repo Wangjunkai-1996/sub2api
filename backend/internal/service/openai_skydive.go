@@ -16,6 +16,24 @@ import (
 
 const OpenAIEndpointCapabilitySkydive OpenAIEndpointCapability = "skydive"
 
+type skydiveLeaseAdmissionKey struct{}
+
+// WithSkydiveLeaseAdmission marks only the internal signaling request. A
+// user-supplied model name must never change ordinary text recovery.
+func WithSkydiveLeaseAdmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skydiveLeaseAdmissionKey{}, true)
+}
+
+// IsSkydiveLeaseAdmission is consumed by the account-wide Redis gate.
+func IsSkydiveLeaseAdmission(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(skydiveLeaseAdmissionKey{}) == true
+}
+
+type skydiveRecoveryStore interface {
+	GetSkydiveRetryAfter(context.Context, int64) (time.Duration, error)
+	RecordSkydiveRetryAfter(context.Context, int64, time.Duration) error
+}
+
 // The internal caller is the trusted media worker. The end user never supplies SDP.
 type SkydiveOffer struct {
 	Session struct {
@@ -33,8 +51,8 @@ func ValidSkydiveOffer(raw []byte) bool {
 		v.Transport.Type == "webrtc" && strings.HasPrefix(v.Transport.SDP, "v=0")
 }
 
-func (s *OpenAIGatewayService) skydiveBase(a *Account) (string, error) {
-	if a == nil || !a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySkydive) || !a.IsModelSupported("skydive") {
+func (s *OpenAIGatewayService) skydiveBase(a *Account, target SkydiveTarget) (string, error) {
+	if a == nil || !a.SupportsOpenAIEndpointCapability(target.capability()) || !a.IsModelSupported("skydive") {
 		return "", ErrLiveUnavailable
 	}
 	if a.Type == AccountTypeOAuth {
@@ -52,10 +70,25 @@ func (s *OpenAIGatewayService) skydiveBase(a *Account) (string, error) {
 	return base, nil
 }
 
-// A restricted test lease must use both the configured group and the pinned
-// account. A group edit must never turn a retry into a call on another account.
+// Auto is explicitly configured by the operator. A missing account ID
+// never enables it. A selected lease stays on one account until release.
 type SkydiveTarget struct {
 	GroupID, AccountID int64
+	Auto               bool
+}
+
+const skydivePoolCapability OpenAIEndpointCapability = "skydive_pool"
+
+func (t SkydiveTarget) capability() OpenAIEndpointCapability {
+	if t.Auto {
+		return skydivePoolCapability
+	}
+	return OpenAIEndpointCapabilitySkydive
+}
+
+func (t SkydiveTarget) allowsGroup(g *Group) bool {
+	return IsSkydiveGroup(g) && g.ID == t.GroupID &&
+		(!t.Auto || (g.RequireOAuthOnly && g.RequirePrivacySet))
 }
 
 // IsSkydiveGroup is the common policy for binding, key admission and live
@@ -74,19 +107,119 @@ func (s *OpenAIGatewayService) skydiveBoundAccount(ctx context.Context, target S
 		return nil
 	}
 	a, err := s.accountRepo.GetByID(ctx, target.AccountID)
-	if err != nil || a == nil || a.ID != target.AccountID || !a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySkydive) || !a.IsModelSupported("skydive") {
+	if err != nil || !target.bound(a) {
 		return nil
+	}
+	return a
+}
+
+func (target SkydiveTarget) bound(a *Account) bool {
+	if a == nil || a.ID <= 0 || a.ID != target.AccountID || !a.SupportsOpenAIEndpointCapability(target.capability()) || !a.IsModelSupported("skydive") {
+		return false
 	}
 	for _, binding := range a.AccountGroups {
 		if binding.AccountID != target.AccountID || binding.GroupID != target.GroupID {
 			continue
 		}
 		g := binding.Group
-		if IsSkydiveGroup(g) && g.ID == target.GroupID && (!g.RequireOAuthOnly || a.IsOpenAIOAuth()) && (!g.RequirePrivacySet || a.IsPrivacySet()) {
-			return a
+		if target.allowsGroup(g) && (!g.RequireOAuthOnly || a.IsOpenAIOAuth()) && (!g.RequirePrivacySet || a.IsPrivacySet()) {
+			return true
 		}
 	}
-	return nil
+	return false
+}
+
+type skydivePoolKey struct{}
+type skydiveReadOnlyKey struct{}
+
+type skydivePool struct {
+	groupID  int64
+	accounts []Account
+}
+
+func (pool *skydivePool) includes(id int64) bool {
+	for i := range pool.accounts {
+		if pool.accounts[i].ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Only the private lease endpoint can set this value. Never infer a pool from a model name.
+func currentSkydivePool(ctx context.Context) *skydivePool {
+	pool, _ := ctx.Value(skydivePoolKey{}).(*skydivePool)
+	return pool
+}
+
+// The scheduler's projected metadata may omit group policy, privacy and
+// workspace information. Read this dedicated group in one repository batch,
+// including members omitted from schedulable queries by persisted cooldowns.
+// Probes do not reserve capacity, reset quotas or persist threshold changes.
+func (s *OpenAIGatewayService) loadSkydivePool(ctx context.Context, target SkydiveTarget) (*skydivePool, error) {
+	if !target.Auto || target.AccountID != 0 || target.GroupID <= 0 ||
+		s == nil || s.cfg == nil || s.accountRepo == nil || s.cfg.UsesSharedSimpleModePool() ||
+		ctx.Err() != nil || openAICompositePoolActive(ctx) || compositePoolPlatformDenied(ctx, PlatformOpenAI) ||
+		s.checkChannelPricingRestriction(ctx, &target.GroupID, "skydive") {
+		return nil, ErrLiveUnavailable
+	}
+	ctx = context.WithValue(s.withOpenAIQuotaAutoPauseContext(ctx), skydiveReadOnlyKey{}, true)
+	accounts, err := s.accountRepo.ListByGroup(ctx, target.GroupID)
+	if err != nil {
+		return nil, ErrLiveUnavailable
+	}
+	pool := &skydivePool{groupID: target.GroupID}
+	var cooldown error
+	for i := range accounts {
+		a := &accounts[i]
+		target.AccountID = a.ID
+		if !target.bound(a) {
+			continue
+		}
+		if a.IsRateLimited() {
+			err = s.skydiveResetDelay(ctx, a, target)
+		} else {
+			_, err = s.checkedSkydiveEndpoint(ctx, a, target)
+			if err == nil {
+				err = s.checkSkydiveCooldown(ctx, a, target)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, ErrOpenAI429RecoveryUnavailable) {
+				return nil, err
+			}
+			var limited *OpenAI429CooldownError
+			if errors.As(err, &limited) {
+				cooldown = preferEarlierOpenAI429Cooldown(cooldown, err)
+			}
+			continue
+		}
+		pool.accounts = append(pool.accounts, *a)
+	}
+	if ctx.Err() != nil {
+		return nil, ErrLiveUnavailable
+	}
+	if len(pool.accounts) > 0 {
+		return pool, nil
+	}
+	if cooldown != nil {
+		return nil, cooldown
+	}
+	return nil, ErrLiveUnavailable
+}
+
+func (s *OpenAIGatewayService) skydivePoolEligible(ctx context.Context, a *Account, target SkydiveTarget) bool {
+	if !isOpenAICompatibleAccountEligibleForRequest(ctx, a, PlatformOpenAI, "skydive", false, target.capability()) ||
+		s.isOpenAIProxyStreamQuarantined(ctx, a) || s.isUpstreamModelRestrictedByChannel(ctx, target.GroupID, a, "skydive", false) {
+		return false
+	}
+	if limiter := s.rateLimitService; limiter != nil && limiter.settingService != nil {
+		thresholds := limiter.settingService.GetAccountSchedulingThresholds(ctx)
+		if EvaluateAccountSchedulingThreshold(a, thresholds, time.Now()).ShouldPause {
+			return false
+		}
+	}
+	return true
 }
 
 // A persistent reset can remove the account from the scheduling query entirely.
@@ -97,13 +230,17 @@ func (s *OpenAIGatewayService) skydivePersistedCooldown(ctx context.Context, tar
 	if a == nil || !a.IsRateLimited() {
 		return ErrLiveUnavailable
 	}
+	return s.skydiveResetDelay(ctx, a, target)
+}
+
+func (s *OpenAIGatewayService) skydiveResetDelay(ctx context.Context, a *Account, target SkydiveTarget) error {
 	// Evaluate a private copy without triggering a quota reset or persisting
 	// a threshold pause. Keep the actual scheduler and runtime blocks intact.
 	reset := *a.RateLimitResetAt
 	check := a.CloneForRequest()
 	check.RateLimitResetAt = nil
 	if ResolveOpenAIAutoResetCreditConfig(check).Enabled ||
-		!isOpenAICompatibleAccountEligibleForRequest(ctx, check, PlatformOpenAI, "skydive", false, OpenAIEndpointCapabilitySkydive) ||
+		!isOpenAICompatibleAccountEligibleForRequest(ctx, check, PlatformOpenAI, "skydive", false, target.capability()) ||
 		s.isOpenAIAccountModelRuntimeBlocked(check, "skydive") || s.isOpenAIProxyStreamQuarantined(ctx, check) ||
 		s.checkChannelPricingRestriction(ctx, &target.GroupID, "skydive") || s.isUpstreamModelRestrictedByChannel(ctx, target.GroupID, check, "skydive", false) {
 		return ErrLiveUnavailable
@@ -118,7 +255,7 @@ func (s *OpenAIGatewayService) skydivePersistedCooldown(ctx context.Context, tar
 	if block.cyberPending || block.localBlocked || block.blocked && !block.until.Equal(reset) {
 		return ErrLiveUnavailable
 	}
-	if _, err := s.skydiveBase(check); err != nil || ctx.Err() != nil {
+	if _, err := s.skydiveBase(check, target); err != nil || ctx.Err() != nil {
 		return ErrLiveUnavailable
 	}
 	if wait := time.Until(reset); wait > 0 {
@@ -128,7 +265,8 @@ func (s *OpenAIGatewayService) skydivePersistedCooldown(ctx context.Context, tar
 }
 
 func (s *OpenAIGatewayService) skydiveCandidates(ctx context.Context, target SkydiveTarget) (*Account, map[int64]struct{}, error) {
-	if target.GroupID <= 0 || target.AccountID <= 0 || s == nil || s.cfg == nil || s.cfg.UsesSharedSimpleModePool() {
+	if target.GroupID <= 0 || target.Auto || target.AccountID <= 0 ||
+		s == nil || s.cfg == nil || s.cfg.UsesSharedSimpleModePool() || openAICompositePoolActive(ctx) || compositePoolPlatformDenied(ctx, PlatformOpenAI) {
 		return nil, nil, ErrLiveUnavailable
 	}
 	candidates, err := s.listSchedulableAccounts(ctx, &target.GroupID, PlatformOpenAI)
@@ -149,30 +287,35 @@ func (s *OpenAIGatewayService) skydiveCandidates(ctx context.Context, target Sky
 		return nil, nil, s.skydivePersistedCooldown(ctx, target)
 	}
 	if !pinned.matchesSchedulingGroup(&target.GroupID) || !pinned.IsSchedulable() ||
-		!pinned.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySkydive) || !pinned.IsModelSupported("skydive") {
+		!pinned.SupportsOpenAIEndpointCapability(target.capability()) || !pinned.IsModelSupported("skydive") {
 		return nil, nil, ErrLiveUnavailable
 	}
+	if err := s.checkSkydiveCooldown(ctx, pinned, target); err != nil {
+		return nil, nil, err
+	}
+	return pinned, excluded, nil
+}
+
+func (s *OpenAIGatewayService) checkSkydiveCooldown(ctx context.Context, pinned *Account, target SkydiveTarget) error {
 	if pinned.IsOpenAIOAuthLike() && s.concurrencyService != nil {
-		reader, ok := s.concurrencyService.cache.(interface {
-			GetSkydiveRetryAfter(context.Context, int64) (time.Duration, error)
-		})
+		reader, ok := s.concurrencyService.cache.(skydiveRecoveryStore)
 		if !ok {
-			return nil, nil, ErrOpenAI429RecoveryUnavailable
+			return ErrOpenAI429RecoveryUnavailable
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, openAI429CacheTimeout)
 		defer cancel()
 		delay, err := reader.GetSkydiveRetryAfter(checkCtx, pinned.ID)
 		if err != nil {
-			return nil, nil, ErrOpenAI429RecoveryUnavailable
+			return ErrOpenAI429RecoveryUnavailable
 		}
 		if delay > 0 {
-			if s.skydiveBoundAccount(ctx, target) == nil {
-				return nil, nil, ErrLiveUnavailable
+			if !target.Auto && s.skydiveBoundAccount(ctx, target) == nil {
+				return ErrLiveUnavailable
 			}
-			return nil, nil, &OpenAI429CooldownError{RetryAfter: delay}
+			return &OpenAI429CooldownError{RetryAfter: delay}
 		}
 	}
-	return pinned, excluded, nil
+	return nil
 }
 
 // Check the authoritative account after hydration or scheduler selection, even
@@ -189,13 +332,35 @@ func (s *OpenAIGatewayService) skydiveEndpoint(ctx context.Context, a *Account, 
 	if current == nil || current.Type != a.Type || !current.IsSchedulable() {
 		return "", ErrLiveUnavailable
 	}
+	if target.Auto {
+		if current.GetChatGPTAccountID() != a.GetChatGPTAccountID() || current.ID <= 0 {
+			return "", ErrLiveUnavailable
+		}
+		if _, err := s.checkedSkydiveEndpoint(ctx, current, target); err != nil {
+			return "", err
+		}
+	}
+	return s.checkedSkydiveEndpoint(ctx, a, target)
+}
+
+func (s *OpenAIGatewayService) checkedSkydiveEndpoint(ctx context.Context, a *Account, target SkydiveTarget) (string, error) {
+	if s.isOpenAIAccountRequestRuntimeBlocked(a, "skydive", false) || ctx.Err() != nil {
+		return "", ErrLiveUnavailable
+	}
 	if remaining := a.GetModelRateLimitRemainingTimeWithContext(ctx, "skydive"); remaining > 0 {
 		return "", &OpenAI429CooldownError{RetryAfter: remaining}
 	}
-	return s.skydiveBase(a)
+	if target.Auto && !s.skydivePoolEligible(ctx, a, target) {
+		return "", ErrLiveUnavailable
+	}
+	return s.skydiveBase(a, target)
 }
 
 func (s *OpenAIGatewayService) SkydiveReady(ctx context.Context, target SkydiveTarget) error {
+	if target.Auto {
+		_, err := s.loadSkydivePool(ctx, target)
+		return err
+	}
 	a, _, err := s.skydiveCandidates(ctx, target)
 	if err != nil {
 		return err
@@ -213,6 +378,7 @@ func (s *OpenAIGatewayService) SkydiveReady(ctx context.Context, target SkydiveT
 }
 
 type SkydiveLeaseResult struct {
+	AccountID          int64
 	UpstreamStatus     int
 	ProviderSessionRef string
 	LeaseMS            int64
@@ -222,15 +388,41 @@ type SkydiveLeaseResult struct {
 // original order or provider session ID.
 func SkydiveReference(id string) string { return hashLiveCallID(id)[:32] }
 
+// Record a signaling hint before reading the potentially slow upstream body.
+// An older in-flight offer may lose its shared generation, but the upstream
+// Retry-After still binds new media attempts on this account.
+func (s *OpenAIGatewayService) holdSkydiveRetryAfter(ctx context.Context, a *Account, delay time.Duration) error {
+	if delay <= 0 || !a.IsOpenAIOAuthLike() || s.concurrencyService == nil {
+		return nil
+	}
+	store, ok := s.concurrencyService.cache.(skydiveRecoveryStore)
+	if !ok {
+		return ErrOpenAI429RecoveryUnavailable
+	}
+	writeCtx, cancel := openAI429StateContext(ctx)
+	defer cancel()
+	return store.RecordSkydiveRetryAfter(writeCtx, a.ID, delay)
+}
+
 func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target SkydiveTarget, offer []byte, publish func([]byte) error) (result SkydiveLeaseResult, err error) {
 	if !ValidSkydiveOffer(offer) {
 		return result, ErrLiveUnavailable
 	}
-	_, excluded, err := s.skydiveCandidates(ctx, target)
+	var excluded map[int64]struct{}
+	if target.Auto {
+		pool, loadErr := s.loadSkydivePool(ctx, target)
+		if loadErr != nil {
+			return result, loadErr
+		}
+		ctx = context.WithValue(s.withOpenAIQuotaAutoPauseContext(ctx), skydivePoolKey{}, pool)
+	} else {
+		_, excluded, err = s.skydiveCandidates(ctx, target)
+	}
 	if err != nil {
 		return result, err
 	}
-	sel, _, err := s.SelectAccountWithSchedulerForCapability(ctx, &target.GroupID, "", uuid.NewString(), "skydive", excluded, OpenAIUpstreamTransportHTTPSSE, OpenAIEndpointCapabilitySkydive, false, false, false)
+	ctx = WithSkydiveLeaseAdmission(ctx)
+	sel, _, err := s.SelectAccountWithSchedulerForCapability(ctx, &target.GroupID, "", uuid.NewString(), "skydive", excluded, OpenAIUpstreamTransportHTTPSSE, target.capability(), false, false, false)
 	if sel != nil && sel.ReleaseFunc != nil {
 		defer sel.ReleaseFunc()
 	}
@@ -244,6 +436,12 @@ func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target Sky
 	started := time.Now()
 	defer func() { result.LeaseMS = time.Since(started).Milliseconds() }()
 	a := sel.Account
+	if target.Auto {
+		if !currentSkydivePool(ctx).includes(a.ID) {
+			return result, ErrLiveUnavailable
+		}
+		target.AccountID = a.ID
+	}
 	base, err := s.skydiveEndpoint(ctx, a, target)
 	if err != nil {
 		return result, err
@@ -251,6 +449,7 @@ func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target Sky
 	if err = checkAccountModerationHook(ctx, a.ID); err != nil {
 		return result, err
 	}
+	result.AccountID = a.ID
 	ctx = ContextWithSelectedAccountEgress(ctx, a)
 	reqCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
@@ -278,18 +477,23 @@ func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target Sky
 	defer resp.Body.Close()
 	result.UpstreamStatus = resp.StatusCode
 	if resp.StatusCode == http.StatusTooManyRequests {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		// Reuse shared OAuth recovery, quota and model-specific policy. Never
 		// retry a signaling POST or forward an upstream error body.
-		s.handleOpenAIAccountUpstreamError(ctx, a, resp.StatusCode, resp.Header, body, "skydive")
 		now := time.Now()
-		_, until := classifyOpenAIOAuth429(resp.Header, body)
-		if until == nil || !until.After(now) {
-			until = parseRetryAfterResetTime(resp.Header, now)
-		}
 		var delay time.Duration
-		if until != nil && until.After(now) {
-			delay = until.Sub(now)
+		if hint := parseRetryAfterResetTime(resp.Header, now); hint != nil && hint.After(now) {
+			delay = hint.Sub(now)
+		}
+		holdErr := s.holdSkydiveRetryAfter(ctx, a, delay)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		s.handleOpenAIAccountUpstreamError(ctx, a, resp.StatusCode, resp.Header, body, "skydive")
+		if holdErr != nil {
+			return result, ErrOpenAI429RecoveryUnavailable
+		}
+		if _, until := classifyOpenAIOAuth429(resp.Header, body); until != nil {
+			if remaining := time.Until(*until); remaining > delay {
+				delay = remaining
+			}
 		}
 		return result, &OpenAI429CooldownError{RetryAfter: delay}
 	}

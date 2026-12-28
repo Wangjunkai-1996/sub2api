@@ -2140,8 +2140,18 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	}
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
-	case OpenAIEndpointCapabilitySkydive:
-		if a.Platform != PlatformOpenAI || a.IsShadow() || a.Extra["skydive_enabled"] != true || a.Concurrency < 1 {
+	case OpenAIEndpointCapabilitySkydive, skydivePoolCapability:
+		// Pool access is opt-in via explicit membership of a dedicated group.
+		// An account-level opt-out or malformed override always wins.
+		enabled, present := a.Extra["skydive_enabled"]
+		if capability == skydivePoolCapability {
+			if !a.IsOpenAIOAuth() || (present && enabled != true) || a.IsSyntheticUITest() {
+				return false
+			}
+		} else if enabled != true {
+			return false
+		}
+		if a.Platform != PlatformOpenAI || a.IsShadow() || a.Concurrency < 1 {
 			return false
 		}
 		switch a.Type {

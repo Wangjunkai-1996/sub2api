@@ -114,6 +114,10 @@ func (skydiveRecoveryCache) GetSkydiveRetryAfter(context.Context, int64) (time.D
 	return 0, nil
 }
 
+func (skydiveRecoveryCache) RecordSkydiveRetryAfter(context.Context, int64, time.Duration) error {
+	return nil
+}
+
 type skydiveCooldownRepo struct {
 	schedulerTestOpenAIAccountRepo
 	current *Account
@@ -279,4 +283,193 @@ func TestSkydiveGroupChangedAfterSnapshot(t *testing.T) {
 			require.Equal(t, held, released)
 		})
 	}
+}
+
+type skyPoolRepo struct {
+	schedulerTestOpenAIAccountRepo
+	current []Account
+}
+
+func (r skyPoolRepo) ListByGroup(context.Context, int64) ([]Account, error) {
+	return r.current, nil
+}
+
+type skyPoolCache struct {
+	skydiveRecoveryCache
+	delays map[int64]time.Duration
+}
+
+func (c skyPoolCache) GetSkydiveRetryAfter(_ context.Context, id int64) (time.Duration, error) {
+	if c.delays[id] < 0 {
+		return 0, context.DeadlineExceeded
+	}
+	return c.delays[id], nil
+}
+
+type skyPoolUpstream struct {
+	skyStub
+	calls []int64
+}
+
+func (u *skyPoolUpstream) Do(req *http.Request, proxy string, id int64, limit int) (*http.Response, error) {
+	u.calls = append(u.calls, id)
+	return u.skyStub.Do(req, proxy, id, limit)
+}
+
+func skyPoolMember(id int64) Account {
+	group := int64(1005)
+	bindings := skydiveTestBinding(id, group)
+	bindings[0].Group.RequireOAuthOnly = true
+	bindings[0].Group.RequirePrivacySet = true
+	return Account{ID: id, GroupIDs: []int64{group}, AccountGroups: bindings, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Status: StatusActive, Schedulable: true, Concurrency: 1, UpdatedAt: time.Now(),
+		Extra:       map[string]any{"privacy_mode": PrivacyModeTrainingOff},
+		Credentials: map[string]any{"access_token": "fixture", "chatgpt_account_id": fmt.Sprintf("workspace-%d", id)}}
+}
+
+func TestSkydiveAutoPoolPolicy(t *testing.T) {
+	target := SkydiveTarget{GroupID: 1005, Auto: true}
+	for name, edit := range map[string]func(*Account){
+		"removed":          func(a *Account) { a.AccountGroups = nil },
+		"other group":      func(a *Account) { a.AccountGroups[0].GroupID++ },
+		"other user":       func(a *Account) { a.AccountGroups[0].AccountID++ },
+		"privacy revoked":  func(a *Account) { delete(a.Extra, "privacy_mode") },
+		"allow non OAuth":  func(a *Account) { a.AccountGroups[0].Group.RequireOAuthOnly = false },
+		"no privacy check": func(a *Account) { a.AccountGroups[0].Group.RequirePrivacySet = false },
+		"allow fallback":   func(a *Account) { a.AccountGroups[0].Group.FallbackGroupID = &a.ID },
+		"no live":          func(a *Account) { a.AccountGroups[0].Group.AllowLive = false },
+		"disabled":         func(a *Account) { a.Extra["skydive_enabled"] = false },
+		"malformed":        func(a *Account) { a.Extra["skydive_enabled"] = "true" },
+		"test":             func(a *Account) { a.Extra["synthetic_ui_test"] = true },
+		"shadow":           func(a *Account) { a.ParentAccountID = &a.ID },
+		"no workspace":     func(a *Account) { delete(a.Credentials, "chatgpt_account_id") },
+		"no token":         func(a *Account) { delete(a.Credentials, "access_token") },
+		"wrong model":      func(a *Account) { a.Credentials["model_mapping"] = map[string]any{"other": "other"} },
+		"paused":           func(a *Account) { a.Schedulable = false },
+		"key": func(a *Account) {
+			a.Type = AccountTypeAPIKey
+			a.Extra["skydive_enabled"] = true
+			a.Credentials["base_url"] = "https://example.invalid"
+			a.Credentials["api_key"] = "fixture"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := skyPoolMember(9)
+			edit(&a)
+			repo := skyPoolRepo{current: []Account{a}}
+			s := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo}
+			require.ErrorIs(t, s.SkydiveReady(t.Context(), target), ErrLiveUnavailable)
+			// An ineligible member after a healthy one must not enter the scheduler.
+			repo.current = []Account{skyPoolMember(8), a}
+			s.accountRepo = repo
+			pool, err := s.loadSkydivePool(t.Context(), target)
+			require.NoError(t, err)
+			require.Len(t, pool.accounts, 1)
+			require.True(t, pool.includes(8))
+			require.False(t, pool.includes(9))
+		})
+	}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: skyPoolRepo{}}
+	require.ErrorIs(t, s.SkydiveReady(t.Context(), target), ErrLiveUnavailable)
+	require.ErrorIs(t, s.SkydiveReady(t.Context(), SkydiveTarget{GroupID: 1005, Auto: true, AccountID: 9}), ErrLiveUnavailable)
+	a := skyPoolMember(9)
+	require.False(t, a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySkydive))
+	require.True(t, a.SupportsOpenAIEndpointCapability(skydivePoolCapability))
+}
+
+func TestSkydiveAutoSingleOffer(t *testing.T) {
+	target := SkydiveTarget{GroupID: 1005, Auto: true}
+	offer := []byte(`{"session":{"type":"skydive"},"transport":{"type":"webrtc","sdp":"v=0"}}`)
+	for _, tc := range []struct {
+		name    string
+		code    int
+		delays  map[int64]time.Duration
+		wantID  int64
+		removed bool
+	}{
+		{"ready second", 201, map[int64]time.Duration{8: time.Minute}, 9, false},
+		{"ready first", 201, map[int64]time.Duration{9: time.Minute}, 8, false},
+		{"no retry after 429", 429, nil, 0, false},
+		{"no retry after 503", 503, nil, 0, false},
+		{"removed after probe", 201, map[int64]time.Duration{9: time.Minute}, 8, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			repo := skyPoolRepo{current: []Account{skyPoolMember(8), skyPoolMember(9)}}
+			repo.accounts = []Account{skyPoolMember(8), skyPoolMember(9)}
+			if tc.removed {
+				repo.accounts[0].AccountGroups = nil
+			}
+			var held, released []int64
+			cache := skyPoolCache{skydiveRecoveryCache{schedulerTestConcurrencyCache{acquiredIDs: &held, releasedIDs: &released}}, tc.delays}
+			upstream := &skyPoolUpstream{skyStub: skyStub{code: tc.code}}
+			s := &OpenAIGatewayService{accountRepo: repo, cache: &schedulerTestGatewayCache{}, cfg: &config.Config{}, httpUpstream: upstream, concurrencyService: NewConcurrencyService(cache)}
+			require.NoError(t, s.SkydiveReady(t.Context(), target))
+			require.Empty(t, held)
+			require.Empty(t, upstream.calls)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result, err := s.ServeSkydiveLease(ctx, target, offer, func([]byte) error {
+				require.Empty(t, released)
+				cancel()
+				return nil
+			})
+			require.Equal(t, held, released)
+			if tc.removed {
+				require.Error(t, err)
+				require.Empty(t, upstream.calls)
+				return
+			}
+			require.Len(t, upstream.calls, 1)
+			require.Equal(t, held, upstream.calls)
+			require.Equal(t, result.AccountID, upstream.calls[0])
+			require.Equal(t, tc.code, result.UpstreamStatus)
+			if tc.wantID != 0 {
+				require.Equal(t, tc.wantID, result.AccountID)
+			}
+			switch tc.code {
+			case 201:
+				require.ErrorIs(t, err, context.Canceled)
+			case 429:
+				var limited *OpenAI429CooldownError
+				require.ErrorAs(t, err, &limited)
+			default:
+				require.ErrorIs(t, err, ErrLiveUnavailable)
+			}
+		})
+	}
+}
+
+func TestSkydiveAutoCooldown(t *testing.T) {
+	target := SkydiveTarget{GroupID: 1005, Auto: true}
+	reset := time.Now().Add(time.Hour)
+	repo := skyPoolRepo{current: []Account{skyPoolMember(8), skyPoolMember(9)}}
+	repo.current[0].RateLimitResetAt = &reset
+	delays := map[int64]time.Duration{9: 30 * time.Second}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, concurrencyService: NewConcurrencyService(skyPoolCache{delays: delays})}
+	var limited *OpenAI429CooldownError
+	require.ErrorAs(t, s.SkydiveReady(t.Context(), target), &limited)
+	require.Equal(t, 30*time.Second, limited.RetryAfter)
+	delays[9] = -1
+	require.ErrorIs(t, s.SkydiveReady(t.Context(), target), ErrOpenAI429RecoveryUnavailable)
+	delays[9] = 0
+	require.NoError(t, s.SkydiveReady(t.Context(), target))
+}
+
+func TestSkydiveAutoProbeDoesNotTriggerQuotaReset(t *testing.T) {
+	a := skyPoolMember(21806267)
+	defer openAIAutoResetSchedulerNotifiedAt.Delete(a.ID)
+	a.Extra[OpenAIAutoResetCreditEnabledExtraKey] = true
+	a.Extra[OpenAIAutoResetCredit5hThresholdExtraKey] = 1.0
+	a.Extra["codex_5h_used_percent"] = 100.0
+	a.Extra["codex_usage_updated_at"] = time.Now().UTC().Format(time.RFC3339)
+	a.Extra["codex_5h_reset_at"] = time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	s := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: skyPoolRepo{current: []Account{a}}}
+	require.ErrorIs(t, s.SkydiveReady(t.Context(), SkydiveTarget{GroupID: 1005, Auto: true}), ErrLiveUnavailable)
+	_, notified := openAIAutoResetSchedulerNotifiedAt.Load(a.ID)
+	require.False(t, notified)
+	paused, _ := shouldAutoPauseOpenAIAccountByQuota(t.Context(), &a)
+	require.True(t, paused)
+	_, notified = openAIAutoResetSchedulerNotifiedAt.Load(a.ID)
+	require.True(t, notified)
 }

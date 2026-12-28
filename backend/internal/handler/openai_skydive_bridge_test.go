@@ -65,6 +65,7 @@ type skyBridgeCache interface {
 	service.ConcurrencyCache
 	service.OpenAI429RecoveryCache
 	GetSkydiveRetryAfter(context.Context, int64) (time.Duration, error)
+	RecordSkydiveRetryAfter(context.Context, int64, time.Duration) error
 }
 
 type skyBridgeSlots struct {

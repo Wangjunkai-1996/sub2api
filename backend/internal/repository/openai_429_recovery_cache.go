@@ -24,11 +24,38 @@ local nextGeneration = ARGV[4]
 local duration = tonumber(ARGV[5])
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-local current = redis.call('HGET', key, 'generation')
 local retention = 86400000
 local accountWide = ARGV[6] == 'true'
 
-if op == 'acquire' then
+-- Same Redis hash slot, separate expiry. A normal probe may clear 'until'
+-- and refresh its 24h retention even while a longer media hint is active.
+local function holdMedia(ms)
+    if ms > 0 and now + ms > tonumber(redis.call('GET', KEYS[2]) or '0') then
+        redis.call('SET', KEYS[2], now + ms, 'PX', ms)
+    end
+end
+if op == 'media_hold' then
+    -- A real signaling 429 remains binding on media even if an earlier
+    -- concurrent request advanced the shared generation.
+    holdMedia(duration)
+    return 1
+end
+local current = redis.call('HGET', key, 'generation')
+if op == 'media_wait' or op == 'media_acquire' then
+    local state = redis.call('HMGET', key, 'until', 'probe_until')
+    local deadline = math.max(tonumber(state[1] or '0'), tonumber(state[2] or '0'),
+        tonumber(redis.call('GET', KEYS[2]) or '0'))
+    local wait = math.max(0, deadline - now)
+    -- Never turn a corrupted or unrepresentable delay into a negative
+    -- Go duration (floor(MaxInt64 / time.Millisecond)).
+    if wait > 9223372036854 then return redis.error_reply('invalid media delay') end
+    if op == 'media_wait' then return wait end
+    -- Recheck inside the same script that claims the probe. Do not spend
+    -- the text-only early opportunity, even if readiness just succeeded.
+    if wait > 0 then return {0, current or token, 0, wait} end
+end
+
+if op == 'acquire' or op == 'media_acquire' then
     if not current then
         current = token
         redis.call('HSET', key, 'generation', current, 'round', 0, 'until', 0)
@@ -78,6 +105,8 @@ if op == 'fail' then
     -- Keep the original deadline for a failed, lost or abandoned probe.
     if accountWide and round == 1 and duration > 10000 and duration <= 60000 then
         redis.call('HSET', key, 'early_at', now + 10000, 'early_for', now + delay)
+        -- Invalid media state must block media, never strand a text probe.
+        pcall(holdMedia, delay)
     end
     redis.call('HSET', key, 'generation', nextGeneration, 'round', round, 'until', now + delay)
     redis.call('HDEL', key, 'probe', 'probe_until')
@@ -86,6 +115,8 @@ if op == 'fail' then
 end
 if not ownsProbe then return 0 end
 if op == 'accept' then
+    -- An older instance may have opened this round without the media key.
+    if accountWide and untilAt > now then pcall(holdMedia, untilAt - now) end
     redis.call('HSET', key, 'generation', nextGeneration, 'round', 0, 'until', 0)
     redis.call('HDEL', key, 'probe', 'probe_until')
     if accountWide then
@@ -113,8 +144,21 @@ func openAI429RecoveryKey(accountID int64, model string) string {
 	return fmt.Sprintf("concurrency:openai_429:{%d}:%x", accountID, modelHash[:])
 }
 
+func openAI429RecoveryKeys(accountID int64, model string) []string {
+	key := openAI429RecoveryKey(accountID, model)
+	return []string{key, key + ":skydive"}
+}
+
 func (c *concurrencyCache) AcquireOpenAI429Attempt(ctx context.Context, accountID int64, model, token string, ttl time.Duration) (service.OpenAI429Admission, error) {
-	values, err := openAI429RecoveryScript.Run(ctx, c.rdb, []string{openAI429RecoveryKey(accountID, model)}, "acquire", "", token, "", ttl.Milliseconds()).Slice()
+	op := "acquire"
+	if model == "" && service.IsSkydiveLeaseAdmission(ctx) {
+		op = "media_acquire"
+	}
+	keys := []string{openAI429RecoveryKey(accountID, model)}
+	if op == "media_acquire" {
+		keys = append(keys, keys[0]+":skydive")
+	}
+	values, err := openAI429RecoveryScript.Run(ctx, c.rdb, keys, op, "", token, "", ttl.Milliseconds()).Slice()
 	if err != nil {
 		return service.OpenAI429Admission{}, err
 	}
@@ -148,32 +192,37 @@ func (c *concurrencyCache) ReleaseOpenAI429Probe(ctx context.Context, accountID 
 }
 
 func (c *concurrencyCache) updateOpenAI429Recovery(ctx context.Context, accountID int64, model, operation, generation, token, nextGeneration string, duration time.Duration) (bool, error) {
-	result, err := openAI429RecoveryScript.Run(ctx, c.rdb, []string{openAI429RecoveryKey(accountID, model)}, operation, generation, token, nextGeneration, strconv.FormatInt(duration.Milliseconds(), 10), strconv.FormatBool(strings.TrimSpace(model) == "")).Int64()
+	keys := []string{openAI429RecoveryKey(accountID, model)}
+	ms := duration.Milliseconds()
+	if strings.TrimSpace(model) == "" && (operation == "accept" || (operation == "fail" && ms > 10000 && ms <= 60000)) {
+		keys = append(keys, keys[0]+":skydive")
+	}
+	result, err := openAI429RecoveryScript.Run(ctx, c.rdb, keys, operation, generation, token, nextGeneration, strconv.FormatInt(duration.Milliseconds(), 10), strconv.FormatBool(strings.TrimSpace(model) == "")).Int64()
 	return result == 1, err
+}
+
+// RecordSkydiveRetryAfter only bounds new media leases. Never change the
+// shared generation, round, probe owner, ramp, or ordinary account TTL.
+func (c *concurrencyCache) RecordSkydiveRetryAfter(ctx context.Context, id int64, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	ms := 1 + (delay - 1).Milliseconds()
+	return openAI429RecoveryScript.Run(ctx, c.rdb, openAI429RecoveryKeys(id, ""), "media_hold", "", "", "", ms).Err()
+}
+
+// GetSkydiveRetryAfter uses the same Redis clock and deadlines as admission,
+// without creating a key, claiming a probe or extending a lease.
+func (c *concurrencyCache) GetSkydiveRetryAfter(ctx context.Context, id int64) (time.Duration, error) {
+	ms, err := openAI429RecoveryScript.Run(ctx, c.rdb, openAI429RecoveryKeys(id, ""), "media_wait").Int64()
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(ms) * time.Millisecond, nil
 }
 
 // One read-only pipeline for the visible page. Never return probe tokens or generations.
 func (c *concurrencyCache) GetOpenAI429RecoveryBatch(ctx context.Context, ids []int64) (map[int64]*service.OpenAI429Status, error) {
-	statuses, _, err := c.readOpenAI429Recovery(ctx, ids, true)
-	return statuses, err
-}
-
-// GetSkydiveRetryAfter uses the full shared deadline and Redis clock. A short
-// OAuth recovery round can allow one earlier probe on ordinary requests, but
-// that must not start a new media session before the indicated wait expires.
-func (c *concurrencyCache) GetSkydiveRetryAfter(ctx context.Context, id int64) (time.Duration, error) {
-	statuses, now, err := c.readOpenAI429Recovery(ctx, []int64{id}, false)
-	if err != nil {
-		return 0, err
-	}
-	status := statuses[id]
-	if status == nil || (status.Phase != "cooldown" && status.Phase != "probing") {
-		return 0, nil
-	}
-	return time.Duration(status.UntilMS-now) * time.Millisecond, nil
-}
-
-func (c *concurrencyCache) readOpenAI429Recovery(ctx context.Context, ids []int64, allowEarly bool) (map[int64]*service.OpenAI429Status, int64, error) {
 	pipe := c.rdb.Pipeline()
 	clock := pipe.Time(ctx)
 	cmds := make(map[int64]*redis.SliceCmd, len(ids))
@@ -181,7 +230,7 @@ func (c *concurrencyCache) readOpenAI429Recovery(ctx context.Context, ids []int6
 		cmds[id] = pipe.HMGet(ctx, openAI429RecoveryKey(id, ""), "until", "early_at", "probe_until", "ramp_until", "early_for")
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	now := clock.Val().UnixMilli()
 	result := make(map[int64]*service.OpenAI429Status)
@@ -193,7 +242,7 @@ func (c *concurrencyCache) readOpenAI429Recovery(ctx context.Context, ids []int6
 			return ms
 		}
 		until, early, probe, ramp := millis(0), millis(1), millis(2), millis(3)
-		if allowEarly && early > 0 && early < until && millis(4) == until {
+		if early > 0 && early < until && millis(4) == until {
 			until = early
 		}
 		switch {
@@ -207,5 +256,5 @@ func (c *concurrencyCache) readOpenAI429Recovery(ctx context.Context, ids []int6
 			result[id] = &service.OpenAI429Status{Phase: "ramping", UntilMS: ramp}
 		}
 	}
-	return result, now, nil
+	return result, nil
 }

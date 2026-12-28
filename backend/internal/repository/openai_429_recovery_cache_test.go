@@ -322,3 +322,190 @@ func TestOpenAI429EarlyProbeIgnoresReplacedDeadline(t *testing.T) {
 	require.False(t, blocked.Allowed)
 	require.Equal(t, 90*time.Second, blocked.RetryAfter)
 }
+
+// A successful readiness read is not a reservation. Force a 429 between
+// readiness and the scheduler, then exercise the actual atomic acquire path.
+func TestSkydiveAtomicProbeAdmission(t *testing.T) {
+	cache, server := newOpenAI429RecoveryTest(t)
+	ctx := t.Context()
+	media := service.WithSkydiveLeaseAdmission(ctx)
+	start := time.Unix(1700000000, 0)
+	acquire := func(c context.Context, token string) service.OpenAI429Admission {
+		t.Helper()
+		result, err := cache.AcquireOpenAI429Attempt(c, 1, "", token, 30*time.Second)
+		require.NoError(t, err)
+		return result
+	}
+	blocked := func(seconds int) {
+		t.Helper()
+		want := time.Duration(seconds) * time.Second
+		delay, err := cache.GetSkydiveRetryAfter(ctx, 1)
+		require.NoError(t, err)
+		require.Equal(t, want, delay)
+		attempt := acquire(media, "blocked")
+		require.False(t, attempt.Allowed)
+		require.Equal(t, want, attempt.RetryAfter)
+	}
+	delay, err := cache.GetSkydiveRetryAfter(ctx, 1)
+	require.NoError(t, err)
+	require.Zero(t, delay)
+	require.Empty(t, server.Keys())
+	first := acquire(ctx, "initial")
+	ok, err := cache.FailOpenAI429Attempt(ctx, 1, "", first.Generation, "initial", "cool", 60*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+	server.SetTime(start.Add(10 * time.Second))
+	blocked(50)
+	probe := acquire(ctx, "text")
+	require.True(t, probe.Probe, "media must leave the single early opportunity for text")
+	blocked(50)
+	server.SetTime(start.Add(35 * time.Second))
+	ok, err = cache.RefreshOpenAI429Probe(ctx, 1, "", probe.Generation, "text", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+	blocked(30)
+	ok, err = cache.ReleaseOpenAI429Probe(ctx, 1, "", probe.Generation, "text")
+	require.NoError(t, err)
+	require.True(t, ok)
+	blocked(25)
+	server.SetTime(start.Add(60 * time.Second))
+	require.True(t, acquire(media, "media").Probe)
+	blocked(30)
+	server.SetTime(start.Add(90 * time.Second))
+	require.True(t, acquire(ctx, "after-expiry").Probe)
+}
+
+func TestSkydiveOverlappingTextCooldowns(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		second, remaining time.Duration
+	}{
+		{"short without early probe", 3, 20},
+		{"short with early probe", 12, 20},
+		{"long with early probe", 45, 45},
+		{"long without early probe", 90, 90},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, server := newOpenAI429RecoveryTest(t)
+			ctx := t.Context()
+			start := time.Unix(1700000000, 0)
+			limit := func(token string, d time.Duration) {
+				t.Helper()
+				first, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", token, 30*time.Second)
+				require.NoError(t, err)
+				require.True(t, first.Allowed)
+				ok, err := cache.FailOpenAI429Attempt(ctx, 1, "", first.Generation, token, token+"-cool", d*time.Second)
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			recoverText := func(seconds time.Duration) {
+				t.Helper()
+				server.SetTime(start.Add(seconds * time.Second))
+				probe, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "text", 30*time.Second)
+				require.NoError(t, err)
+				require.True(t, probe.Probe)
+				ok, err := cache.AcceptOpenAI429Attempt(ctx, 1, "", probe.Generation, "text", probe.Generation+"-ok")
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			limit("first", 30)
+			recoverText(10)
+			limit("second", tc.second)
+			wait, err := cache.GetSkydiveRetryAfter(ctx, 1)
+			require.NoError(t, err)
+			require.Equal(t, tc.remaining*time.Second, wait)
+			if tc.second == 12 || tc.second == 45 {
+				recoverText(20)
+				denied, err := cache.AcquireOpenAI429Attempt(service.WithSkydiveLeaseAdmission(ctx), 1, "", "late", 30*time.Second)
+				require.NoError(t, err)
+				require.False(t, denied.Allowed)
+				require.Equal(t, (tc.remaining-10)*time.Second, denied.RetryAfter)
+			}
+		})
+	}
+}
+
+func TestSkydiveDeadlineOutlivesSharedRetention(t *testing.T) {
+	cache, server := newOpenAI429RecoveryTest(t)
+	ctx := t.Context()
+	media := service.WithSkydiveLeaseAdmission(ctx)
+	start := time.Unix(1700000000, 0)
+	acquire := func(c context.Context, token string) service.OpenAI429Admission {
+		t.Helper()
+		result, err := cache.AcquireOpenAI429Attempt(c, 1, "", token, 30*time.Second)
+		require.NoError(t, err)
+		return result
+	}
+	first := acquire(ctx, "first")
+	late := acquire(media, "late")
+	require.Equal(t, first.Generation, late.Generation)
+	ok, err := cache.FailOpenAI429Attempt(ctx, 1, "", first.Generation, "first", "cool", 2*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, cache.RecordSkydiveRetryAfter(ctx, 1, 26*time.Hour))
+	ok, err = cache.FailOpenAI429Attempt(media, 1, "", late.Generation, "late", "stale", 26*time.Hour)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, 2*time.Second, acquire(ctx, "ordinary").RetryAfter)
+	server.SetTime(start.Add(2 * time.Second))
+	probe := acquire(ctx, "probe")
+	ok, err = cache.AcceptOpenAI429Attempt(ctx, 1, "", probe.Generation, "probe", "ok")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, cache.RecordSkydiveRetryAfter(ctx, 1, 15*time.Second))
+	server.FastForward(25 * time.Hour)
+	server.SetTime(start.Add(25 * time.Hour))
+	require.False(t, server.Exists(openAI429RecoveryKey(1, "")))
+	require.Equal(t, time.Hour, acquire(media, "denied").RetryAfter)
+	require.False(t, server.Exists(openAI429RecoveryKey(1, "")), "denied media may not create a text generation")
+	require.True(t, acquire(ctx, "ordinary").Allowed)
+	require.NoError(t, cache.RecordSkydiveRetryAfter(ctx, 1, 3*time.Hour))
+	require.Equal(t, 3*time.Hour, acquire(media, "extended").RetryAfter)
+	server.FastForward(3 * time.Hour)
+	server.SetTime(start.Add(28 * time.Hour))
+	require.False(t, server.Exists(openAI429RecoveryKeys(1, "")[1]))
+	require.True(t, acquire(media, "ready").Allowed)
+}
+
+func TestSkydiveInvalidDeadlineIsolatedFromTextRecovery(t *testing.T) {
+	cache, server := newOpenAI429RecoveryTest(t)
+	ctx := t.Context()
+	require.NoError(t, cache.rdb.HSet(ctx, openAI429RecoveryKeys(1, "")[1], "unexpected", "type").Err())
+	_, err := cache.GetSkydiveRetryAfter(ctx, 1)
+	require.Error(t, err)
+	_, err = cache.AcquireOpenAI429Attempt(service.WithSkydiveLeaseAdmission(ctx), 1, "", "media", 30*time.Second)
+	require.Error(t, err)
+	first, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "first", 30*time.Second)
+	require.NoError(t, err)
+	ok, err := cache.FailOpenAI429Attempt(ctx, 1, "", first.Generation, "first", "cool", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+	server.SetTime(time.Unix(1700000010, 0))
+	probe, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "probe", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, probe.Probe)
+	ok, err = cache.AcceptOpenAI429Attempt(ctx, 1, "", probe.Generation, "probe", "ok")
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func TestSkydiveRetainsHintFromLegacyTextRound(t *testing.T) {
+	cache, server := newOpenAI429RecoveryTest(t)
+	ctx := t.Context()
+	start := time.Unix(1700000000, 0)
+	key := openAI429RecoveryKey(1, "")
+	// A previous slot opened a 30s round without the dedicated deadline.
+	require.NoError(t, cache.rdb.HSet(ctx, key, "generation", "legacy", "round", 1,
+		"until", start.Add(30*time.Second).UnixMilli(), "early_at", start.Add(10*time.Second).UnixMilli(),
+		"early_for", start.Add(30*time.Second).UnixMilli()).Err())
+	server.SetTime(start.Add(10 * time.Second))
+	probe, err := cache.AcquireOpenAI429Attempt(ctx, 1, "", "probe", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, probe.Probe)
+	ok, err := cache.AcceptOpenAI429Attempt(ctx, 1, "", probe.Generation, "probe", "accepted")
+	require.NoError(t, err)
+	require.True(t, ok)
+	wait, err := cache.GetSkydiveRetryAfter(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, 20*time.Second, wait)
+}

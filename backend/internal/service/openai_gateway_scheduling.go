@@ -673,11 +673,15 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) 
 		utilization5h, has5h := resolveOpenAIQuotaUtilization(account.Extra, "5h", now)
 		utilization7d, has7d := resolveOpenAIQuotaUtilization(account.Extra, "7d", now)
 		if !config.Disabled5h && has5h && utilization5h >= config.Threshold5h {
-			notifyOpenAIAutoResetFromScheduler(account.ID)
+			if ctx == nil || ctx.Value(skydiveReadOnlyKey{}) != true {
+				notifyOpenAIAutoResetFromScheduler(account.ID)
+			}
 			return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: config.Threshold5h, utilization: utilization5h, reason: "quota_auto_reset_pending_5h"}
 		}
 		if !config.Disabled7d && has7d && utilization7d >= config.Threshold7d {
-			notifyOpenAIAutoResetFromScheduler(account.ID)
+			if ctx == nil || ctx.Value(skydiveReadOnlyKey{}) != true {
+				notifyOpenAIAutoResetFromScheduler(account.ID)
+			}
 			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: config.Threshold7d, utilization: utilization7d, reason: "quota_auto_reset_pending_7d"}
 		}
 
@@ -697,7 +701,9 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) 
 			if state != nil && state.Status == OpenAIAutoResetStatusAvailable && state.AvailableCount > 0 && !openAIAutoResetStateStale(state, now) {
 				return false, openAIQuotaAutoPauseDecision{}
 			}
-			notifyOpenAIAutoResetFromScheduler(account.ID)
+			if ctx == nil || ctx.Value(skydiveReadOnlyKey{}) != true {
+				notifyOpenAIAutoResetFromScheduler(account.ID)
+			}
 			if pauseReached5h {
 				return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: pause5h, utilization: utilization5h, reason: "quota_auto_reset_credit_check_5h"}
 			}
@@ -1085,6 +1091,14 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 		return nil, false, false, noAvailableOpenAISelectionError(requestedModel, compactBlocked, filterStats.summary(""))
 	}
 
+	// A dedicated group was read from the repository. The legacy scheduler
+	// must not replace its rechecked selection with an older cache entry.
+	if pool := currentSkydivePool(ctx); pool != nil {
+		if !pool.includes(selected.ID) {
+			return nil, false, false, ErrLiveUnavailable
+		}
+		return selected, false, preserveSticky, nil
+	}
 	hydrated, err := s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
 	if err != nil {
 		return nil, false, false, err
@@ -1835,6 +1849,13 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
+	if pool := currentSkydivePool(ctx); pool != nil {
+		if groupID == nil || *groupID != pool.groupID || platform != PlatformOpenAI ||
+			openAICompositePoolActive(ctx) || compositePoolPlatformDenied(ctx, platform) {
+			return nil, ErrLiveUnavailable
+		}
+		return s.filterOpenAIAccountsBySchedulingThreshold(ctx, append([]Account(nil), pool.accounts...)), nil
+	}
 	if openAICompositePoolActive(ctx) {
 		return s.listSchedulableAccountsForCompositePool(ctx, groupID, CompositeCandidatePlatformsFromContext(ctx))
 	}
@@ -2072,7 +2093,12 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 		account *Account
 		err     error
 	)
-	if s.schedulerSnapshot != nil {
+	if pool := currentSkydivePool(ctx); pool != nil {
+		if !pool.includes(accountID) {
+			return nil, ErrLiveUnavailable
+		}
+		account, err = s.accountRepo.GetByID(ctx, accountID)
+	} else if s.schedulerSnapshot != nil {
 		account, err = s.schedulerSnapshot.GetAccount(ctx, accountID)
 	} else {
 		account, err = s.accountRepo.GetByID(ctx, accountID)
@@ -2124,7 +2150,7 @@ func (s *OpenAIGatewayService) isOpenAIAccountBlockedBySchedulingThreshold(ctx c
 }
 
 func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
-	if account == nil || s.schedulerSnapshot == nil {
+	if account == nil || s.schedulerSnapshot == nil || (currentSkydivePool(ctx) != nil && !account.UpdatedAt.IsZero()) {
 		return account, nil
 	}
 	hydrated, err := s.schedulerSnapshot.GetAccount(ctx, account.ID)
