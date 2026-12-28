@@ -59,11 +59,14 @@ func (r *candyRepo) ApplyCandyGroups(_ context.Context, _ int64, targets []int64
 
 type candyManualRecoveryCache struct {
 	stubConcurrencyCacheForTest
+	claimed  int
 	accepted int
+	readErr  error
 	statuses map[int64]*OpenAI429Status
 }
 
 func (c *candyManualRecoveryCache) AcquireOpenAI429Attempt(context.Context, int64, string, string, time.Duration) (OpenAI429Admission, error) {
+	c.claimed++
 	return OpenAI429Admission{Allowed: true, Generation: "probe", Probe: true}, nil
 }
 
@@ -73,7 +76,7 @@ func (c *candyManualRecoveryCache) AcceptOpenAI429Attempt(context.Context, int64
 }
 
 func (c *candyManualRecoveryCache) GetOpenAI429RecoveryBatch(context.Context, []int64) (map[int64]*OpenAI429Status, error) {
-	return c.statuses, nil
+	return c.statuses, c.readErr
 }
 
 func (r *candyRepo) ListAllWithFilters(_ context.Context, platform, typ, status, search string, group int64, privacy string) ([]Account, error) {
@@ -310,6 +313,91 @@ func TestCandyGroupRouting(t *testing.T) {
 	}
 	repo.assignmentErr = ErrGroupNotFound
 	require.ErrorIs(t, s.UpdateCandySettings(ctx, defaultCandySettings()), ErrGroupNotFound)
+}
+
+func TestCandyPausedDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		op, answer, status string
+		code               int
+	}{
+		{"manual", "29", "calculation", 200},
+		{"diagnostic", "21", "passed", 200},
+		{"diagnostic", "", "failed", 429},
+		{"manual", "", "failed", 401},
+	} {
+		t.Run(fmt.Sprint(tc.op, tc.code, tc.answer), func(t *testing.T) {
+			s, a := candyFixture(t)
+			ctx, r := t.Context(), s.candyRedis
+			a.Type, a.Schedulable = AccountTypeOAuth, false
+			a.Credentials = map[string]any{"access_token": "fake"}
+			cache := &candyManualRecoveryCache{stubConcurrencyCacheForTest: stubConcurrencyCacheForTest{acquireResult: true}}
+			s.openaiGatewayService.concurrencyService = NewConcurrencyService(cache)
+			stream := fmt.Sprintf(`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}]}}`, tc.answer)
+			up := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(tc.code, stream)}}
+			s.httpUpstream = up
+			now := time.Now().Unix()
+			st := CandyState{Status: "recovering", Since: now - 600, Passed: 2, ValidAt: now - 10, NextAt: now + 50}
+			raw, err := json.Marshal(st)
+			require.NoError(t, err)
+			require.NoError(t, r.Set(ctx, candyKey("state", a.ID), raw, time.Hour).Err())
+			for _, key := range []string{candyRetry, candyDue} {
+				require.NoError(t, r.ZAdd(ctx, key, redis.Z{Score: float64(st.NextAt), Member: a.ID}).Err())
+			}
+			require.NoError(t, s.CandyAction(ctx, a.ID, tc.op))
+			require.Len(t, up.requests, 1)
+			require.Zero(t, cache.claimed)
+			require.False(t, a.Schedulable)
+			repo := s.accountRepo.(*candyRepo)
+			require.Empty(t, repo.assignments)
+			require.Zero(t, repo.setErrorID)
+			require.Zero(t, repo.rateLimitedID)
+			d, err := s.CandyDetail(ctx, a.ID)
+			require.NoError(t, err)
+			require.True(t, d.Paused)
+			require.Len(t, d.Events, 1)
+			c := d.Events[0]
+			require.True(t, c.Manual && c.Diagnostic)
+			require.Equal(t, tc.status, c.Status)
+			require.Equal(t, tc.answer, c.Answer)
+			require.Empty(t, d.Valid)
+			require.Empty(t, d.Changes)
+			require.Equal(t, string(raw), r.Get(ctx, candyKey("state", a.ID)).Val())
+			require.Zero(t, r.Exists(ctx, candyDirty, candyIdle, candyKey("bars", a.ID), candyHourKey(c.At/3600)).Val())
+			for _, key := range []string{candyRetry, candyDue} {
+				require.Equal(t, float64(st.NextAt), r.ZScore(ctx, key, "1").Val())
+			}
+			require.ErrorIs(t, s.CandyAction(ctx, a.ID, "manual"), errCandyBusy)
+		})
+	}
+}
+
+func TestCandyDiagnosticGuards(t *testing.T) {
+	s, a := candyFixture(t)
+	ctx := t.Context()
+	require.ErrorIs(t, s.CandyAction(ctx, a.ID, "diagnostic"), errCandyBusy)
+	a.Schedulable = false
+	future, past := time.Now().Add(time.Hour), time.Now().Add(-time.Hour)
+	for reason, set := range map[string]func(*Account){
+		"inactive":  func(a *Account) { a.Status = StatusError },
+		"limited":   func(a *Account) { a.RateLimitResetAt = &future },
+		"temporary": func(a *Account) { a.TempUnschedulableUntil = &future },
+		"overload":  func(a *Account) { a.OverloadUntil = &future },
+		"expired":   func(a *Account) { a.AutoPauseOnExpired, a.ExpiresAt = true, &past },
+		"quota":     func(a *Account) { a.Extra = map[string]any{"quota_limit": 1.0, "quota_used": 1.0} },
+	} {
+		candidate := *a
+		set(&candidate)
+		require.Equal(t, reason, s.checkCandy(ctx, &candidate, true).Reason)
+	}
+	cache := &candyManualRecoveryCache{}
+	s.openaiGatewayService.concurrencyService = NewConcurrencyService(cache)
+	require.Equal(t, "busy", s.checkCandy(ctx, a, true).Reason)
+	cache.acquireResult = true
+	cache.statuses = map[int64]*OpenAI429Status{a.ID: {Phase: "pending"}}
+	require.Equal(t, "recovery", s.checkCandy(ctx, a, true).Reason)
+	cache.statuses, cache.readErr = nil, context.DeadlineExceeded
+	require.Equal(t, "recovery", s.checkCandy(ctx, a, true).Reason)
+	require.Zero(t, cache.claimed)
 }
 
 func TestCandyManualGroupAssignment(t *testing.T) {

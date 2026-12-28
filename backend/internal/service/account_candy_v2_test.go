@@ -92,16 +92,29 @@ func TestCandySettingsAndQueue(t *testing.T) {
 	require.EqualValues(t, 1, s.candyRedis.ZCard(ctx, candyDue).Val())
 	require.Nil(t, s.openaiGatewayService.candyPolicy.Load())
 	a.Schedulable = false
+	a.RateLimitResetAt = new(time.Now().Add(time.Hour))
 	round := time.Now().Unix() / 180
 	require.NoError(t, s.candyRedis.Set(ctx, candyKey("round", round), "v2", time.Minute).Err())
 	require.NoError(t, s.CandyAction(ctx, 1, "manual"))
 	require.ErrorIs(t, s.CandyAction(ctx, 1, "manual"), errCandyBusy)
 	d, err := s.CandyDetail(ctx, 1)
 	require.NoError(t, err)
-	require.Equal(t, "paused", d.Events[0].Reason)
+	require.Equal(t, "limited", d.Events[0].Reason)
+	require.True(t, d.Events[0].Diagnostic)
 	require.True(t, d.Events[0].Manual)
 	require.Empty(t, d.Valid)
-	require.ErrorIs(t, s.doCandy(ctx, 1, p, "auto"), errCandyBusy)
+	require.NoError(t, s.doCandy(ctx, 1, p, "auto"), "diagnostics leave an already due check in place")
+	d, err = s.CandyDetail(ctx, 1)
+	require.NoError(t, err)
+	require.Len(t, d.Events, 2)
+	require.Condition(t, func() bool {
+		for _, c := range d.Events {
+			if !c.Manual && c.Reason == "paused" {
+				return true
+			}
+		}
+		return false
+	})
 	require.Error(t, s.CandyAction(ctx, 1, "release"))
 }
 

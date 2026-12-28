@@ -1420,6 +1420,7 @@ export interface CandyCheck {
   state?: CandyStatus
   previous?: CandyStatus
   manual?: boolean
+  diagnostic?: boolean
   at: number
   status: 'passed' | 'calculation' | 'format' | 'failed' | 'skipped' | 'released'
   reason?: string

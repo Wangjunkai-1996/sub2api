@@ -12,6 +12,7 @@
           <dd class="break-words font-medium">{{ value }}</dd>
         </div>
       </dl>
+      <p v-if="data.paused" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'diagnosticHint') }}</p>
       <p v-if="state.failures >= 3" role="status" class="text-amber-700 dark:text-amber-300">{{ t(k + 'errors', { n: state.failures }) }}</p>
       <div class="flex flex-wrap gap-3 border-b border-gray-200 dark:border-dark-600">
         <button v-for="item in tabs" :key="item" type="button" :aria-pressed="tab === item" class="border-b-2 py-2"
@@ -27,7 +28,7 @@
             <span v-if="tab === 'changes' && c.previous">{{ t(k + c.previous) }} → {{ t(k + c.state) }} · </span>
             <span class="font-medium" :class="result.text" :title="result.hint && t(k + result.hint)">{{ t(k + result.label) }}</span>
             <span v-if="c.status === 'format' && result.label !== 'format'"> · {{ t(k + 'format') }}</span>
-            <span v-if="c.manual"> · {{ t(k + 'manual') }}</span>
+            <span v-if="c.manual"> · {{ t(k + (c.diagnostic ? 'diagnostic' : 'manual')) }}</span>
             <span v-if="c.reason"> · {{ t(k + 'reasons.' + c.reason, { code: c.http_status }) }}</span>
             <pre v-if="c.answer" :class="result.text" :title="result.hint && t(k + result.hint)" class="max-h-32 overflow-auto whitespace-pre-wrap break-words font-sans">{{ c.answer }}</pre>
             <p class="break-all text-xs text-gray-600 dark:text-dark-300">{{ [c.model, exit(c)].filter(Boolean).join(' · ') }}</p>
@@ -39,7 +40,9 @@
     <template #footer>
       <div class="flex flex-wrap justify-end gap-2">
         <button v-if="state?.protection" type="button" class="btn btn-secondary" :disabled="busy" @click="release">{{ t(k + 'release') }}</button>
-        <button type="button" class="btn btn-primary" :disabled="busy || !data" @click="load('manual')">{{ t(k + 'retest') }}</button>
+        <button type="button" class="btn btn-primary" :disabled="busy || !data" @click="load(data?.paused ? 'diagnostic' : 'manual')">
+          {{ t(k + (data?.paused ? 'diagnostic' : 'retest')) }}
+        </button>
       </div>
     </template>
   </BaseDialog>
@@ -84,7 +87,7 @@ const metrics = computed(() => {
     ['wrongCount', String(s.wrong)]
   ]
 })
-async function load(op?: 'manual' | 'release') {
+async function load(op?: 'manual' | 'diagnostic' | 'release') {
   if (busy.value) return
   busy.value = true
   error.value = ''
@@ -92,7 +95,7 @@ async function load(op?: 'manual' | 'release') {
     data.value = await candyAPI.detail(props.id, op)
     if (op) {
       tab.value = 'events'
-      emit('changed')
+      if (op !== 'diagnostic') emit('changed')
     }
   } catch (e) {
     const { status, reason } = e as { status?: number; reason?: string }

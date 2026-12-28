@@ -72,11 +72,13 @@ if op=="auto" then
 end
 redis.call("ZREMRANGEBYSCORE",KEYS[2],"-inf",now)
 if op~="release" and redis.call("ZCARD",KEYS[2])>=30 then return 0 end
-if op=="manual" and not redis.call("SET",KEYS[4],1,"EX",30,"NX") then return 0 end
+if (op=="manual" or op=="diagnostic") and not redis.call("SET",KEYS[4],1,"EX",30,"NX") then return 0 end
 redis.call("SET",KEYS[1],ARGV[3],"EX",75)
 redis.call("ZADD",KEYS[2],now+75,id)
-redis.call("ZREM",KEYS[5],id)
-if op=="auto" then redis.call("ZADD",KEYS[3],now+75,id) end
+if op=="auto" then
+ redis.call("ZREM",KEYS[5],id)
+ redis.call("ZADD",KEYS[3],now+75,id)
+end
 return 1`)
 
 var dropCandy = redis.NewScript(`
@@ -138,14 +140,14 @@ func (s *AccountTestService) legacyCandyRoundActive(ctx context.Context, now tim
 }
 
 func (s *AccountTestService) CandyAction(ctx context.Context, id int64, op string) error {
-	if s == nil || s.candyRedis == nil || (op != "manual" && op != "release") {
+	if s == nil || s.candyRedis == nil || (op != "manual" && op != "diagnostic" && op != "release") {
 		return errCandyUnavailable
 	}
 	p, err := s.CandySettings(ctx)
 	if err != nil {
 		return err
 	}
-	if op == "manual" {
+	if op == "manual" || op == "diagnostic" {
 		legacyActive, err := s.legacyCandyRoundActive(ctx, time.Now())
 		if err != nil {
 			return err
@@ -180,10 +182,16 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 		return err
 	}
 	if !supportsOpenAITextProbe(a, candyModel) {
-		r.ZRem(ctx, candyDue, id)
-		r.ZRem(ctx, candyRetry, id)
-		r.SRem(ctx, candyIdle, id)
+		if op == "auto" {
+			r.ZRem(ctx, candyDue, id)
+			r.ZRem(ctx, candyRetry, id)
+			r.SRem(ctx, candyIdle, id)
+		}
 		return ErrAccountNotFound
+	}
+	// A stale paused-account dialog must never start a stateful retest.
+	if op == "diagnostic" && a.Schedulable {
+		return errCandyBusy
 	}
 	st, err := s.candyState(ctx, id)
 	if err != nil {
@@ -209,11 +217,20 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 	case s.openaiGatewayService == nil || s.openaiGatewayService.concurrencyService == nil:
 		return errCandyUnavailable
 	default:
-		c = s.checkCandy(ctx, a, op == "manual")
+		c = s.checkCandy(ctx, a, op == "manual" || op == "diagnostic")
 	}
 	c.Manual = op != "auto"
 	persist, stop := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
 	defer stop()
+	if c.Diagnostic {
+		event, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		return s.withCandyLease(persist, id, token, func(q redis.Pipeliner) {
+			appendCandySample(persist, q, id, c.At, "events", event, 200)
+		})
+	}
 	if err := s.commitCandy(persist, id, token, st, c, p); err != nil {
 		return err
 	}
@@ -244,6 +261,14 @@ func (s *AccountTestService) candyState(ctx context.Context, id int64) (CandySta
 	return st, err
 }
 
+func appendCandySample(ctx context.Context, q redis.Pipeliner, id, at int64, kind string, data []byte, n int64) {
+	key := candyKey(kind, id)
+	q.ZAdd(ctx, key, redis.Z{Score: float64(at), Member: string(data)})
+	q.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(time.Now().Add(-candyLifetime).Unix(), 10))
+	q.ZRemRangeByRank(ctx, key, 0, -n-1)
+	q.Expire(ctx, key, candyLifetime)
+}
+
 func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token string, st CandyState, c CandyCheck, p CandySettings) error {
 	now := time.Now().Unix()
 	before := st
@@ -261,21 +286,14 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 		return err
 	}
 	return s.saveCandyState(ctx, id, token, st, func(q redis.Pipeliner) {
-		appendSample := func(kind string, data []byte, n int64) {
-			key := candyKey(kind, id)
-			q.ZAdd(ctx, key, redis.Z{Score: float64(c.At), Member: string(data)})
-			q.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now-int64(candyLifetime/time.Second), 10))
-			q.ZRemRangeByRank(ctx, key, 0, -n-1)
-			q.Expire(ctx, key, candyLifetime)
-		}
-		appendSample("events", event, 200)
+		appendCandySample(ctx, q, id, c.At, "events", event, 200)
 		if c.valid() {
-			appendSample("valid", event, candyHistoryLimit)
-			appendSample("bars", bar, candyHistoryLimit)
+			appendCandySample(ctx, q, id, c.At, "valid", event, candyHistoryLimit)
+			appendCandySample(ctx, q, id, c.At, "bars", bar, candyHistoryLimit)
 			writeCandyHour(ctx, q, id, c)
 		}
 		if c.Previous != "" {
-			appendSample("changes", event, 200)
+			appendCandySample(ctx, q, id, c.At, "changes", event, 200)
 		}
 		if st.Since != before.Since {
 			q.Set(ctx, candyDirty, 1, candyLifetime)
@@ -288,28 +306,34 @@ func (s *AccountTestService) saveCandyState(ctx context.Context, id int64, token
 	if err != nil {
 		return err
 	}
+	return s.withCandyLease(ctx, id, token, func(q redis.Pipeliner) {
+		q.Set(ctx, candyKey("state", id), state, candyLifetime)
+		if st.NextAt > 0 && st.LastResult != "degraded" && (st.Status == "suspect" || st.Status == "recovering") {
+			q.ZAdd(ctx, candyRetry, redis.Z{Score: float64(st.NextAt), Member: id})
+		} else {
+			q.ZRem(ctx, candyRetry, id)
+		}
+		if st.NextAt == 0 {
+			q.ZRem(ctx, candyDue, id)
+			q.SAdd(ctx, candyIdle, id)
+		} else {
+			q.SRem(ctx, candyIdle, id)
+			q.ZAdd(ctx, candyDue, redis.Z{Score: float64(st.NextAt), Member: id})
+		}
+		if record != nil {
+			record(q)
+		}
+	})
+}
+
+func (s *AccountTestService) withCandyLease(ctx context.Context, id int64, token string, write func(redis.Pipeliner)) error {
 	lock := candyKey("lock", id)
 	return s.candyRedis.Watch(ctx, func(tx *redis.Tx) error {
 		if v, err := tx.Get(ctx, lock).Result(); err != nil || v != token {
 			return errCandyBusy
 		}
 		_, err := tx.TxPipelined(ctx, func(q redis.Pipeliner) error {
-			q.Set(ctx, candyKey("state", id), state, candyLifetime)
-			if st.NextAt > 0 && st.LastResult != "degraded" && (st.Status == "suspect" || st.Status == "recovering") {
-				q.ZAdd(ctx, candyRetry, redis.Z{Score: float64(st.NextAt), Member: id})
-			} else {
-				q.ZRem(ctx, candyRetry, id)
-			}
-			if st.NextAt == 0 {
-				q.ZRem(ctx, candyDue, id)
-				q.SAdd(ctx, candyIdle, id)
-			} else {
-				q.SRem(ctx, candyIdle, id)
-				q.ZAdd(ctx, candyDue, redis.Z{Score: float64(st.NextAt), Member: id})
-			}
-			if record != nil {
-				record(q)
-			}
+			write(q)
 			return nil
 		})
 		return err

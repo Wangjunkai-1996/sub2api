@@ -39,6 +39,7 @@ type CandyCheck struct {
 	State      string `json:"state,omitempty"`
 	Previous   string `json:"previous,omitempty"`
 	Manual     bool   `json:"manual,omitempty"`
+	Diagnostic bool   `json:"diagnostic,omitempty"`
 	At         int64  `json:"at"`
 	Status     string `json:"status"`
 	Reason     string `json:"reason,omitempty"`
@@ -182,11 +183,11 @@ func (check *CandyCheck) readChat(body io.Reader) {
 	}
 }
 
-func candySkipReason(a *Account) string {
+func candySkipReason(a *Account, diagnostic bool) string {
 	switch {
 	case !a.IsActive():
 		return "inactive"
-	case !a.Schedulable:
+	case !a.Schedulable && !diagnostic:
 		return "paused"
 	case a.AutoPauseOnExpired && a.ExpiresAt != nil && !time.Now().Before(*a.ExpiresAt):
 		return "expired"
@@ -196,7 +197,7 @@ func candySkipReason(a *Account) string {
 		return "overload"
 	case a.TempUnschedulableUntil != nil && time.Now().Before(*a.TempUnschedulableUntil):
 		return "temporary"
-	case !a.IsSchedulable():
+	case a.SupportsAccountQuota() && a.IsQuotaExceeded():
 		return "quota"
 	}
 	return ""
@@ -208,8 +209,8 @@ func candyHistoryKey(id int64) string {
 
 func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account, manual bool) CandyCheck {
 	start := time.Now()
-	result := CandyCheck{At: start.Unix(), Status: "skipped"}
-	if result.Reason = candySkipReason(candidate); result.Reason != "" {
+	result := CandyCheck{At: start.Unix(), Status: "skipped", Diagnostic: manual && !candidate.Schedulable}
+	if result.Reason = candySkipReason(candidate, result.Diagnostic); result.Reason != "" {
 		return result
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
@@ -254,7 +255,10 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account,
 		result.Reason = "changed"
 		return result
 	}
-	if result.Reason = candySkipReason(account); result.Reason != "" {
+	// A pause seen at either read makes this check observation-only, even if
+	// scheduling resumes while the upstream request is in flight.
+	result.Diagnostic = result.Diagnostic || (manual && !account.Schedulable)
+	if result.Reason = candySkipReason(account, result.Diagnostic); result.Reason != "" {
 		return result
 	}
 	account, err = PreserveSelectedAccountEgress(account, slot.Account)
@@ -262,7 +266,14 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account,
 		result.Reason = "egress"
 		return result
 	}
-	if manual {
+	if result.Diagnostic {
+		// Read the recovery gate without claiming or completing a recovery probe.
+		statuses, err := concurrency.readOpenAI429Statuses(probeCtx, []int64{account.ID})
+		if err != nil || statuses[account.ID] != nil {
+			result.Reason = "recovery"
+			return result
+		}
+	} else if manual {
 		recoveryAttempt, _, err = concurrency.BeginOpenAI429Attempt(probeCtx, account.ID, "")
 		if err != nil || recoveryAttempt == nil {
 			result.Reason = "recovery"

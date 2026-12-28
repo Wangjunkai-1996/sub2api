@@ -67,7 +67,7 @@ func (h *AccountHandler) CandyAccount(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	if op := c.Param("operation"); op != "" {
-		if op != "manual" && op != "release" {
+		if op != "manual" && op != "diagnostic" && op != "release" {
 			response.BadRequest(c, "Invalid operation")
 			return
 		}

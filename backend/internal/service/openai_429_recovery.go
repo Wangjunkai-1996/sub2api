@@ -206,26 +206,31 @@ type OpenAI429Status struct {
 }
 
 func (s *ConcurrencyService) OpenAI429Statuses(ctx context.Context, accounts []Account) map[int64]*OpenAI429Status {
-	reader, ok := s.cache.(interface {
-		GetOpenAI429RecoveryBatch(context.Context, []int64) (map[int64]*OpenAI429Status, error)
-	})
-	if !ok {
-		return nil
-	}
 	ids := openAIObservationIDs(accounts)
 	if len(ids) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, openAI429CacheTimeout)
-	defer cancel()
-	statuses, err := reader.GetOpenAI429RecoveryBatch(ctx, ids)
+	statuses, err := s.readOpenAI429Statuses(ctx, ids)
 	if err != nil {
-		slog.Warn("openai_429_status_read_failed", "error", err)
+		if !errors.Is(err, ErrOpenAI429RecoveryUnavailable) {
+			slog.Warn("openai_429_status_read_failed", "error", err)
+		}
 		return nil
 	}
 	return statuses
 }
 
+func (s *ConcurrencyService) readOpenAI429Statuses(ctx context.Context, ids []int64) (map[int64]*OpenAI429Status, error) {
+	reader, ok := s.cache.(interface {
+		GetOpenAI429RecoveryBatch(context.Context, []int64) (map[int64]*OpenAI429Status, error)
+	})
+	if !ok {
+		return nil, ErrOpenAI429RecoveryUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, openAI429CacheTimeout)
+	defer cancel()
+	return reader.GetOpenAI429RecoveryBatch(ctx, ids)
+}
 func openAIObservationIDs(accounts []Account) []int64 {
 	var ids []int64
 	for i := range accounts {

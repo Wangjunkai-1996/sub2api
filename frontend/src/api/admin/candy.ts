@@ -2,6 +2,7 @@ import { apiClient } from '../client'
 import type { CandyCheck, CandyState, CandyStatus } from '@/types'
 
 export interface CandyDetail {
+  paused?: boolean
   state: CandyState
   valid: CandyCheck[]
   events: CandyCheck[]
@@ -41,7 +42,7 @@ export interface CandyStats {
 }
 
 export const candyAPI = {
-  async detail(id: number, operation?: 'manual' | 'release') {
+  async detail(id: number, operation?: 'manual' | 'diagnostic' | 'release') {
     const url = `/admin/accounts/${id}/candy`
     return (operation
       ? await apiClient.post<CandyDetail>(`${url}/${operation}`, undefined, { timeout: 70000 })

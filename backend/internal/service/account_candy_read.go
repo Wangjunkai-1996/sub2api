@@ -122,6 +122,7 @@ func (s *AccountTestService) CandyList(ctx context.Context, accounts []Account, 
 }
 
 type CandyDetail struct {
+	Paused  bool         `json:"paused"`
 	State   CandyState   `json:"state"`
 	Valid   []CandyCheck `json:"valid"`
 	Events  []CandyCheck `json:"events"`
@@ -141,6 +142,7 @@ func (s *AccountTestService) CandyDetail(ctx context.Context, id int64) (CandyDe
 	if err != nil {
 		return d, err
 	}
+	d.Paused = !a.Schedulable
 	d.State = states[id]
 	q := s.candyRedis.Pipeline()
 	valid := candySamples(ctx, q, id, "valid")

@@ -96,6 +96,24 @@ describe('AccountCandyHistory', () => {
     expect(w.text()).toContain('candy.isolate')
   })
 
+  it('shows paused diagnostics in the event log without requesting a regular retest', async () => {
+    const detail = { state, paused: true, valid: [], changes: [], events: [] }
+    vi.mocked(candyAPI.detail).mockResolvedValueOnce(detail).mockResolvedValueOnce({
+      ...detail, events: [{ ...checks[1], manual: true, diagnostic: true }]
+    })
+    const w = mount(CandyDetailDialog, { props: { id: 9, name: 'A' }, global })
+    await flushPromises()
+    expect(w.text()).toContain('candy.diagnosticHint')
+    expect(w.text()).not.toContain('candy.retest')
+    await w.findAll('button').find(b => b.text().endsWith('candy.diagnostic'))!.trigger('click')
+    await flushPromises()
+    expect(candyAPI.detail).toHaveBeenLastCalledWith(9, 'diagnostic')
+    expect(w.text()).toContain('candy.resultDegraded')
+    expect(w.get('pre').text()).toBe('29')
+    expect(w.text()).toContain('candy.valid (0)')
+    expect(w.emitted('changed')).toBeUndefined()
+  })
+
   it('escapes wrong answers, keeps skip reasons and requires confirmation for release', async () => {
     const detail = { state, valid: [checks[1], checks[3]], events: checks, changes: [checks[3]] }
     vi.mocked(candyAPI.detail).mockResolvedValue(detail)
