@@ -380,6 +380,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.GET("/candy/settings", h.Admin.Account.CandySettings)
 		accounts.PUT("/candy/settings", h.Admin.Account.UpdateCandySettings)
 		accounts.GET("/candy/stats", h.Admin.Account.CandyStats)
+		accounts.PUT("/candy/auto", h.Admin.Account.SetCandyAuto)
 		accounts.GET("/:id/candy", h.Admin.Account.CandyAccount)
 		accounts.POST("/:id/candy/:operation", h.Admin.Account.CandyAccount)
 		accounts.GET("/upstream-billing-rates", h.Admin.Account.GetUpstreamBillingRates)

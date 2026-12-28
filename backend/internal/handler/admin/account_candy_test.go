@@ -31,6 +31,23 @@ func (r candyAdminRepo) GetByID(_ context.Context, id int64) (*service.Account, 
 	}
 	return &r.a, nil
 }
+func (r candyAdminRepo) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
+	var out []*service.Account
+	for _, id := range ids {
+		if a, err := r.GetByID(ctx, id); err == nil {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (r candyAdminRepo) BulkUpdate(_ context.Context, ids []int64, u service.AccountBulkUpdate) (int64, error) {
+	for k, v := range u.Extra {
+		r.a.Extra[k] = v
+	}
+	return int64(len(ids)), nil
+}
+
 func (r candyAdminRepo) ListAllWithFilters(context.Context, string, string, string, string, int64, string) ([]service.Account, error) {
 	return []service.Account{r.a}, nil
 }
@@ -44,7 +61,7 @@ func TestCandyAdminEndpoints(t *testing.T) {
 	db := miniredis.RunT(t)
 	r := redis.NewClient(&redis.Options{Addr: db.Addr()})
 	t.Cleanup(func() { _ = r.Close() })
-	repo := candyAdminRepo{a: service.Account{ID: 4, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Credentials: map[string]any{"access_token": "secret-probe-token"}}}
+	repo := candyAdminRepo{a: service.Account{ID: 4, Extra: map[string]any{}, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Credentials: map[string]any{"access_token": "secret-probe-token"}}}
 	checks := service.ProvideAccountTestService(repo, nil, nil, nil, nil, nil, nil, nil, &service.OpenAIGatewayService{}, service.NewSettingService(newTestSettingRepo(), &config.Config{}), nil, r)
 	admin := newStubAdminService()
 	admin.accounts = []service.Account{repo.a}
@@ -53,6 +70,7 @@ func TestCandyAdminEndpoints(t *testing.T) {
 	router.GET("/accounts", h.List)
 	router.GET("/accounts/candy/settings", h.CandySettings)
 	router.PUT("/accounts/candy/settings", h.UpdateCandySettings)
+	router.PUT("/accounts/candy/auto", h.SetCandyAuto)
 	router.GET("/accounts/candy/stats", h.CandyStats)
 	router.GET("/accounts/:id/candy", h.CandyAccount)
 	router.POST("/accounts/:id/candy/:operation", h.CandyAccount)
@@ -102,4 +120,17 @@ func TestCandyAdminEndpoints(t *testing.T) {
 		require.JSONEq(t, "[12,44]", saved.Get("group_routing.normal").Raw)
 		require.JSONEq(t, "[]", saved.Get("group_routing.degraded").Raw)
 	}
+
+	for _, body = range []string{`{}`, `{"account_ids":[4]}`, `{"account_ids":[],"enabled":false}`, `{"account_ids":[-1],"enabled":true}`, `{"account_ids":[4,4],"enabled":false}`} {
+		request("PUT", "/candy/auto", 400)
+	}
+	body = `{"account_ids":[4,99],"enabled":false}`
+	result := request("PUT", "/candy/auto", 200)
+	require.JSONEq(t, "[4]", result.Get("updated_ids").Raw)
+	require.JSONEq(t, "[99]", result.Get("skipped_ids").Raw)
+	require.True(t, request("GET", "/4/candy", 200).Get("state.auto_stopped").Bool())
+	require.True(t, request("GET", "?lite=1&candy_status=stopped", 200).Get("items.0.candy_state.auto_stopped").Bool())
+	body = `{"account_ids":[4],"enabled":true}`
+	request("PUT", "/candy/auto", 200)
+	require.False(t, request("GET", "/4/candy", 200).Get("state.auto_stopped").Bool())
 }

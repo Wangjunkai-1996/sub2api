@@ -35,7 +35,7 @@ func candyKey(kind string, id int64) string {
 // Called by the scheduler outbox after the account commit. The periodic scan
 // repairs missed notifications. Never move a scheduled retry backwards.
 func ScheduleNewCandy(ctx context.Context, r *redis.Client, a *Account) {
-	if supportsOpenAITextProbe(a, candyModel) && time.Since(a.CreatedAt) < 3*time.Minute {
+	if supportsOpenAITextProbe(a, candyModel) && !a.getExtraBool(candyAutoStoppedKey) && time.Since(a.CreatedAt) < 3*time.Minute {
 		r.ZAddNX(ctx, candyDue, redis.Z{Score: float64(time.Now().Unix()), Member: a.ID})
 	}
 }
@@ -189,8 +189,12 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 		}
 		return ErrAccountNotFound
 	}
-	// A stale paused-account dialog must never start a stateful retest.
-	if op == "diagnostic" && a.Schedulable {
+	stopped := a.getExtraBool(candyAutoStoppedKey)
+	if op == "auto" && stopped {
+		return s.withCandyLease(ctx, id, token, func(q redis.Pipeliner) { parkCandy(ctx, q, id) })
+	}
+	// A stale dialog must never start a stateful retest.
+	if op == "diagnostic" && !candyDiagnosticOnly(a) {
 		return errCandyBusy
 	}
 	st, err := s.candyState(ctx, id)
@@ -212,6 +216,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 			return infraerrors.Conflict("CANDY_NOT_PROTECTED", "Account is not degraded")
 		}
 		c.Status = "released"
+		st.AutoStopped = stopped
 	case op == "auto" && st.Since == 0 && st.Status != "suspect" && st.LastResult != "degraded" && st.LastAt > 0 && !last.IsZero() && now.Sub(last) >= time.Duration(p.IdleMinutes)*time.Minute:
 		c.Reason = "idle"
 	case s.openaiGatewayService == nil || s.openaiGatewayService.concurrencyService == nil:
@@ -222,6 +227,11 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 	c.Manual = op != "auto"
 	persist, stop := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
 	defer stop()
+	// The account was edited between the initial lookup and the preflight
+	// read. Do not record a skipped check or apply routing in this case.
+	if c.Reason == "stopped" {
+		return s.withCandyLease(persist, id, token, func(q redis.Pipeliner) { parkCandy(persist, q, id) })
+	}
 	if c.Diagnostic {
 		event, err := json.Marshal(c)
 		if err != nil {
@@ -295,6 +305,9 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 		if c.Previous != "" {
 			appendCandySample(ctx, q, id, c.At, "changes", event, 200)
 		}
+		if before.AutoStopped {
+			parkCandy(ctx, q, id)
+		}
 		if st.Since != before.Since {
 			q.Set(ctx, candyDirty, 1, candyLifetime)
 		}
@@ -359,11 +372,30 @@ func (s *AccountTestService) syncCandy(ctx context.Context, now time.Time, p Can
 	if err != nil {
 		return err
 	}
+	// Compare the durable flag with the queue to repair interrupted writes
+	// or activity from old workers. Re-read mismatches under the probe lock.
+	score := strconv.FormatInt(candyParked, 10)
+	parked, err := s.candyRedis.ZRangeByScore(ctx, candyDue, &redis.ZRangeBy{Min: score, Max: score}).Result()
+	if err != nil {
+		return err
+	}
+	paused := make(map[string]bool, len(parked))
+	for _, id := range parked {
+		paused[id] = true
+	}
+	var repair []int64
 	q := s.candyRedis.Pipeline()
 	for i := range accounts {
 		a := &accounts[i]
 		st, ok := states[a.ID]
 		if !ok {
+			continue
+		}
+		if st.AutoStopped != paused[strconv.FormatInt(a.ID, 10)] {
+			repair = append(repair, a.ID)
+			continue
+		}
+		if st.AutoStopped {
 			continue
 		}
 		if st.Idle && (a.LastUsedAt == nil || now.Sub(*a.LastUsedAt) >= time.Duration(p.IdleMinutes)*time.Minute) {
@@ -380,6 +412,13 @@ func (s *AccountTestService) syncCandy(ctx context.Context, now time.Time, p Can
 	}
 	if _, err = q.Exec(ctx); err != nil {
 		return err
+	}
+	for len(repair) > 0 {
+		n := min(len(repair), 500)
+		if _, err = s.updateCandyAuto(ctx, repair[:n], nil); err != nil {
+			return err
+		}
+		repair = repair[n:]
 	}
 	return s.publishCandyPolicy(ctx, accounts, states, p, now)
 }

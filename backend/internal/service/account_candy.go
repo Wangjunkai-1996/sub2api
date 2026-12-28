@@ -183,8 +183,14 @@ func (check *CandyCheck) readChat(body io.Reader) {
 	}
 }
 
+func candyDiagnosticOnly(a *Account) bool {
+	return !a.Schedulable || a.getExtraBool(candyAutoStoppedKey)
+}
+
 func candySkipReason(a *Account, diagnostic bool) string {
 	switch {
+	case !diagnostic && a.getExtraBool(candyAutoStoppedKey):
+		return "stopped"
 	case !a.IsActive():
 		return "inactive"
 	case !a.Schedulable && !diagnostic:
@@ -209,7 +215,7 @@ func candyHistoryKey(id int64) string {
 
 func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account, manual bool) CandyCheck {
 	start := time.Now()
-	result := CandyCheck{At: start.Unix(), Status: "skipped", Diagnostic: manual && !candidate.Schedulable}
+	result := CandyCheck{At: start.Unix(), Status: "skipped", Diagnostic: manual && candyDiagnosticOnly(candidate)}
 	if result.Reason = candySkipReason(candidate, result.Diagnostic); result.Reason != "" {
 		return result
 	}
@@ -257,7 +263,7 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account,
 	}
 	// A pause seen at either read makes this check observation-only, even if
 	// scheduling resumes while the upstream request is in flight.
-	result.Diagnostic = result.Diagnostic || (manual && !account.Schedulable)
+	result.Diagnostic = result.Diagnostic || (manual && candyDiagnosticOnly(account))
 	if result.Reason = candySkipReason(account, result.Diagnostic); result.Reason != "" {
 		return result
 	}

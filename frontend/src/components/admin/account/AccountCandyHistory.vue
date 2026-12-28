@@ -1,6 +1,6 @@
 <template>
   <button type="button" class="mt-1 block w-[218px] rounded text-left text-xs tabular-nums text-gray-600 hover:bg-gray-100 focus-visible:outline-primary-500 dark:text-dark-300 dark:hover:bg-dark-700"
-    :aria-label="[name, t('admin.accounts.candy.title'), status, rate].join(' · ')" @click.stop="$emit('open')">
+    :aria-label="[name, t('admin.accounts.candy.title'), status, rate, timing].join(' · ')" @click.stop="$emit('open')">
     <span class="flex items-center justify-between gap-1">
       <span>{{ t('admin.accounts.candy.short') }}</span>
       <span class="font-medium" :class="color" :title="t('admin.accounts.candy.accountStatus')">{{ status }}</span>
@@ -56,6 +56,7 @@ const streak = computed(() => {
 const elapsed = (at?: number) => at ? t('admin.accounts.candy.minutes', { n: Math.max(0, Math.floor((now.value - at) / 60)) }) : '—'
 const timing = computed(() => {
   const s = props.state
+  if (s?.auto_stopped) return t('admin.accounts.candy.stopped')
   if (s?.next_at && (s.status !== 'normal' || s.failures)) {
     const n = Math.ceil(s.next_at - now.value)
     if (n >= 120) return t('admin.accounts.candy.retryMinutes', { n: Math.ceil(n / 60) })

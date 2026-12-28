@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 
+import { candyAPI } from '@/api/admin/candy'
+import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountsView from '../AccountsView.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import * as accountApi from '@/api/admin/accounts'
@@ -121,7 +123,6 @@ function mountView(stubActionMenu = true, realUsageCell = false) {
         DataTable: DataTableStub,
         AccountTableActions: { template: `<div><button data-test="manual-refresh" @click="$emit('refresh')">refresh</button><button data-test="open-create" @click="$emit('create')">create</button><slot name="after" /></div>` },
         AccountTableFilters: true,
-        AccountBulkActionsBar: true,
         Pagination: true,
         ConfirmDialog: true,
         AccountActionMenu: stubActionMenu,
@@ -502,6 +503,57 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
     await expect(pending).resolves.toEqual({ usage: null, error: null })
     expect(getBatchUsage).toHaveBeenCalledTimes(2)
+  })
+
+  it('confirms a bulk candy stop, keeps busy accounts selected and supports resuming', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
+    const setAuto = vi.spyOn(candyAPI, 'setAuto')
+      .mockResolvedValueOnce({ updated_ids: [42], skipped_ids: [44], busy_ids: [43] })
+      .mockResolvedValueOnce({ updated_ids: [43], skipped_ids: [], busy_ids: [] })
+    const items = [42, 43, 44].map(id => ({ ...listRow, id }))
+    listAccounts.mockResolvedValue({ items, total: 3, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    const bar = wrapper.getComponent(AccountBulkActionsBar)
+    bar.vm.$emit('select-page')
+    await flushPromises()
+    await bar.findAll('button').find(b => b.text().endsWith('candy.stopAuto'))!.trigger('click')
+    expect(confirm).toHaveBeenCalled()
+    expect(setAuto).not.toHaveBeenCalled()
+    await bar.findAll('button').find(b => b.text().endsWith('candy.stopAuto'))!.trigger('click')
+    await flushPromises()
+    expect(setAuto).toHaveBeenCalledWith([42, 43, 44], false)
+    expect(bar.props('selectedIds')).toEqual([43])
+    await bar.findAll('button').find(b => b.text().endsWith('candy.resumeAuto'))!.trigger('click')
+    await flushPromises()
+    expect(setAuto).toHaveBeenLastCalledWith([43], true)
+    expect(bar.props('selectedIds')).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('retains unconfirmed selections after a later candy batch fails across pages', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const ids = Array.from({ length: 1001 }, (_, i) => i + 1)
+    const setAuto = vi.spyOn(candyAPI, 'setAuto')
+      .mockResolvedValueOnce({ updated_ids: ids.slice(0, 500), busy_ids: [], skipped_ids: [] })
+      .mockRejectedValueOnce(new Error('offline'))
+    listAccounts.mockImplementation(async (page, size) => ({
+      items: size === 1000 ? ids.slice((page - 1) * size, page * size).map(id => ({ id })) : [listRow],
+      total: ids.length, pages: Math.ceil(ids.length / size), page, page_size: size
+    }))
+    const wrapper = mountView()
+    await flushPromises()
+    const bar = wrapper.getComponent(AccountBulkActionsBar)
+    bar.vm.$emit('select-all-results')
+    await flushPromises()
+    expect(bar.props('selectedIds')).toEqual(ids)
+    bar.vm.$emit('toggle-candy', false)
+    await flushPromises()
+    expect(setAuto).toHaveBeenCalledTimes(2)
+    expect(setAuto).toHaveBeenLastCalledWith(ids.slice(500, 1000), false)
+    expect(bar.props('selectedIds')).toEqual(ids.slice(500))
+    expect(showError).toHaveBeenCalledWith('admin.accounts.candy.updateFailed')
+    wrapper.unmount()
   })
 
   it('refreshes the latest candy check when only the 60-sample window changes', async () => {

@@ -192,6 +192,8 @@
           @clear="clearSelection"
           @select-page="selectPage"
           @select-all-results="handleSelectAllResults"
+          :candy-busy="candyBusy"
+          @toggle-candy="handleBulkCandy"
           @toggle-schedulable="handleBulkToggleSchedulable"
         />
         <div ref="accountTableRef" class="flex min-h-0 flex-1 flex-col overflow-hidden" :aria-busy="loading" :inert="loading && accounts.length > 0">
@@ -583,6 +585,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
+import { candyAPI } from '@/api/admin/candy'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
@@ -2330,6 +2333,38 @@ const normalizeBulkSchedulableResult = (
     hasCounts: hasExplicitCounts
   }
 }
+const candyBusy = ref(false)
+const handleBulkCandy = async (enabled: boolean) => {
+  const ids = [...selIds.value]
+  if (candyBusy.value || !ids.length) return
+  const key = 'admin.accounts.candy.'
+  if (!confirm(t(key + (enabled ? 'confirmResume' : 'confirmStop'), { count: ids.length }))) return
+
+  candyBusy.value = true
+  let updated = 0
+  let busy = 0
+  let skipped = 0
+  try {
+    for (let start = 0; start < ids.length; start += 500) {
+      const result = await candyAPI.setAuto(ids.slice(start, start + 500), enabled)
+      updated += result.updated_ids.length
+      busy += result.busy_ids.length
+      skipped += result.skipped_ids.length
+      removeSelectedAccounts([...result.updated_ids, ...result.skipped_ids])
+    }
+    if (busy || skipped) {
+      appStore.showInfo(t(key + 'partial', { updated, busy, skipped }))
+    } else {
+      appStore.showSuccess(t(key + (enabled ? 'resumed' : 'stoppedCount'), { count: updated }))
+    }
+  } catch {
+    appStore.showError(t(key + 'updateFailed', { updated }))
+  } finally {
+    candyBusy.value = false
+    await load({ refreshTodayStats: false })
+  }
+}
+
 const handleBulkToggleSchedulable = async (schedulable: boolean) => {
   const accountIds = [...selIds.value]
   try {

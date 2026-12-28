@@ -29,7 +29,7 @@ const props = defineProps<{ searchQuery: string; filters: Record<string, any>; g
 const emit = defineEmits(['update:searchQuery', 'update:filters', 'change']); const { t } = useI18n()
 const candyOptions = computed(() => [
   { value: '', label: t('admin.accounts.candy.all') },
-  ...['normal', 'suspect', 'degraded', 'recovering', 'error', 'unknown', 'isolate', 'demote'].map(value => ({
+  ...['normal', 'suspect', 'degraded', 'recovering', 'error', 'unknown', 'isolate', 'demote', 'stopped'].map(value => ({
     value, label: t('admin.accounts.candy.' + value)
   }))
 ])

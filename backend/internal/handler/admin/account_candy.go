@@ -59,6 +59,23 @@ func (h *AccountHandler) CandyStats(c *gin.Context) {
 	response.Success(c, stats)
 }
 
+func (h *AccountHandler) SetCandyAuto(c *gin.Context) {
+	var input struct {
+		IDs     []int64 `json:"account_ids" binding:"required,min=1,max=500,dive,gt=0"`
+		Enabled *bool   `json:"enabled" binding:"required"`
+	}
+	if c.ShouldBindJSON(&input) != nil {
+		response.BadRequest(c, "Invalid candy detection settings")
+		return
+	}
+	result, err := h.accountTestService.SetCandyAuto(c.Request.Context(), input.IDs, *input.Enabled)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
 func (h *AccountHandler) CandyAccount(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {

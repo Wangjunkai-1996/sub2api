@@ -16,12 +16,12 @@ func (s *AccountTestService) readCandyStates(ctx context.Context, accounts []Acc
 	}
 	states := map[int64]CandyState{}
 	var keys []string
-	var ids []int64
+	var eligible []*Account
 	for i := range accounts {
 		a := &accounts[i]
 		if supportsOpenAITextProbe(a, candyModel) {
 			keys = append(keys, candyKey("state", a.ID))
-			ids = append(ids, a.ID)
+			eligible = append(eligible, a)
 		}
 	}
 	if len(keys) == 0 {
@@ -40,7 +40,9 @@ func (s *AccountTestService) readCandyStates(ctx context.Context, accounts []Acc
 			}
 		}
 		st.expire(now)
-		states[ids[i]] = st
+		a := eligible[i]
+		st.AutoStopped = a.getExtraBool(candyAutoStoppedKey)
+		states[a.ID] = st
 	}
 	return states, nil
 }
@@ -57,7 +59,7 @@ func (s *AccountTestService) candySummaries(ctx context.Context, accounts []Acco
 	for id, st := range states {
 		st.Streak = nil
 		st.RecoveryTarget = p.Recovery
-		if !p.Enabled {
+		if !p.Enabled || st.AutoStopped {
 			st.NextAt = 0
 		}
 		states[id] = st
@@ -172,7 +174,7 @@ func (s *AccountTestService) CandyFilter(ctx context.Context, status, exit, mode
 		return ctx, nil
 	}
 	switch status {
-	case "", "unknown", "normal", "suspect", "degraded", "recovering", "error", "isolate", "demote":
+	case "", "unknown", "normal", "suspect", "degraded", "recovering", "error", "isolate", "demote", "stopped":
 	default:
 		return ctx, infraerrors.BadRequest("INVALID_CANDY_FILTER", "Invalid candy status")
 	}
@@ -202,7 +204,7 @@ func (s *AccountTestService) CandyFilter(ctx context.Context, status, exit, mode
 				continue
 			}
 		}
-		if status == "" || status == st.displayStatus() || status == st.Protection {
+		if status == "" || status == st.displayStatus() || status == st.Protection || (status == "stopped" && st.AutoStopped) {
 			ids = append(ids, id)
 		}
 	}

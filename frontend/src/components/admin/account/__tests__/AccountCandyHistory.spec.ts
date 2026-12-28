@@ -96,6 +96,21 @@ describe('AccountCandyHistory', () => {
     expect(w.text()).toContain('candy.isolate')
   })
 
+  it('keeps protection visible and offers only a diagnostic after automatic checks stop', async () => {
+    const stopped = { ...state, auto_stopped: true, next_at: 3600 }
+    const list = mount(AccountCandyHistory, { props: { checks, state: stopped, name: 'A', now: 1800000 } })
+    expect(list.text()).toContain('candy.stopped')
+    expect(list.text()).not.toContain('candy.retryMinutes')
+    expect(list.text()).toContain('candy.isolate')
+    vi.mocked(candyAPI.detail).mockResolvedValue({ state: stopped, paused: false, valid: [], changes: [], events: [] })
+    const w = mount(CandyDetailDialog, { props: { id: 9, name: 'A' }, global })
+    await flushPromises()
+    expect(w.text()).toContain('candy.stoppedHint')
+    expect(w.text()).not.toContain('candy.retest')
+    await w.findAll('button').find(b => b.text().endsWith('candy.diagnostic'))!.trigger('click')
+    expect(candyAPI.detail).toHaveBeenLastCalledWith(9, 'diagnostic')
+  })
+
   it('shows paused diagnostics in the event log without requesting a regular retest', async () => {
     const detail = { state, paused: true, valid: [], changes: [], events: [] }
     vi.mocked(candyAPI.detail).mockResolvedValueOnce(detail).mockResolvedValueOnce({

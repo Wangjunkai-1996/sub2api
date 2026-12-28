@@ -41,7 +41,18 @@ export interface CandyStats {
   hours: (Counts & { at: number })[]
 }
 
+export interface CandyAutoResult {
+  updated_ids: number[]
+  busy_ids: number[]
+  skipped_ids: number[]
+}
+
 export const candyAPI = {
+  async setAuto(accountIds: number[], enabled: boolean) {
+    return (await apiClient.put<CandyAutoResult>('/admin/accounts/candy/auto', {
+      account_ids: accountIds, enabled
+    })).data
+  },
   async detail(id: number, operation?: 'manual' | 'diagnostic' | 'release') {
     const url = `/admin/accounts/${id}/candy`
     return (operation

@@ -12,7 +12,8 @@
           <dd class="break-words font-medium">{{ value }}</dd>
         </div>
       </dl>
-      <p v-if="data.paused" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'diagnosticHint') }}</p>
+      <p v-if="state.auto_stopped" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'stoppedHint') }}</p>
+      <p v-else-if="data.paused" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'diagnosticHint') }}</p>
       <p v-if="state.failures >= 3" role="status" class="text-amber-700 dark:text-amber-300">{{ t(k + 'errors', { n: state.failures }) }}</p>
       <div class="flex flex-wrap gap-3 border-b border-gray-200 dark:border-dark-600">
         <button v-for="item in tabs" :key="item" type="button" :aria-pressed="tab === item" class="border-b-2 py-2"
@@ -40,8 +41,8 @@
     <template #footer>
       <div class="flex flex-wrap justify-end gap-2">
         <button v-if="state?.protection" type="button" class="btn btn-secondary" :disabled="busy" @click="release">{{ t(k + 'release') }}</button>
-        <button type="button" class="btn btn-primary" :disabled="busy || !data" @click="load(data?.paused ? 'diagnostic' : 'manual')">
-          {{ t(k + (data?.paused ? 'diagnostic' : 'retest')) }}
+        <button type="button" class="btn btn-primary" :disabled="busy || !data" @click="load(onlyCheck ? 'diagnostic' : 'manual')">
+          {{ t(k + (onlyCheck ? 'diagnostic' : 'retest')) }}
         </button>
       </div>
     </template>
@@ -65,6 +66,7 @@ const data = ref<CandyDetail>()
 const busy = ref(false)
 const error = ref('')
 const state = computed(() => data.value?.state)
+const onlyCheck = computed(() => data.value?.paused || state.value?.auto_stopped)
 const rows = computed(() => data.value?.[tab.value].map(c => ({ c, result: candyResult(c) })).reverse() ?? [])
 const date = (at?: number) => at ? new Date(at * 1000).toLocaleString(undefined, {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
@@ -81,7 +83,7 @@ const metrics = computed(() => {
   return [
     ['accountStatus', t(k + s.status)], ['rate', n ? (100 * passed / n).toFixed(1) + '% (' + passed + '/' + n + ')' : '—'],
     ['average', timed ? Math.round(ms / timed) + ' ms' : '—'],
-    ['model', s.model || '—'], ['exit', exit(s) || '—'], ['nextAt', date(s.next_at)],
+    ['model', s.model || '—'], ['exit', exit(s) || '—'], ['nextAt', s.auto_stopped ? t(k + 'stopped') : date(s.next_at)],
     ['protection', s.protection ? t(k + s.protection) : '—'],
     ['duration', s.protected_at ? t(k + 'minutes', { n: Math.max(0, Math.floor((Date.now() / 1000 - s.protected_at) / 60)) }) : '—'],
     ['wrongCount', String(s.wrong)]

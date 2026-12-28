@@ -96,6 +96,7 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 // State tracks reasoning independently of transport errors. Skips don't extend
 // evidence lifetimes or change the consecutive-answer window.
 type CandyState struct {
+	AutoStopped    bool    `json:"auto_stopped,omitempty"`
 	LastResult     string  `json:"last_result,omitempty"`
 	Status         string  `json:"status"`
 	Passed         int     `json:"passed"`
