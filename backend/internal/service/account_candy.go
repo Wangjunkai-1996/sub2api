@@ -25,13 +25,18 @@ const candyPrompt = `在一个黑色的袋子里放有三种口味的糖果，�
 五角星形 | 7 | 6 | 4
 不许联网，自己计算。只回答最少取出的糖果总数，使用一个整数，不要解释。`
 
-// Match a whole number even next to words or units, never part of 121, -21 or 21.5.
-var candyNumber = regexp.MustCompile(`[-−]?[0-9]+(?:\.[0-9]+)?`)
+// Accept the requested integer and common unambiguous unit/answer wrappers.
+// A negation or a competing number is not evidence of recovery.
+var candyCorrectAnswer = regexp.MustCompile(`^(?:答案(?:是|为|[：:])?\s*)?21(?:\s*(?:个|颗)(?:糖果)?)?[。.!！]?$`)
 var candyNumericAnswer = regexp.MustCompile(`^[+−-]?[0-9]+(?:\.[0-9]+)?$`)
 var candyInteger = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
 // CandyCheck contains only the final assistant answer, never upstream diagnostics.
 type CandyCheck struct {
+	newReview  bool
+	retryAt    int64
+	retryAfter time.Duration
+	quotaReset bool
 	Preview    string `json:"preview,omitempty"`
 	DurationMS int64  `json:"duration_ms,omitempty"`
 	Exit       string `json:"exit,omitempty"`
@@ -135,11 +140,9 @@ func (check *CandyCheck) grade(text string) {
 	}
 	check.Answer = text
 	check.Status = "format"
-	for _, number := range candyNumber.FindAllString(trimmed, -1) {
-		if number == "21" {
-			check.Status = "passed"
-			return
-		}
+	if candyCorrectAnswer.MatchString(trimmed) {
+		check.Status = "passed"
+		return
 	}
 	if candyInteger.MatchString(trimmed) && strings.TrimLeft(strings.TrimPrefix(trimmed, "+"), "0") != "21" {
 		check.Status = "calculation"
@@ -221,16 +224,9 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account,
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
-	// Use the normal concurrency and egress limits. Manual checks may claim the
-	// one shared recovery probe after cooldown, so an explicit check can clear a
-	// stale "waiting for probe" state without allowing parallel probes.
 	gateway := s.openaiGatewayService
 	concurrency := gateway.concurrencyService
 	var recoveryAttempt *OpenAI429Attempt
-	if !manual && concurrency.OpenAI429Statuses(probeCtx, []Account{*candidate})[candidate.ID] != nil {
-		result.Reason = "recovery"
-		return result
-	}
 	// A background probe has no user session to select a pool route.
 	// Pin it to the primary binding instead of rotating to a spare exit.
 	var bindingID string
@@ -279,13 +275,20 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account,
 			result.Reason = "recovery"
 			return result
 		}
-	} else if manual {
-		recoveryAttempt, _, err = concurrency.BeginOpenAI429Attempt(probeCtx, account.ID, "")
+	} else if account.IsOpenAIOAuthLike() && !account.IsShadow() {
+		// The lease is authoritative for cooldown, early probes, active
+		// probes and ramp pacing. A status snapshot cannot grant admission.
+		var delay time.Duration
+		recoveryAttempt, delay, err = concurrency.BeginOpenAI429Attempt(probeCtx, account.ID, "")
 		if err != nil || recoveryAttempt == nil {
 			result.Reason = "recovery"
+			if delay > 0 {
+				result.retryAt = time.Now().Add(delay).Unix() + 1
+			}
 			return result
 		}
 		defer recoveryAttempt.Release()
+		probeCtx = recoveryAttempt.Context()
 	}
 	if recoveryAttempt != nil {
 		account.OpenAI429Attempt = recoveryAttempt
@@ -306,11 +309,18 @@ func (s *AccountTestService) checkCandy(ctx context.Context, candidate *Account,
 	if err := s.runOpenAIAccountTest(c, account, candyModel, candyPrompt, AccountTestModeDefault, &result); err != nil {
 		result.Reason = "request"
 	}
-	if recoveryAttempt != nil && recoveryAttempt.Probe() {
-		if result.valid() {
-			_, _ = recoveryAttempt.Accepted(probeCtx)
-		} else if result.HTTPStatus == http.StatusTooManyRequests {
-			_, _ = recoveryAttempt.RateLimited(probeCtx, 0)
+	if recoveryAttempt != nil {
+		switch {
+		case recoveryAttempt.Probe() && result.valid():
+			if applied, err := recoveryAttempt.Accepted(probeCtx); err != nil || !applied {
+				result.Status, result.Reason, result.Answer = "failed", "recovery", ""
+			}
+		case result.HTTPStatus == http.StatusTooManyRequests && !result.quotaReset:
+			if applied, err := recoveryAttempt.RateLimited(probeCtx, result.retryAfter); err == nil && applied {
+				// Let the next shared admission return the authoritative delay,
+				// including any early probe permitted by the existing limiter.
+				result.retryAt = time.Now().Unix() + 1
+			}
 		}
 	}
 	if result.Status != "failed" {
@@ -335,4 +345,27 @@ func candyExit(a *Account) (string, string) {
 		return fmt.Sprintf("proxy:%d", *a.ProxyID), a.Proxy.Name
 	}
 	return "direct", ""
+}
+
+// Extract timing only. Never persist upstream headers or error bodies in
+// candy history or turn a diagnostic check into an account mutation.
+func (c *CandyCheck) httpFailure(resp *http.Response) {
+	c.Reason = "http"
+	c.HTTPStatus = resp.StatusCode
+	if c.HTTPStatus != http.StatusTooManyRequests || c.Diagnostic {
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	kind, reset := classifyOpenAIOAuth429(resp.Header, body)
+	now := time.Now()
+	c.quotaReset = kind != openAIOAuth429Transient
+	if hint := parseRetryAfterResetTime(resp.Header, now); hint != nil && hint.After(now) {
+		c.retryAfter = hint.Sub(now)
+		if reset == nil || hint.After(*reset) {
+			reset = hint
+		}
+	}
+	if reset != nil && reset.After(now) {
+		c.retryAt = reset.Unix() + 1
+	}
 }

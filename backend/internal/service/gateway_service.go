@@ -680,11 +680,12 @@ type AccountWaitPlan struct {
 }
 
 type AccountSelectionResult struct {
-	Account     *Account
-	Egress      *ResolvedAccountEgress
-	Acquired    bool
-	ReleaseFunc func()
-	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+	candyReviewRequired bool
+	Account             *Account
+	Egress              *ResolvedAccountEgress
+	Acquired            bool
+	ReleaseFunc         func()
+	WaitPlan            *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
 	// stickyInitialAccountID 记录选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。

@@ -53,6 +53,9 @@ func (r CandyGroupRouting) targets(c CandyCheck) []int64 {
 	}
 	switch c.answerResult() {
 	case "normal":
+		if c.State != "normal" {
+			return nil
+		}
 		return r.Normal
 	case "degraded":
 		return r.Degraded

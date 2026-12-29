@@ -266,10 +266,13 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 		if retryAt := parseRetryAfterResetTime(headers, now); retryAt != nil && retryAt.After(now) {
 			retryAfter = retryAt.Sub(now)
 		}
-		if _, err := attempt.RateLimited(ctx, retryAfter); err != nil {
+		if applied, err := attempt.RateLimited(ctx, retryAfter); err != nil {
 			// This brief guard survives empty persisted scheduler snapshots.
 			s.BlockAccountScheduling(account, now.Add(5*time.Second), "openai_429_recovery_unavailable")
 			slog.Warn("openai_429_recovery_record_failed", "account_id", account.ID, "error", err)
+		} else if applied {
+			// Actual retry eligibility remains owned by the shared 429 lease.
+			s.scheduleCandyReview(account, now.Add(time.Second), false)
 		}
 		return
 	}
@@ -302,8 +305,11 @@ func (s *OpenAIGatewayService) BlockAccountScheduling(account *Account, until ti
 	}
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
 	mu.Lock()
-	defer mu.Unlock()
 	_, _ = s.blockAccountSchedulingLocked(account, until, reason)
+	mu.Unlock()
+	if reason == "429" || reason == "429_fallback" {
+		s.scheduleCandyReview(account, until, reason == "429")
+	}
 }
 
 func (s *OpenAIGatewayService) openAIAccountRuntimeBlockLock(accountID int64) *sync.Mutex {
@@ -408,10 +414,11 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	}
 	mu := s.openAIAccountRuntimeBlockLock(accountID)
 	mu.Lock()
-	defer mu.Unlock()
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiLocalCooldownRuntimeUntil.Delete(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
+	mu.Unlock()
+	s.wakeCandyAfterReset(accountID)
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) bool {
