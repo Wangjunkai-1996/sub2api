@@ -763,12 +763,15 @@ func TestValidateOpenAIFirstOutputTimeoutMaxSwitches(t *testing.T) {
 
 func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	resetViperWithJWTSecret(t)
+	t.Setenv("KKAI_WS_ROUTE_MODE", "")
+	t.Setenv("GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED", "")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
 
+	require.True(t, cfg.Gateway.OpenAIWS.NativeReconnectEnabled)
 	if !cfg.Gateway.OpenAIWS.Enabled {
 		t.Fatalf("Gateway.OpenAIWS.Enabled = false, want true")
 	}
@@ -877,6 +880,57 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	}
 	if cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey != 64 {
 		t.Fatalf("Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = %d, want 64", cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey)
+	}
+}
+
+func TestLoadOpenAIWSNativeReconnectOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name, fileValue, envValue string
+		want                      bool
+	}{
+		{"disabled by config", "false", "", false},
+		{"disabled by env", "true", "false", false},
+		{"enabled by env", "false", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("KKAI_WS_ROUTE_MODE", "")
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			yaml := "gateway:\n  openai_ws:\n    native_reconnect_enabled: " + tc.fileValue + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(yaml), 0600))
+			t.Setenv("CONFIG_FILE", path)
+			t.Setenv("GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED", tc.envValue)
+
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.OpenAIWS.NativeReconnectEnabled)
+		})
+	}
+}
+
+func TestLoadOpenAIWSHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		mode, override string
+		enabled        bool
+	}{
+		{"compat", "true", false},
+		{"native", "", true},
+		{"native", "false", false},
+		{"unknown", "", false},
+	} {
+		t.Run(tc.mode+tc.override, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("KKAI_WS_ROUTE_MODE", tc.mode)
+			t.Setenv("GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED", tc.override)
+			cfg, err := LoadForBootstrap()
+			if tc.mode == "unknown" {
+				require.ErrorContains(t, err, "KKAI_WS_ROUTE_MODE")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, cfg.Gateway.OpenAIWS.NativeRouteManaged)
+			require.Equal(t, tc.enabled, cfg.Gateway.OpenAIWS.NativeReconnectEnabled)
+		})
 	}
 }
 

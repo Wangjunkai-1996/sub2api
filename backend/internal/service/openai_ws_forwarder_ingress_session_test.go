@@ -3611,7 +3611,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_StoreDisabledPre
 	require.Empty(t, secondWrites, "不能把会触发 No tool call found 的重放请求发到新上游")
 }
 
-func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_WriteFailBeforeDownstreamRetriesOnce(t *testing.T) {
+func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClosedBeforeWriteRetriesOnce(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	cfg := &config.Config{}
@@ -3759,7 +3759,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_WriteFailBeforeD
 	case <-time.After(5 * time.Second):
 		t.Fatal("等待 ingress websocket 结束超时")
 	}
-	require.Equal(t, 2, dialer.DialCount(), "第二轮 turn 上游写失败且未写下游时应自动重试并换连")
+	require.Equal(t, 2, dialer.DialCount(), "第二轮在写入前已明确连接关闭，应换连重试")
 	hooksMu.Lock()
 	beforeTurn1 := beforeTurnCalls[1]
 	beforeTurn2 := beforeTurnCalls[2]
@@ -4421,7 +4421,7 @@ func (c *openAIWSWriteFailAfterFirstTurnConn) WriteJSON(context.Context, any) er
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.failOnWrite {
-		return errors.New("write failed on stale conn")
+		return errOpenAIWSConnClosed
 	}
 	return nil
 }

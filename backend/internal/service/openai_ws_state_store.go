@@ -58,12 +58,14 @@ type openAIWSEgressBinding struct {
 }
 
 type openAIWSTurnStateBinding struct {
+	revision  string
 	accountID int64
 	turnState string
 	expiresAt time.Time
 }
 
 type openAIWSSessionConnBinding struct {
+	revision  string
 	connID    string
 	expiresAt time.Time
 }
@@ -124,7 +126,8 @@ type openAIHTTPResponseInvalidStateStore interface {
 }
 
 type defaultOpenAIWSStateStore struct {
-	cache GatewayCache
+	cache  GatewayCache
+	routes OpenAIWSSessionRouteCache
 
 	responseToAccountMu  sync.RWMutex
 	responseToAccount    map[string]openAIWSAccountBinding
@@ -996,6 +999,9 @@ func (s *defaultOpenAIWSStateStore) BindSessionEgress(
 		return nil
 	}
 	ttl = normalizeOpenAIWSTTL(ttl)
+	if s.routes != nil {
+		return s.updateSharedSessionRoute(context.WithoutCancel(ctx), groupID, sessionHash, bindingID, 0, ttl)
+	}
 	s.maybeCleanup()
 	s.sessionToEgressMu.Lock()
 	ensureBindingCapacity(s.sessionToEgress, key, openAIWSStateStoreMaxEntriesPerMap)
@@ -1021,6 +1027,12 @@ func (s *defaultOpenAIWSStateStore) GetSessionEgress(ctx context.Context, groupI
 	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
 	if key == "" {
 		return "", false
+	}
+	if s.routes != nil {
+		cacheCtx, cancel := withOpenAIWSStateStoreRedisTimeout(ctx)
+		defer cancel()
+		route, err := s.routes.ReadOpenAIWSSessionRoute(cacheCtx, groupID, openAIWSRouteKeys(sessionHash))
+		return route.bindingID(), err == nil && route.bindingID() != ""
 	}
 	s.maybeCleanup()
 	now := time.Now()
@@ -1069,6 +1081,9 @@ func (s *defaultOpenAIWSStateStore) clearSessionRoutingForAccount(ctx context.Co
 	if s.cache == nil {
 		return nil
 	}
+	if s.routes != nil {
+		return s.updateSharedSessionRoute(ctx, groupID, sessionHash, "", accountID, time.Minute)
+	}
 	cache, ok := s.cache.(GatewaySessionBindingCompareDeleter)
 	if !ok {
 		return errors.New("conditional session egress cleanup is unavailable")
@@ -1089,6 +1104,9 @@ func (s *defaultOpenAIWSStateStore) DeleteSessionEgress(ctx context.Context, gro
 	s.sessionToEgressMu.Unlock()
 	if s.cache == nil {
 		return nil
+	}
+	if s.routes != nil {
+		return s.updateSharedSessionRoute(ctx, groupID, sessionHash, "", 0, time.Minute)
 	}
 	cacheCtx, cancel := withOpenAIWSStateStoreRedisTimeout(ctx)
 	defer cancel()

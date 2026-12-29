@@ -1444,6 +1444,10 @@ const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
 // 注意：默认全局开启；如需回滚可使用 force_http 或关闭 enabled。
 type GatewayOpenAIWSConfig struct {
+	// NativeReconnectEnabled 只允许从支持版本校验的完整回复恢复。
+	NativeReconnectEnabled bool `mapstructure:"native_reconnect_enabled"`
+	// 蓝绿交接期间即使禁止跨账号，也要与另一槽共用版本校验和连接归属保护。
+	NativeRouteManaged bool `mapstructure:"-"`
 	// ModeRouterV2Enabled: 新版 WS mode 路由开关（默认 false；关闭时保持 legacy 行为）
 	ModeRouterV2Enabled bool `mapstructure:"mode_router_v2_enabled"`
 	// IngressModeDefault: ingress 默认模式（off/ctx_pool/passthrough/http_bridge）
@@ -2062,6 +2066,16 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	var cfg Config
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
+	}
+	switch mode := os.Getenv("KKAI_WS_ROUTE_MODE"); mode {
+	case "":
+	case "compat", "native":
+		cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+		if mode == "compat" {
+			cfg.Gateway.OpenAIWS.NativeReconnectEnabled = false
+		}
+	default:
+		return nil, fmt.Errorf("invalid KKAI_WS_ROUTE_MODE, expected compat or native")
 	}
 	if trustedProxiesEnvConfigured {
 		cfg.Server.TrustedProxies = normalizeStringSlice(strings.Split(trustedProxiesEnv, ","))
@@ -2689,6 +2703,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.force_http", false)
 	viper.SetDefault("gateway.openai_ws.allow_store_recovery", false)
 	viper.SetDefault("gateway.openai_ws.ingress_previous_response_recovery_enabled", true)
+	viper.SetDefault("gateway.openai_ws.native_reconnect_enabled", true)
 	viper.SetDefault("gateway.openai_ws.store_disabled_conn_mode", "strict")
 	viper.SetDefault("gateway.openai_ws.store_disabled_force_new_conn", true)
 	viper.SetDefault("gateway.openai_ws.prewarm_generate_enabled", false)
