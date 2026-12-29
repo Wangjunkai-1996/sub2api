@@ -1,6 +1,6 @@
 # Sub2API 本地构建与蓝绿发布手册
 
-文档版本 17（2026-12-28）
+文档版本 18（2026-12-30）
 
 日常开发使用 `develop`，生产交付使用对应官方版本的 `release/vX.Y.Z-kkai`。工作站共用手册和 `develop` 的 `deploy/KKAI_DEPLOYMENT.md` 同步维护。已有发布工作区可以保留随历史提交归档的旧手册。遇到旧版“当前分支直接发布”的规则时，按本版第 0、1、4 章选择分支，实际发布仍须满足匹配控制器的全部门禁。
 
@@ -10,7 +10,7 @@
 | --- | --- |
 | 开发、修复、测试、仅本地提交 | 在 `develop` 工作，只在获准时提交本次改动。保留其他工作区和未完成改动。 |
 | “提交代码”或“推送代码” | 按第 1.1 节独立同步源码，默认 `develop` → `fork/develop`。不构建、不上线。 |
-| “提交推送上线”“把这次修复发布到生产” | 在 `develop` 验证并本地提交本次变更，按第 4 章集成到发布分支，完成预检、构建、上传镜像、审阅计划、灰度、验收、回滚准备和受控清理。执行者逐级审阅，通过后继续，不重复索要确认。 |
+| “上线”“提交推送上线”“把这次修复发布到生产” | 在 `develop` 验证并本地提交本次变更，按第 4 章集成到发布分支，完成预检、构建、上传镜像、审阅计划、灰度、验收、回滚准备和受控清理。执行者逐级审阅，通过后继续，不重复索要确认。 |
 | “提交代码并推送代码上线” | 上述交付另加独立源码同步，按第 1.1 节处理。单说“提交代码”或“推送代码”不授权上线。 |
 | “只构建”“只检查”“暂时不要动生产环境” | 仅执行明确授权的部分。禁止接触生产时连只读检查也不做。讨论下次如何上线或更新文档不触发发布。 |
 
@@ -24,7 +24,7 @@
 
 ## 0. 先确定任务模式
 
-先按用户当前限制确定范围，再选择任务模式。完整应用发布不附带控制器升级、首次接管或数据库迁移。
+先按用户当前限制确定范围，再选择任务模式。首次完整上线原生 WS 跨账号恢复时，“上线”包含第 7.0 节限定的控制器升级和第 6.1 节两轮灰度。其他控制器变更、首次接管和数据库迁移仍需单独授权。
 
 ### A. 从开发分支集成发布（默认）
 
@@ -98,7 +98,7 @@ git archive --format=tar HEAD >/dev/null
 以下规则适用于所有生产发布：
 
 1. 镜像只能在用户 Mac 上构建，生产服务器不得构建 KKAI 镜像。
-2. 镜像标签必须唯一且不可变，并包含版本和提交短 SHA；禁止使用 `latest` 或复用旧标签。
+2. 镜像标签必须唯一且不可变，并包含版本和提交短 SHA。禁止使用 `latest` 或将旧标签赋给新镜像。受审的 `ws-handoff` 原样复用首轮制品及其标签。
 3. 每次由控制器从 app-router 的有效配置发现当前 active 槽，文本和图片颜色必须分别发现，禁止使用旧对话、旧 RUNBOOK 或旧 manifest 中的颜色。
 4. 只替换本次发布范围内的 inactive 槽；当前 active 槽不得重启。
 5. 切流前，候选必须健康、版本正确、直连成功且无启动错误。
@@ -135,7 +135,7 @@ git archive --format=tar HEAD >/dev/null
 - `compose_immutable_services`：完整集合减去 targets、rollback services 和 `app-router`；当前与最终规范化 Compose 对象必须全等。
 - `compose_transition_services`：rollback services 和 `app-router`；只允许控制器定义的 profile/runtime label 和对应 `depends_on` key 转换。
 
-最终 Compose 必须从带 `--profile '*'` 的当前完整模型深拷贝生成。affected candidate 从同角色当前 active 定义克隆，再修改 candidate slot、image、release identity 并去掉 profile；旧 active 只进入 rollback profile/runtime；`app-router.depends_on` 只把对应旧 active key 换成 candidate key。未受影响角色的 active 和 inactive 两个 service、router mount/image/labels、其他 services 及顶层 networks/secrets/configs/volumes 必须完全不变。候选完整模型必须与这份确定性 expected model结构相等。
+最终 Compose 必须从带 `--profile '*'` 的当前完整模型深拷贝生成。affected candidate 从同角色当前 active 定义克隆，再修改 candidate slot、image、release identity 并去掉 profile。受管 WS 候选另按计划设置 `KKAI_WS_ROUTE_MODE` 和 `com.kkai.ws-route-protocol=1`。旧 active 只进入 rollback profile/runtime，`app-router.depends_on` 只把对应旧 active key 换成 candidate key。未受影响角色的 active 和 inactive 两个 service、router mount/image/labels、其他 services 及顶层 networks/secrets/configs/volumes 必须完全不变。候选完整模型必须与这份确定性 expected model结构相等。
 
 工具把上述集合、`release_scope`、`scope_reason`、`allowed_router_upstreams`、变更前后完整 text/image topology 和各自 `role_release_identities` 写入 `release-manifest.yml`。操作员只声明一次 scope 和原因，不手填颜色，也不得追加服务。
 
@@ -275,29 +275,53 @@ args=(--app-dir "$repo_root" --version "$BASE" --scope "$RELEASE_SCOPE" --reason
 - 本地镜像标签、release manifest 和稍后服务器加载的标签完全一致。
 - 归档的定价 JSON 可解析，镜像内运行用户能读取同一资源，SHA-256 一致。保存构建输出的原始 `REQUEST` 和 `ARCHIVE`，将核实的 request 原样保存为 `$DIR/request.json`。
 
+### 6.1 首次启用原生 WS 跨账号恢复
+
+带 `com.kkai.ws-route-protocol=1` 的镜像需要匹配的 Mac 入口和控制器的 `ws-route-handoff-v1` 能力。首次交接涉及两个角色共享的会话写入，须在构建前按第 7.0 节核实 `both` 和控制器。范围受限时暂停，不自行扩大。
+
+兼容轮强制禁止跨账号恢复。正式轮启动时按非空环境变量 `GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED`、配置 `gateway.openai_ws.native_reconnect_enabled`、默认 `true` 的顺序取值。切流前核对并记录两角色有效值，冲突先查明，保留明确的关闭设置，不能只凭 `native` 报告已启用。紧急关闭可设环境变量为 `false`，需受控更新实例才生效。现有 `plan-config` 不支持这个开关，禁止手改运行容器或强断旧连接。
+
+1. 用同一份程序完成两轮独立灰度。首轮计划应为 `ws_route_mode=compat`，允许原账号继续写入，禁止跨账号。按第 7–11 章执行，核对旧连接、在途任务和后台写入，保留原始归档。确认即时、延迟、错误窗口、回滚及清理后验收通过。兼容轮成功只代表交接进行到一半。
+2. 完整上线授权下，发布执行者在首轮验收后直接接续，无需用户手动操作。复核第 7.0 节，在原会话保留首轮 `DIR` 与原始 `ARCHIVE`，执行下列命令。审阅新计划，确认 `native`、首轮 ID、同一镜像、相反槽位和兼容版回滚目标，按第 7.2 节输入本轮摘要。
+
+```bash
+NEXT_DIR="$(mktemp -d "${DIR}.handoff.XXXXXXXX")/native" || exit 1
+"$R" ws-handoff --dir "$DIR" --archive "$ARCHIVE" --output-dir "$NEXT_DIR"
+```
+
+3. 交接时控制器在锁内检查两目标槽的 8080 端口与容器身份。两次采样间隔 3 秒，最长等待约 120 秒。端口静默不能证明后台清算完成。超时、身份变化、证据不足或结果未知时保留现场，核查锁、原始 state、manifest 和计划。确认未 stage 才可换全新目录重新审阅，已 stage 则按原第二轮目录和 ID 续办。禁止强断连接、盲目重发或跳过验收。
+4. 第二轮确认 `staged_0` 后改用 `DIR="$NEXT_DIR"`、`export KKAI_SUB2API_TIMINGS="$DIR/timings.jsonl"`、新 request 和新 release ID。重新按第 7.3–11 章验收、逐级晋级及收尾。两轮都由执行者分别审阅 10%、50%、100% 和 complete，禁止自动批准。第二轮回滚先恢复兼容版路由，再等待仍在运行的候选排空。回滚后重新核实并走兼容轮。已完成交接的后续正常版本只需一轮。
+
 ## 7. 蓝绿发布
 
 ### 7.0 每次普通发布的预检（构建前）
 
-1. 确认 `sys1` 主机身份和本地 wrapper 对应的受审版本。先留存脱敏的原始 state、锁、安装清单、四槽及保护服务、有效路由、router 挂载与 inode、`apps-current` 和回滚资产，再执行 `"$R" self-test` 和 `"$R" status`（`R` 的定义见第 6 章）。后者可能重建已完成状态的基线。未完成事务先按原 release ID 查明或恢复，不开始新发布。
+1. 确认 `sys1` 主机身份和本地 wrapper 对应的受审版本。先留存脱敏的原始 state、锁、安装清单、四槽及保护服务、有效路由、router 挂载与 inode、`apps-current` 和回滚资产。核对控制器及接管工具的 current、previous、两个入口和配置链接。安装中断或不一致先按第 7.1 节核实。确认安装完整后再执行 `"$R" self-test` 和 `"$R" status`（`R` 见第 6 章）。后者可能重建已完成状态的基线。未完成事务先按原 release ID 查明或恢复，不开始新发布。
 2. 对照实际安装身份、清单摘要与固定观察契约，确认 `self-test` 返回 `ok` 并包含下列能力。缺失、漂移或不兼容时停止新发布，禁止静默改用旧流程、重装控制器或绕过检查。
    - 计划与上传适用 `operator-reviewed-v1`、`reviewed-plan-sha256`、`single-upload-plan-stage`、`release-timing`。
    - 候选与阶段验收适用 `candidate-pricing-check`、`strict-v1-coverage`、`phase-snapshot`。
    - 异常与收尾适用 `rollback-unhealthy-candidate`、`explicit-image-sample-waiver`、`reviewed-image-cleanup`。能力存在不等于用户授权豁免。
 3. 从 OpenResty 生效配置分别核对 text/image 基线与 account-test 跟随关系，核对直连、迁移、后台写入及旧槽可回滚。发现非预期降级或证据缺口时暂停。旧 complete 的 `controller_identity` 可与新安装不同，保留原证据，不强取新快照，不为验证而重发应用。新 stage 到收尾必须匹配同一安装。
-4. 预检通过后按第 6 章构建，再从第 7.2 节开始。第 7.1 节仅用于单独授权的基础设施操作。
+4. 对含原生 WS 路由协议 v1 的发布，在第 4 章核定范围和提交后、构建前执行下方检查。全部通过后按第 6 章构建，再从第 7.2 节开始。
+
+#### 首次 WS 交接的控制器检查
+
+- 已核实的兼容控制器具备 `ws-route-handoff-v1` 时跳过安装，禁止降级。若上次安装中断或缺少验收，先按原记录核实并补齐，禁止重复安装。两角色已为 `native` 时只走普通单轮灰度。
+- 缺少该能力时，只有本次完整应用上线、两个角色均未启用协议、范围为 `both` 且基线健康、原事务 `complete` 才可升级。用户限制、仅配置发布、已有交接记录与现场矛盾或版本不符时暂停。只读核对和第 4 章的基线发现不触发安装。
+- 按基础设施手册 `20-sub2api-manual-deployment.md` 的 **One-time WS controller upgrade** 核对限定的旧版和目标文件摘要。本次授权包含验证并在原基础设施工作区本地提交这次 WS 交接所需的独立改动，复用已有精确提交，不夹带其他工作，不同步源码。用干净提交完成正式离线升级及恢复演练。
+- 按第 7.1 节在独立窗口安装和验收，留存升级前后身份、演练、回退准备、即时、延迟和清理后证据。失败、结果不明或已退回旧版时停止应用发布。仅新版全部 13 项能力和验收通过后关闭该窗口，重新执行第 7.0 节并比对双角色基线，继续构建和第 6.1 节的两轮交付，无需用户再次确认。控制器和应用结果分别报告。
 
 ### 7.1 独立控制器升级和首次接管
 
-`sys1` 必须从准确、干净、root-owned 的基础设施 checkout 安装对应版本控制器，并通过 `sudo -n /usr/local/sbin/kkai-sub2api-release self-test`。安装器从该 checkout 的精确 commit 做 `git archive`，写入按 infra SHA 命名的不可变目录，完整校验后持有全局发布锁原子切换 `/opt/kkai-sub2api-release/current`，并保留 `previous`。安装/升级控制器属于独立基础设施变更，不与应用发布混做。
+`sys1` 必须从准确、干净、root-owned 的基础设施 checkout 安装对应版本控制器，并通过 `sudo -n /usr/local/sbin/kkai-sub2api-release self-test`。安装器从该 checkout 的精确 commit 做 `git archive`，写入按 infra SHA 命名的不可变目录，完整校验后持有全局发布锁原子切换 `/opt/kkai-sub2api-release/current`，并保留 `previous`。控制器操作与应用发布分开执行。除第 7.0 节限定的升级外，须另有明确授权。
 
 已接管环境升级不重复 legacy adoption。安装前取得新鲜只读证据：实际 installed infra 身份/self-test、state、四槽及保护服务、router container/mount/device/inode/hash/有效 upstream 和 `apps-current`。必须先用原控制器完成或恢复未完成 release；安装器在原全局锁内再次检查，已有 state 必须为 regular、有效 JSON 且 `phase=complete`，关闭预检与安装之间的竞态。安装器只允许已核验 manifest 的 approved e459 未标记基线或相同 R1 契约升级，拒绝未知/v2 state 的降级；未标记 historical complete 仅保留 status/rebaseline 和获准 rollback，不伪造 R1 marker 或允许新晋级。用本地精确 commit 的离线 bundle 直传和新 root-owned checkout 安装后，核对实际 observation contract、installed identity 与第 7.0 节列出的能力，且容器 ID/image/started/restart/OOM、router 内容/有效路由及坐标、`apps-current` 和数据库均未改变；保留 `previous` 和校验清单。不得为升级 controller 重发应用。
 
-控制器升级前按同版本 `docs/runbooks/20-sub2api-manual-deployment.md` 的 Offline controller rehearsal 和 Controller recovery 两节准备。先核实旧版与恢复版，再从干净候选提交执行 `bash scripts/tests/rehearse_sub2api_controller.sh "$BASE_SHA" "$RECOVERY_SHA"`。两个包的 `synthetic` 均为 false 且与预定提交一致才算正式版本演练。临时演练包不得上线。旧安装器会改写共享锁目录权限并截断锁文件，优先预备只修正安装器、控制器和接管工具文件摘要与原版相同的兼容恢复版本。
+控制器升级前按同版本 `docs/runbooks/20-sub2api-manual-deployment.md` 的 Offline controller rehearsal 和 Controller recovery 两节准备。先核实旧版与恢复版，再从干净候选提交执行 `bash scripts/tests/rehearse_sub2api_controller.sh "$BASE_SHA" "$RECOVERY_SHA"`。两个包的 `synthetic` 均为 false 且与预定提交一致才算正式版本演练。临时演练包不得上线。本次 WS 基线已有修正安装器，按基础设施手册复用该提交恢复。只有会改写共享锁目录权限或截断锁文件的历史安装器才需另备仅修正安装器的兼容恢复版本。
 
-安装命令失败不能证明未切换。冻结发布，先看锁、原始 state、两套工具 current/previous、命令入口、配置链接及清单，再判断原版仍在、部分切换或新版已生效。原始坐标留证前避免调用可能重建基线的 status。仅在没有插入新发布、原有 complete 状态及契约和恢复资产均核实后，用精确恢复版本的安装器回退工具，保留被替换版本，重新完成即时、延迟复核和错误审阅。禁止手改链接、用应用 rollback 回退工具或执行 legacy adoption。
+安装命令失败不能证明未切换。冻结发布，先看锁、原始 state、两套工具 current/previous、命令入口、配置链接及清单，再判断原版仍在、部分切换或新版已生效。查明前禁止执行 `status` 或按能力跳过。原版完整则保留原版并排查。部分切换仅在身份全明、原事务仍为 complete、无插入发布且可安全续完时用原 SHA 和原安装器续装。新版已完整生效则补齐验收。验收失败时仅在上述状态和恢复资产均核实后按 Controller recovery 回退工具，保留被替换版本，重新完成即时、延迟复核和错误审阅。禁止手改链接、用应用 rollback 回退工具或执行 legacy adoption。
 
-当 `/usr/local/sbin/kkai-sub2api-release`、`/opt/kkai-sub2api-release/current` 缺失，或者有效 Router 仍是历史 `split_clients + map` 格式时，生产环境尚未被控制器接管。此时停止应用构建、stage 和切流，先执行一次独立的基础设施接管；不得把旧 Router 当成应用代码故障，也不得退回无服务目标的全量 Compose 发布。
+已接管环境的入口或链接缺失按安装故障处理。只有确认从未接管且有效 Router 仍为历史 `split_clients + map` 格式时，才按独立授权执行首次接管。证据不明时停止应用构建、stage 和切流，不得退回无服务目标的全量 Compose 发布。
 
 一次性接管必须遵守以下顺序：
 
@@ -453,6 +477,8 @@ N="$LABEL"
 ## 9. 回滚
 
 确认本次回归时保存原始现场，使用本次 ID 和匹配的 `R`，无需重建。先核实旧 active 直连 HTTP 200 和回滚坐标。对于已 complete 且有候选基线的发布，若候选仍运行、身份及生命周期未变，仅 Docker unhealthy 或直连 HTTP 5xx，允许控制器按 `rollback-unhealthy-candidate` 规则回滚。此时普通 `status` 可能失败，禁止重建故障基线。探测结果未知、路由或指针漂移时停止，禁止手改 router 或 `apps-current`。
+
+首次 WS 两轮交接回滚时，控制器等待所有仍在运行的候选排空，包括健康检查失败的候选。重试时按上一版 Compose 核实已恢复的槽位。使用上述例外前须独立核实身份、IPv4/IPv6 连接和后台任务。仍有连接或证据不明时暂停并报告，禁止把健康检查失败当成已排空。
 
 ```bash
 "$R" status
