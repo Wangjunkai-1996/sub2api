@@ -61,7 +61,17 @@ func (s *AccountTestService) candySummaries(ctx context.Context, accounts []Acco
 	if err != nil {
 		return nil, err
 	}
-	for id, st := range states {
+	for i := range accounts {
+		a := &accounts[i]
+		id := a.ID
+		st, ok := states[id]
+		if !ok {
+			continue
+		}
+		st.PlusHeldAt = 0
+		if p.Enabled && singleSlotPlus(a) && candyReviewEligible(a) && st.Model == normalizeOpenAIModelForUpstream(a, a.GetMappedModel(candyModel)) {
+			st.PlusHeldAt = states[id].plusHoldSince()
+		}
 		if p.Enabled && !st.AutoStopped {
 			st.prepareReview(p)
 		} else {

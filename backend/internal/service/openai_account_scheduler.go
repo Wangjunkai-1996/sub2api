@@ -2927,7 +2927,7 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	var soft map[int64]struct{}
 	if s.candyTextRequest(ctx, groupID, requestedModel, platform, previousResponseID, previousResponseCanMove, requiredCapability, requiredImageCapability) {
-		ctx = context.WithValue(ctx, candyReviewContextKey{}, true)
+		ctx = context.WithValue(ctx, candyReviewContextKey{}, derefGroupID(groupID))
 		hard, reserve := s.candyGroupExclusions(groupID)
 		if len(hard) > 0 {
 			for id := range excludedIDs {
@@ -2997,7 +2997,7 @@ func (s *OpenAIGatewayService) selectWithoutCandy(
 		}
 
 		cooldownErr := s.RecheckOpenAICyberAccountCooldown(ctx, selection.Account)
-		selection.candyReviewRequired = ctx.Value(candyReviewContextKey{}) != nil
+		selection.candyReviewGroup, selection.candyReviewRequired = ctx.Value(candyReviewContextKey{}).(int64)
 		if cooldownErr == nil && selection.candyReviewRequired && !selection.Acquired {
 			cooldownErr = s.checkCandyReview(ctx, selection.Account)
 		}
@@ -3054,6 +3054,15 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBeforeCyberCooldown(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	// Apply only to new text turns. Preserve pinned sessions, image routes,
+	// special endpoints and the independent 429/Candy admission gates.
+	if previousResponseID == "" && requiredImageCapability == "" && RequiredAccountEgressBindingFromContext(ctx) == "" &&
+		(requiredCapability == "" || requiredCapability == OpenAIEndpointCapabilityResponses || requiredCapability == OpenAIEndpointCapabilityChatCompletions) &&
+		NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI && s.getOpenAIProxyStreamCircuit().sharedEOF.latestUntil.Load() > time.Now().UnixNano() {
+		if _, image := openAIImageSizeRoutingFromContext(ctx); !image {
+			ctx = context.WithValue(ctx, avoidSharedProxyEOF{}, new(atomic.Bool))
+		}
+	}
 	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
 		return selection, decision, err
@@ -3069,6 +3078,9 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBeforeCyberCooldown(
 		return selection, decision, err
 	}
 	blocked := s.getOpenAIProxyStreamCircuit().activeBlockCount(time.Now())
+	if hit, _ := ctx.Value(avoidSharedProxyEOF{}).(*atomic.Bool); hit != nil && hit.Load() {
+		blocked++
+	}
 	if blocked == 0 {
 		return selection, decision, err
 	}

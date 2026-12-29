@@ -33,6 +33,7 @@ var candyInteger = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
 // CandyCheck contains only the final assistant answer, never upstream diagnostics.
 type CandyCheck struct {
+	singlePlus bool
 	newReview  bool
 	retryAt    int64
 	retryAfter time.Duration

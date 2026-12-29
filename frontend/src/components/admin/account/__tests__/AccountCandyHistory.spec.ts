@@ -28,6 +28,21 @@ const global = { stubs: {
 } }
 
 describe('AccountCandyHistory', () => {
+  it('distinguishes Plus holds from rate-limit rechecks in the list and dialog', async () => {
+    const held: CandyState = { ...state, protection: undefined, status: 'suspect', plus_held_at: 1300 }
+    const list = mount(AccountCandyHistory, { props: { checks, state: held, name: 'A' } })
+    expect(list.get('button').attributes('aria-label')).toContain('candy.plusHold')
+    expect(list.text()).toContain('candy.suspect')
+    vi.mocked(candyAPI.detail).mockResolvedValue({ state: held, valid: [], events: [], changes: [] })
+    const dialog = mount(CandyDetailDialog, { props: { id: 1, name: 'A' }, global })
+    await flushPromises()
+    expect(dialog.get('[role="status"]').text()).toContain('candy.plusHold')
+    expect(dialog.text()).toContain('candy.release')
+    await list.setProps({ state: { ...held, review_pending: true } })
+    expect(list.text()).toContain('candy.reviewPending')
+    expect(list.text()).not.toContain('candy.plusHold')
+  })
+
   it('shows a pending rate-limit recheck before normal scheduling resumes', async () => {
     const pending: CandyState = { ...state, status: 'recovering', passed: 1, review_pending: true }
     const list = mount(AccountCandyHistory, { props: { checks, state: pending, name: 'A' } })

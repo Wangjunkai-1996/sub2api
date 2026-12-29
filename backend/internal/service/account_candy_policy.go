@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"sort"
 	"time"
 
@@ -15,12 +16,13 @@ const candyPolicyKey = "account:candy:policy"
 // Immutable, group-scoped snapshot. A stale or unavailable snapshot adds no
 // exclusions. The gateway never fetches per-account history on the hot path.
 type candyPolicy struct {
-	Mode     string
-	Shared   bool
-	Groups   map[int64]map[int64]int64 // group -> account -> first protection time
-	Suspects map[int64]map[int64]bool
-	Alerts   []int64
-	Until    int64
+	Mode      string
+	Shared    bool
+	Groups    map[int64]map[int64]int64 // group -> account -> first protection time
+	Suspects  map[int64]map[int64]bool
+	PlusStale map[int64]map[int64]bool `json:",omitempty"`
+	Alerts    []int64
+	Until     int64
 }
 
 func (s *AccountTestService) invalidateCandyPolicy(ctx context.Context) error {
@@ -81,6 +83,10 @@ func (s *AccountTestService) publishCandyPolicy(ctx context.Context, accounts []
 
 func buildCandyPolicy(accounts []Account, states map[int64]CandyState, p CandySettings, prev *candyPolicy, shared bool, now int64) *candyPolicy {
 	result := &candyPolicy{Mode: p.Mode, Shared: shared, Until: now + 240, Groups: make(map[int64]map[int64]int64), Suspects: make(map[int64]map[int64]bool)}
+	result.PlusStale = map[int64]map[int64]bool{}
+	pools := p.plusPools()
+	late := map[int64][]int64{}
+	availableForPlus := map[int64]int{}
 	totals := map[int64]int{}
 	bad := map[int64][]int64{}
 	cooling := map[int64]map[int64]int64{}
@@ -115,6 +121,12 @@ func buildCandyPolicy(accounts []Account, states map[int64]CandyState, p CandySe
 				continue
 			}
 			totals[g]++
+			if p.Enabled && !slices.Contains(pools, g) && !st.ReviewPending && st.Since == 0 && st.Status != "suspect" && st.PlusHeldAt == 0 {
+				availableForPlus[g]++
+				if singleSlotPlus(a) && st.Model == model && st.plusLateness(p, now) > 0 {
+					late[g] = append(late[g], a.ID)
+				}
+			}
 			if p.Enabled && p.Mode != "monitor" && st.Status == "suspect" && st.Model == model {
 				if result.Suspects[g] == nil {
 					result.Suspects[g] = map[int64]bool{}
@@ -176,6 +188,7 @@ func buildCandyPolicy(accounts []Account, states map[int64]CandyState, p CandySe
 			result.Groups[g][id] = since
 		}
 	}
+	result.protectLatePlus(late, availableForPlus, states, p, now)
 	sort.Slice(result.Alerts, func(i, j int) bool { return result.Alerts[i] < result.Alerts[j] })
 	for g, ids := range cooling {
 		if result.Groups[g] == nil {
@@ -215,14 +228,14 @@ func (s *OpenAIGatewayService) candyTextRequest(ctx context.Context, group *int6
 // accounts remain available as a last resort, subject to the 429 gate.
 func (s *OpenAIGatewayService) candyGroupExclusions(group *int64) (hard, soft map[int64]struct{}) {
 	p := s.candyPolicy.Load()
-	if p == nil || p.Until <= time.Now().Unix() || (p.Mode != "demote" && p.Mode != "isolate") {
+	if p == nil || p.Until <= time.Now().Unix() || (p.Mode != "demote" && p.Mode != "isolate" && p.Mode != "monitor") {
 		return nil, nil
 	}
 	g := derefGroupID(group)
 	if p.Shared {
 		g = 0
 	}
-	if len(p.Groups[g]) > 0 {
+	if p.Mode != "monitor" && len(p.Groups[g]) > 0 {
 		ids := make(map[int64]struct{}, len(p.Groups[g]))
 		for id := range p.Groups[g] {
 			ids[id] = struct{}{}
@@ -231,6 +244,14 @@ func (s *OpenAIGatewayService) candyGroupExclusions(group *int64) (hard, soft ma
 			hard = ids
 		} else {
 			soft = ids
+		}
+	}
+	if len(p.PlusStale[g]) > 0 {
+		if hard == nil {
+			hard = make(map[int64]struct{})
+		}
+		for id := range p.PlusStale[g] {
+			hard[id] = struct{}{}
 		}
 	}
 	if len(p.Suspects[g]) > 0 {

@@ -1396,6 +1396,7 @@ export interface GrokModelDiagnostics {
 
 export type CandyStatus = 'normal' | 'suspect' | 'degraded' | 'recovering' | 'unknown'
 export interface CandyState {
+  plus_held_at?: number
   review_pending?: boolean
   auto_stopped?: boolean
   status: CandyStatus

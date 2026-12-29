@@ -63,6 +63,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(original *http.Request, proxyURL
 		finishImageHTTP := privateImageHTTP.begin(request, "forward")
 		response, err := s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 		finishImageHTTP(response, err)
+		if err != nil && response == nil && proxyURL != "" {
+			s.observeProxyEOF(request.Context(), account, err)
+		}
 		if networkTrace != nil {
 			networkTrace.log(logger.L(), response, err)
 		}

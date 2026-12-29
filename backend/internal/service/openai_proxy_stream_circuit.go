@@ -56,9 +56,10 @@ type openAIProxyStreamCircuitKey struct {
 // is intentionally bounded and ephemeral: a restart clears observations,
 // while a tripped entry expires automatically after its TTL.
 type openAIProxyStreamCircuit struct {
-	mu       sync.Mutex
-	settings openAIProxyStreamCircuitSettings
-	entries  map[openAIProxyStreamCircuitKey]openAIProxyStreamCircuitEntry
+	sharedEOF proxyEOFCircuit
+	mu        sync.Mutex
+	settings  openAIProxyStreamCircuitSettings
+	entries   map[openAIProxyStreamCircuitKey]openAIProxyStreamCircuitEntry
 }
 
 func resolveOpenAIProxyStreamCircuitSettings(s *OpenAIGatewayService) openAIProxyStreamCircuitSettings {
@@ -376,11 +377,9 @@ func (s *OpenAIGatewayService) isOpenAIProxyStreamQuarantined(ctx context.Contex
 	if !ok {
 		return false
 	}
-	if openAIProxyStreamQuarantineBypassed(ctx) {
-		return false
-	}
+	bypass := openAIProxyStreamQuarantineBypassed(ctx)
 	circuit := s.getOpenAIProxyStreamCircuit()
-	return circuit != nil && circuit.isBlocked(key, time.Now())
+	return circuit != nil && (circuit.sharedEOF.avoid(ctx, key.proxyID, bypass) || !bypass && circuit.isBlocked(key, time.Now()))
 }
 
 // logOpenAIProxyStreamQuarantineFailOpen emits a rate-limited warning when a
