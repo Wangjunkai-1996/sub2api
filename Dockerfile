@@ -113,6 +113,7 @@ ENV SUB2API_NO_SUPERVISOR=1
 # Labels
 LABEL maintainer="Wei-Shaw <github.com/Wei-Shaw>"
 LABEL description="Sub2API - AI API Gateway Platform"
+LABEL com.kkai.ws-route-protocol="1"
 LABEL org.opencontainers.image.source="https://github.com/Wei-Shaw/sub2api"
 
 # Install runtime dependencies

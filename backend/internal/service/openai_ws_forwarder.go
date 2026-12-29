@@ -171,12 +171,9 @@ func isOpenAIWSIngressTurnRetryable(err error) bool {
 	if turnErr.wroteDownstream {
 		return false
 	}
-	switch turnErr.stage {
-	case "write_upstream", "read_upstream":
-		return true
-	default:
-		return false
-	}
+	// Only the local closed-lease error proves the frame never reached the
+	// writer. A failed write or first read can follow a billable generation.
+	return turnErr.stage == "write_upstream" && errors.Is(turnErr.cause, errOpenAIWSConnClosed)
 }
 
 func openAIWSIngressTurnRetryReason(err error) string {
@@ -243,6 +240,8 @@ func (e *OpenAIWSClientCloseError) Reason() string {
 
 // OpenAIWSIngressHooks 定义入站 WS 每个 turn 的生命周期回调。
 type OpenAIWSIngressHooks struct {
+	// RetryAttempt includes same-account retries and later-turn failover payloads.
+	RetryAttempt  bool
 	BridgeHistory *ResponsesWSBridgeHistory
 	// ClientLifecycleContext is the request context before an ingress lease
 	// adds its independent cancellation signal. Downstream writes bind to it
@@ -328,6 +327,10 @@ func (s *OpenAIGatewayService) getOpenAIWSStateStore() OpenAIWSStateStore {
 	s.openaiWSStateStoreOnce.Do(func() {
 		if s.openaiWSStateStore == nil {
 			s.openaiWSStateStore = NewOpenAIWSStateStore(s.cache)
+		}
+		if store, ok := s.openaiWSStateStore.(*defaultOpenAIWSStateStore); ok && s.cfg != nil &&
+			(s.cfg.Gateway.OpenAIWS.NativeRouteManaged || s.cfg.Gateway.OpenAIWS.NativeReconnectEnabled) {
+			store.routes, _ = s.cache.(OpenAIWSSessionRouteCache)
 		}
 	})
 	return s.openaiWSStateStore

@@ -85,7 +85,8 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
 	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
-		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err)
+		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !errors.Is(err, service.ErrOpenAIWSReconnectRejected) &&
+		!service.IsOpenAIWSSessionPreemptedError(err)
 }
 
 // shouldReportOpenAIHTTPAccountFailure excludes deterministic client request
@@ -3893,6 +3894,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
 	wsPoolDenials := newCompositePoolPlatformDenials()
+	// A retry of this client frame must never enter the new-connection path.
+	proxyAttempted := false
 	wsSelectionCtx := ctx
 
 	for {
@@ -4392,6 +4395,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			// Each proxy attempt starts at turn 1, and wsFirstMessage may carry
 			// a failover continuation payload rather than the initial frame.
 			resetCyberTurnBodies(wsFirstMessage)
+			hooks.RetryAttempt = proxyAttempted
+			proxyAttempted = true
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if err == nil {
 				reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))

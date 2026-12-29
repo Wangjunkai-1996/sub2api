@@ -1,0 +1,558 @@
+package service
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
+// A connection can keep its handshake headers across prewarm and turn. The
+// normal scope resolver picks the first thread it sees, but a cold start must
+// also check the remaining sources before sending this frame to another account.
+func openAIWSReconnectThreadMatches(c *gin.Context, raw []byte, threadID string) bool {
+	if strings.TrimSpace(threadID) == "" || openAIWSExecutionSubagent(c, raw) != "" {
+		return false
+	}
+	var headers http.Header
+	if c != nil && c.Request != nil {
+		headers = c.Request.Header
+	}
+	for _, key := range []string{openAIWSThreadIDHeader, openAIWSTurnMetadataHeader, openAIWSWindowIDHeader, openAISubagentHeader} {
+		if len(headers.Values(key)) > 1 {
+			return false
+		}
+	}
+	root := parseRawJSONView(raw)
+	client := root.Get("client_metadata")
+	if !root.IsObject() || (client.Exists() && !client.IsObject()) {
+		return false
+	}
+	// Alternate role fields are not interpreted by the scope resolver.
+	if client.Get("request_kind").Exists() || client.Get("subagent_kind").Exists() {
+		return false
+	}
+	headerThread := strings.TrimSpace(headers.Get(openAIWSThreadIDHeader))
+	if headerThread != "" && headerThread != threadID {
+		return false
+	}
+	frameThread := client.Get("thread_id")
+	for _, id := range []gjson.Result{root.Get("thread_id"), frameThread} {
+		if id.Exists() && (id.Type != gjson.String || strings.TrimSpace(id.Str) != threadID) {
+			return false
+		}
+	}
+	// Only explicit thread sources used by resolveOpenAIWSClientThreadID count.
+	strong := headerThread != "" || frameThread.Exists()
+	windows := []string{headers.Get(openAIWSWindowIDHeader), client.Get(openAIWSWindowIDHeader).String()}
+	frameMetadata := client.Get(openAIWSTurnMetadataHeader)
+	if frameMetadata.Exists() && frameMetadata.Type != gjson.String {
+		return false
+	}
+	kind := ""
+	for _, encoded := range []string{headers.Get(openAIWSTurnMetadataHeader), frameMetadata.Str} {
+		if encoded == "" {
+			continue
+		}
+		meta, ok := parseCodexTurnMetadata(encoded)
+		fields := gjson.Parse(encoded)
+		if !ok || !fields.IsObject() || !openAIWSIndependentFields(fields, 1) || fields.Get("subagent_kind").String() != "" {
+			return false
+		}
+		windows = append(windows, fields.Get("window_id").String())
+		if fields.Get("thread_id").Exists() || meta.ThreadID != "" {
+			if meta.ThreadID != threadID {
+				return false
+			}
+			strong = true
+		}
+		switch meta.RequestKind {
+		case "":
+		case openAIWSRequestKindTurn, openAIWSRequestKindPrewarm:
+			if kind == openAIWSRequestKindTurn && meta.RequestKind == openAIWSRequestKindPrewarm {
+				return false
+			}
+			kind = meta.RequestKind
+		default:
+			return false
+		}
+	}
+	for _, window := range windows {
+		if prefix, _, ok := strings.Cut(window, ":"); ok && strings.TrimSpace(prefix) != threadID {
+			return false
+		}
+	}
+	if root.Get("generate").Type == gjson.False {
+		return strong && kind != openAIWSRequestKindTurn
+	}
+	return strong && kind != openAIWSRequestKindPrewarm
+}
+
+var openAIWSReconnectItemID = regexp.MustCompile(`^(msg|fc|fco)_[a-zA-Z0-9_-]+$`)
+
+// Codex labels inline items. Drop only the direct item ID on an account
+// change. The call_id linking each invocation to its output must survive.
+func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
+	input := parseRawJSONView(body).Get("input")
+	if !input.IsArray() {
+		return body
+	}
+	var items []string
+	changed, valid := false, true
+	input.ForEach(func(_, item gjson.Result) bool {
+		if !item.IsObject() {
+			valid = false
+			return false
+		}
+		raw := item.Raw
+		if id := item.Get("id"); id.Exists() {
+			prefix, _, _ := strings.Cut(id.Str, "_")
+			kind := item.Get("type").Str
+			matches := kind == "message" && prefix == "msg" ||
+				kind == "function_call" && prefix == "fc" ||
+				kind == "function_call_output" && prefix == "fco"
+			if !matches || len(id.Str) > 64 || !openAIWSReconnectItemID.MatchString(id.Str) || hasDuplicateJSONObjectKeys(item) {
+				valid = false
+				return false
+			}
+			var err error
+			raw, err = sjson.Delete(raw, "id")
+			if err != nil || gjson.Get(raw, "id").Exists() {
+				valid = false
+				return false
+			}
+			changed = true
+		}
+		items = append(items, raw)
+		return true
+	})
+	if !valid {
+		return nil
+	}
+	if !changed {
+		return body
+	}
+	return replaceOpenAIRawInput(body, input, items)
+}
+
+// Only inspect the original client frame. Compatibility transforms may have
+// already removed an encrypted item by the time the upstream payload is built.
+// The gateway cannot reconstruct omitted history or verify its semantics.
+func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
+	root := parseRawJSONView(stripOpenAIWSReconnectItemIDs(raw))
+	if !root.IsObject() || !openAIWSIndependentFields(root, 0) {
+		return false
+	}
+	prev := root.Get("previous_response_id")
+	if prev.Exists() && prev.Type != gjson.Null && (warmupID == "" || prev.Type != gjson.String || prev.Str != warmupID) {
+		return false
+	}
+	generate := root.Get("generate")
+	if generate.Exists() && generate.Type != gjson.True && generate.Type != gjson.False {
+		return false
+	}
+	input := root.Get("input")
+	if generate.Type == gjson.False {
+		// A nonempty prewarm could be the missing prefix of a later delta.
+		return warmupID == "" && (!input.Exists() || (input.IsArray() && !input.Get("0").Exists()))
+	}
+	if !input.IsArray() {
+		return false
+	}
+	// A result may resume an unfinished user turn only if the complete
+	// last batch matches the calls delivered on the previous connection.
+	var user, reply, current, awaitingReply, toolTail, followup bool
+	var lastBatch []gjson.Result
+	calls := map[string]string{}
+	pending := 0
+	input.ForEach(func(_, item gjson.Result) bool {
+		afterResult := toolTail
+		current, toolTail, followup = false, false, false
+		if !item.IsObject() {
+			return false
+		}
+		if status := item.Get("status"); status.Exists() && status.String() != "completed" {
+			return false
+		}
+		kind := item.Get("type").String()
+		switch kind {
+		case "", "message":
+			if item.Get("call_id").Exists() || !openAIWSIndependentContent(item.Get("content")) {
+				return false
+			}
+			role := item.Get("role").String()
+			switch role {
+			case "user":
+				if pending != 0 || (awaitingReply && !afterResult) {
+					return false
+				}
+				current, followup = reply && !awaitingReply, afterResult
+				user = true
+			case "assistant":
+				if !user || pending != 0 {
+					return false
+				}
+				phase := item.Get("phase")
+				reply = !phase.Exists() || phase.Str == "final_answer"
+				awaitingReply = !reply
+			case "developer", "system":
+			default:
+				return false
+			}
+		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
+			id := item.Get("call_id")
+			if !user || item.Get("role").Exists() || id.Type != gjson.String || id.Str == "" || strings.TrimSpace(id.Str) != id.Str {
+				return false
+			}
+			if call, output := strings.CutSuffix(kind, "_output"); output {
+				if calls[id.Str] != call || !openAIWSIndependentContent(item.Get("output")) {
+					return false
+				}
+				calls[id.Str] = "done"
+				pending--
+				toolTail = true
+			} else {
+				arg := "arguments"
+				if kind == "custom_tool_call" {
+					arg = "input"
+				}
+				if calls[id.Str] != "" || strings.TrimSpace(item.Get("name").Str) == "" || item.Get(arg).Type != gjson.String {
+					return false
+				}
+				if expectedBatch != "" {
+					if pending == 0 {
+						lastBatch = lastBatch[:0]
+					}
+					lastBatch = append(lastBatch, item)
+				}
+				calls[id.Str] = kind
+				awaitingReply = true
+				pending++
+			}
+		default:
+			return false
+		}
+		return true
+	})
+	if pending != 0 {
+		return false
+	}
+	if !toolTail && !followup {
+		return current
+	}
+	turnID := openAIWSReconnectTurnID(raw)
+	if expectedBatch == "" || turnID == "" {
+		return false
+	}
+	batch := make(openAIWSReconnectBatch, len(lastBatch))
+	for _, item := range lastBatch {
+		if !batch.add(item) {
+			return false
+		}
+	}
+	digest := batch.digest(turnID)
+	if followup {
+		// A withheld duplicate leaves no final assistant message. Accept
+		// a fresh user task only with that same complete batch of results.
+		previous, stopped := strings.CutPrefix(expectedBatch, "stopped/")
+		oldTurn, oldCalls, ok := strings.Cut(previous, "/")
+		newTurn, newCalls, _ := strings.Cut(digest, "/")
+		return stopped && ok && oldTurn != "" && oldTurn != newTurn && oldCalls == newCalls
+	}
+	return digest == expectedBatch
+}
+
+func openAIWSIndependentContent(value gjson.Result) bool {
+	if value.Type == gjson.String {
+		return strings.TrimSpace(value.Str) != ""
+	}
+	if !value.IsArray() {
+		return false
+	}
+	valid := false
+	value.ForEach(func(_, part gjson.Result) bool {
+		switch part.Get("type").String() {
+		case "input_text", "output_text", "text":
+			t := part.Get("text")
+			valid = t.Type == gjson.String && strings.TrimSpace(t.Str) != ""
+		case "input_image":
+			valid = strings.HasPrefix(part.Get("image_url").String(), "data:image/")
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return valid
+}
+
+// The handshake may belong to an earlier turn or prewarm. Only the original
+// per-frame metadata identifies the user's task across tool continuations.
+func openAIWSReconnectTurnID(raw []byte) string {
+	meta := gjson.Parse(gjson.GetBytes(raw, "client_metadata."+openAIWSTurnMetadataHeader).Str)
+	id := meta.Get("turn_id").Str
+	if meta.Get("request_kind").Str != openAIWSRequestKindTurn || strings.TrimSpace(id) != id {
+		return ""
+	}
+	if top := gjson.GetBytes(raw, "client_metadata.turn_id"); top.Exists() && (top.Type != gjson.String || top.Str != id) {
+		return ""
+	}
+	return id
+}
+
+// Store only the digest in the existing route revision. JSON sorts map keys,
+// so parallel calls can complete in any order.
+type openAIWSReconnectBatch map[string][sha256.Size]byte
+
+func (b openAIWSReconnectBatch) digest(turnID string) string {
+	if len(b) == 0 || turnID == "" {
+		return ""
+	}
+	raw, _ := json.Marshal(b)
+	return fmt.Sprintf("%x/%x", sha256.Sum256([]byte(turnID)), sha256.Sum256(raw))
+}
+
+func (b openAIWSReconnectBatch) add(item gjson.Result) bool {
+	if status := item.Get("status"); status.Exists() && status.Str != "completed" {
+		return false
+	}
+	if item.Get("type").Str == "message" && item.Get("phase").Str == "commentary" {
+		return true
+	}
+	id := item.Get("call_id").Str
+	if _, duplicate := b[id]; duplicate || id == "" || item.Get("name").Str == "" || hasDuplicateJSONObjectKeys(item) {
+		return false
+	}
+	// Require unambiguous arguments for admission. Keep legacy history
+	// matching independent of this stricter check.
+	if item.Get("type").Str == "function_call" {
+		args := item.Get("arguments").Str
+		if !gjson.Valid(args) {
+			return false
+		}
+		// Tool argument names are case-sensitive, unlike request fields.
+		if _, conflict := requestmodel.ConflictingField("application/json", []byte(`{"arguments":`+args+`}`)); conflict {
+			return false
+		}
+	} else if item.Get("input").Str == "" {
+		return false
+	}
+	key, ok := openAIWSReconnectCallKey(item)
+	if !ok {
+		return false
+	}
+	b[id] = key
+	return true
+}
+
+// The replay collector intentionally deduplicates items. Check the actual
+// delivered calls against the terminal list so it can't hide a conflict.
+func (b openAIWSReconnectBatch) confirm(turnID string, output gjson.Result) string {
+	if turnID == "" || len(b) == 0 || !output.IsArray() {
+		return ""
+	}
+	terminal := make(openAIWSReconnectBatch)
+	for _, item := range output.Array() {
+		if !terminal.add(item) {
+			return ""
+		}
+	}
+	if !maps.Equal(terminal, b) {
+		return ""
+	}
+	return b.digest(turnID)
+}
+
+// Keep only call IDs and fingerprints of pre-switch commands in memory.
+type openAIWSReconnectTools struct {
+	ids    map[string]bool
+	calls  map[[sha256.Size]byte]bool
+	turnID string
+}
+
+func openAIWSReconnectCallKey(item gjson.Result) ([sha256.Size]byte, bool) {
+	kind := item.Get("type").Str
+	var input string
+	switch kind {
+	case "function_call":
+		// Normalize the comparison only. Preserve strings (including shell
+		// whitespace) and exact JSON numbers, and never rewrite the wire.
+		input = string(normalizeOpenAIWSJSONForCompareOrRaw([]byte(item.Get("arguments").Str)))
+	case "custom_tool_call":
+		input = item.Get("input").Str
+	default:
+		return [sha256.Size]byte{}, false
+	}
+	raw, _ := json.Marshal([4]string{kind, item.Get("namespace").Str, item.Get("name").Str, input})
+	return sha256.Sum256(raw), true
+}
+
+func (h *openAIWSReconnectTools) collect(payload []byte, turnID string) {
+	var current map[[sha256.Size]byte]bool
+	var endsWithUser bool
+	parseRawJSONView(payload).Get("input").ForEach(func(_, item gjson.Result) bool {
+		endsWithUser = item.Get("role").Str == "user"
+		if endsWithUser {
+			current = nil
+		}
+		if key, ok := openAIWSReconnectCallKey(item); ok {
+			if h.ids == nil {
+				h.ids = make(map[string]bool)
+				h.calls = make(map[[sha256.Size]byte]bool)
+			}
+			h.ids[strings.Clone(item.Get("call_id").Str)] = true
+			h.calls[key] = true
+			if current == nil {
+				current = make(map[[sha256.Size]byte]bool)
+			}
+			current[key] = true
+		}
+		return true
+	})
+	// Independent-frame admission already verified a final answer or a
+	// stopped batch before a new question. Retain old IDs for the whole
+	// new turn, but only compare arguments from this task.
+	if current != nil || (endsWithUser && turnID != "") {
+		h.calls = current
+		h.turnID = turnID
+	}
+}
+
+func (h *openAIWSReconnectTools) repeated(eventType string, message []byte) bool {
+	if len(h.ids) == 0 {
+		return false
+	}
+	if eventType == "response.output_item.added" {
+		return h.ids[gjson.GetBytes(message, "item.call_id").Str]
+	}
+	repeated := false
+	forEachOpenAIWSReplayOutputItem(eventType, message, func(item gjson.Result) bool {
+		key, ok := openAIWSReconnectCallKey(item)
+		repeated = h.ids[item.Get("call_id").Str] || (ok && h.calls[key])
+		return !repeated
+	})
+	return repeated
+}
+
+// The request was already dispatched. Report an incomplete response with
+// real usage when available, never a pre-dispatch rejection or a retry signal.
+func openAIWSBlockedToolEvent(id, model, stream string, terminal []byte, observed OpenAIUsage) []byte {
+	const code = "tool_replay_blocked"
+	response := map[string]any{
+		"id": id, "object": "response", "model": model, "created_at": time.Now().Unix(),
+		"status": "incomplete", "output": []any{},
+		"incomplete_details": map[string]string{"reason": code},
+		"error":              map[string]string{"type": code, "code": code, "message": "A repeated tool call was blocked. Check the previous result before continuing."},
+	}
+	if openAIUsageHasTokens(&observed) {
+		response["usage"] = observed
+	}
+	// Prefer the original wire format (including cache and reasoning details).
+	for _, path := range []string{"usage", "response.usage", "data.usage", "data.response.usage"} {
+		raw := gjson.GetBytes(terminal, path)
+		if usage, ok := openAIUsageFromGJSON(raw); ok {
+			if openAIUsageHasTokens(&usage) || !openAIUsageHasTokens(&observed) {
+				response["usage"] = json.RawMessage(raw.Raw)
+			}
+			break
+		}
+	}
+	event := map[string]any{"type": "response.incomplete", "sequence_number": openAIResponsesFailedSequenceNumber(terminal), "response": response}
+	if stream != "" {
+		event["stream_id"] = stream
+	}
+	body, err := json.Marshal(event)
+	if err != nil {
+		return []byte(`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"tool_replay_blocked"}}}`)
+	}
+	return body
+}
+
+// Do not pass opaque upstream references, including nested file/tool resources.
+// Function schemas and literal text are data, not resource references.
+func openAIWSIndependentFields(value gjson.Result, depth int) bool {
+	if depth > 32 {
+		return false
+	}
+	if !value.IsObject() && !value.IsArray() {
+		return true
+	}
+	safe := true
+	var seen map[string]bool
+	if value.IsObject() {
+		seen = make(map[string]bool)
+	}
+	value.ForEach(func(key, v gjson.Result) bool {
+		k := strings.ToLower(key.Str)
+		if seen != nil {
+			if seen[k] {
+				safe = false
+				return false
+			}
+			seen[k] = true
+		}
+		if depth == 0 {
+			// An unknown top-level extension could name an upstream resource.
+			switch key.Str {
+			case "type", "model", "input", "instructions", "previous_response_id", "generate", "store", "stream",
+				"tools", "tool_choice", "parallel_tool_calls", "reasoning", "text", "include",
+				"service_tier", "prompt_cache_key", "prompt_cache_retention", "truncation", "max_output_tokens", "max_tool_calls",
+				"temperature", "top_p", "top_logprobs", "client_metadata", "metadata",
+				"session_id", "thread_id", "event_id", "stream_id", "safety_identifier", "user", "context_management":
+			default:
+				safe = false
+				return false
+			}
+		}
+		switch k {
+		case "encrypted_content", "item_reference", "conversation", "conversation_id", "prompt", "id", "file_id", "file_ids",
+			"vector_store_id", "vector_store_ids", "container", "container_id", "response_id", "item_id",
+			"authorization", "approval_request_id", "x-codex-turn-state", "turn_state":
+			safe = false
+			return false
+		case "tools":
+			if !v.IsArray() {
+				safe = false
+				return false
+			}
+			v.ForEach(func(_, tool gjson.Result) bool {
+				switch tool.Get("type").String() {
+				case "function", "custom", "web_search", "web_search_preview", "image_generation", "local_shell", "namespace", "tool_search":
+					return true
+				default:
+					safe = false
+					return false
+				}
+			})
+			if !safe {
+				return false
+			}
+		case "type":
+			switch v.Str {
+			case "compaction", "item_reference", "file_search", "code_interpreter", "mcp", "computer", "computer_use_preview", "input_file":
+				safe = false
+				return false
+			}
+		case "previous_response_id":
+			if depth != 0 || key.Str != k {
+				safe = false
+				return false
+			}
+		case "parameters":
+			if value.Get("type").String() == "function" {
+				return true
+			}
+		}
+		safe = openAIWSIndependentFields(v, depth+1)
+		return safe
+	})
+	return safe
+}
