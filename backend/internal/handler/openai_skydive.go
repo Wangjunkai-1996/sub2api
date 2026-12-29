@@ -83,6 +83,13 @@ func (h *OpenAIGatewayHandler) SkydiveLease(c *gin.Context) {
 				zap.Int("http_status", c.Writer.Status()),
 				zap.Int("upstream_status", result.UpstreamStatus),
 				zap.String("upstream_denial", result.UpstreamDenial),
+				zap.String("upstream_denial_shape", result.UpstreamDenialShape),
+				zap.String("upstream_denial_reason", result.UpstreamDenialReason),
+				zap.Int("auto_pool_size", result.AutoPoolSize),
+				zap.Int("candidate_count", result.CandidateCount),
+				zap.Int("top_k", result.TopK),
+				zap.Bool("sticky_previous_hit", result.StickyPreviousHit),
+				zap.Bool("sticky_session_hit", result.StickySessionHit),
 				zap.String("provider_usage", "unreported"))
 		}()
 		if d := h.checkSecurityAudit(c, requestLogger(c, "handler.openai_gateway.skydive"), key, subject, service.ContentModerationProtocolOpenAIResponses, "skydive", in.Offer); d != nil && !d.AllowNextStage {

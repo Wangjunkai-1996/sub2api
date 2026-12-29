@@ -425,6 +425,9 @@ func TestSkydiveAutoSingleOffer(t *testing.T) {
 			require.Equal(t, held, upstream.calls)
 			require.Equal(t, result.AccountID, upstream.calls[0])
 			require.Equal(t, tc.code, result.UpstreamStatus)
+			require.Equal(t, 2-len(tc.delays), result.AutoPoolSize)
+			require.False(t, result.StickyPreviousHit)
+			require.False(t, result.StickySessionHit)
 			if tc.wantID != 0 {
 				require.Equal(t, tc.wantID, result.AccountID)
 			}
@@ -498,8 +501,34 @@ func TestSkydiveDenial(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			input := strings.NewReader(tc.body)
 			resp := &http.Response{StatusCode: 403, ContentLength: -1, Header: http.Header{"Cf-Mitigated": {tc.mitigated}}, Body: io.NopCloser(input)}
-			require.Equal(t, tc.category, skydiveDenial(resp))
+			require.Equal(t, tc.category, skydiveDenial(resp).category)
 			require.LessOrEqual(t, len(tc.body)-input.Len(), 8193)
+		})
+	}
+}
+
+func TestSkydiveDenialEvidence(t *testing.T) {
+	for _, tc := range []struct{ name, body, category, shape, reason string }{
+		{"empty", "  ", "unknown", "empty", ""},
+		{"plain", "Forbidden", "unknown", "text", "generic_denial"},
+		{"generic", `{"detail":"Forbidden"}`, "unknown", "message", "generic_denial"},
+		{"top level", `{"code":"insufficient_quota"}`, "quota", "code", "usage_limit"},
+		{"nested", `{"detail":{"error_code":"feature_not_enabled"}}`, "entitlement", "code", "feature_disabled"},
+		{"message only", `{"error":{"type":"invalid_request_error","message":"You do not have access to Skydive."}}`, "entitlement", "message", "skydive_access_denied"},
+		{"specific limit", `{"detail":{"message":"You have reached your Skydive usage limit."}}`, "quota", "message", "skydive_limit"},
+		{"scope", `{"detail":{"error":{"type":"missing_scope"}}}`, "permission", "type", "scope_required"},
+		{"scalar", `"token_expired"`, "authentication", "message", "expired"},
+		{"code outranks prose", `{"error":{"code":"fixture-private","message":"permission_denied"}}`, "unknown", "code", "unmapped"},
+		{"no substring", `{"message":"not quota_exceeded fixture-private"}`, "unknown", "message", "unmapped"},
+		{"no text leak", "fixture-private", "unknown", "text", "unmapped"},
+		{"empty object", "{}", "unknown", "no_reason", ""},
+		{"damaged", `{"code":"missing_scope"`, "unknown", "invalid_json", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader(tc.body))}
+			got := skydiveDenial(resp)
+			require.Equal(t, skydiveDenialEvidence{tc.category, tc.shape, tc.reason}, got)
+			require.NotContains(t, fmt.Sprint(got), "fixture-private")
 		})
 	}
 }
