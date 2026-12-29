@@ -48,7 +48,6 @@ type openAIModelDispatchBudget struct {
 	mu       sync.Mutex
 	entryCtx context.Context
 	attempts int
-	proxyEOF map[int64]bool
 }
 
 // WithOpenAIModelDispatchBudget bounds model dispatches across account changes
@@ -61,7 +60,7 @@ func WithOpenAIModelDispatchBudget(ctx context.Context) context.Context {
 	if HasOpenAIModelDispatchBudget(ctx) {
 		return ctx
 	}
-	return context.WithValue(ctx, openAIModelDispatchBudgetKey{}, &openAIModelDispatchBudget{entryCtx: ctx})
+	return context.WithValue(WithOpenAIProxyEOFTracking(ctx), openAIModelDispatchBudgetKey{}, &openAIModelDispatchBudget{entryCtx: ctx})
 }
 
 func HasOpenAIModelDispatchBudget(ctx context.Context) bool {

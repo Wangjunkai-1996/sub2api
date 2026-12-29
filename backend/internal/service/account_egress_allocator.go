@@ -203,6 +203,8 @@ type AccountEgressAcquireRequest struct {
 	LeaseID            string
 	RequiredBindingID  string
 	PreferredBindingID string
+	// ExcludedBindingIDs is transient and applies only to this allocation.
+	ExcludedBindingIDs map[string]bool
 	// ForcePool allows an enforce-mode pool admission to repair a stale
 	// to_legacy marker left by an older binary. It only clears the marker when
 	// neither the legacy primary keys nor their mirrors contain an active lease;

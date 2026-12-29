@@ -66,6 +66,7 @@ func acquireAccountSlotForSelectionWithBinding(
 		Config:             config,
 		RequiredBindingID:  strings.TrimSpace(requiredBindingID),
 		PreferredBindingID: PreferredAccountEgressBindingFromContext(ctx),
+		ExcludedBindingIDs: excludedProxyBindings(ctx, account, requiredBindingID),
 		ForcePool:          true,
 	})
 	if err != nil {
