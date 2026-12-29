@@ -199,6 +199,13 @@ func checkSkydiveLeaseFailure(t *testing.T, recovery string) {
 		require.NotContains(t, fmt.Sprint(fields, w.Header()), "private reason")
 		require.NotContains(t, fmt.Sprint(fields, w.Header()), "insufficient_permissions")
 		require.Equal(t, "permission", fields["upstream_denial"])
+		require.Equal(t, "code", fields["upstream_denial_shape"])
+		require.Equal(t, "access_denied", fields["upstream_denial_reason"])
+		require.EqualValues(t, 0, fields["auto_pool_size"])
+		require.Equal(t, false, fields["sticky_previous_hit"])
+		require.Equal(t, false, fields["sticky_session_hit"])
+		require.Contains(t, fields, "candidate_count")
+		require.Contains(t, fields, "top_k")
 		return
 	}
 	require.Equal(t, 429, w.Code)

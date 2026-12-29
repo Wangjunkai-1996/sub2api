@@ -379,62 +379,121 @@ func (s *OpenAIGatewayService) SkydiveReady(ctx context.Context, target SkydiveT
 }
 
 type SkydiveLeaseResult struct {
-	AccountID          int64
-	UpstreamStatus     int
-	UpstreamDenial     string
-	ProviderSessionRef string
-	LeaseMS            int64
+	AccountID            int64
+	UpstreamStatus       int
+	UpstreamDenial       string
+	UpstreamDenialShape  string
+	UpstreamDenialReason string
+	AutoPoolSize         int
+	CandidateCount       int
+	TopK                 int
+	StickyPreviousHit    bool
+	StickySessionHit     bool
+	ProviderSessionRef   string
+	LeaseMS              int64
 }
 
-// skydiveDenial returns a closed set of audit categories. Never log an
-// upstream body, identifier, arbitrary error code or free-form explanation.
-func skydiveDenial(resp *http.Response) string {
+// Keep the audit vocabulary closed. Never persist upstream text, arbitrary
+// codes, headers or identifiers. Shape describes the evidence, not its cause.
+type skydiveDenialEvidence struct {
+	category, shape, reason string
+}
+
+func skydiveDenial(resp *http.Response) skydiveDenialEvidence {
 	if isCloudflareChallengeResponse(resp.Header.Get("cf-mitigated"), "") {
-		return "challenge"
+		return skydiveDenialEvidence{category: "challenge", shape: "challenge"}
 	}
 	const maxBytes = 8 << 10
 	if resp.ContentLength > maxBytes {
-		return "oversize"
+		return skydiveDenialEvidence{category: "oversize", shape: "oversize"}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return "unreadable"
+		return skydiveDenialEvidence{category: "unreadable", shape: "read_error"}
 	}
 	if len(body) > maxBytes {
-		return "oversize"
+		return skydiveDenialEvidence{category: "oversize", shape: "oversize"}
+	}
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return skydiveDenialEvidence{"unknown", "empty", ""}
 	}
 	if isHTMLResponse(body) {
-		return "html"
+		return skydiveDenialEvidence{category: "html", shape: "html"}
 	}
 	if !json.Valid(body) {
-		return "unknown"
+		if body[0] == '{' || body[0] == '[' || body[0] == '"' {
+			return skydiveDenialEvidence{"unknown", "invalid_json", ""}
+		}
+		return classifySkydiveDenial(string(body), "text")
 	}
-	// Prefer a structured provider code. Accept only exact fallback values,
-	// never infer an account issue from arbitrary prose or a generic HTML page.
-	code := extractUpstreamErrorCode(body)
-	for _, path := range []string{"detail.code", "detail.error.code", "error.type", "detail.type", "detail"} {
-		if code != "" {
+	// A specific but unfamiliar provider code outranks a generic type or prose.
+	if code := extractUpstreamErrorCode(body); code != "" {
+		return classifySkydiveDenial(code, "code")
+	}
+	doc := gjson.ParseBytes(body)
+	if doc.Type == gjson.String {
+		return classifySkydiveDenial(doc.Str, "message")
+	}
+	for _, path := range []string{"detail.code", "detail.error.code", "code", "error_code", "detail.error_code", "error.error_code"} {
+		if v := doc.Get(path); v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
+			return classifySkydiveDenial(v.Str, "code")
+		}
+	}
+	fallback := skydiveDenialEvidence{"unknown", "no_reason", ""}
+	for _, path := range []string{"error.type", "detail.type", "detail.error.type", "type"} {
+		if v := doc.Get(path); v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
+			fallback = classifySkydiveDenial(v.Str, "type")
+			if fallback.category != "unknown" {
+				return fallback
+			}
 			break
 		}
-		if value := gjson.GetBytes(body, path); value.Type == gjson.String {
-			code = strings.TrimSpace(value.Str)
+	}
+	for _, path := range []string{"detail", "detail.message", "detail.error.message", "error.message", "message", "error", "detail.error", "error_description"} {
+		if v := doc.Get(path); v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
+			return classifySkydiveDenial(v.Str, "message")
 		}
 	}
-	switch strings.ToLower(code) {
+	return fallback
+}
+
+// Only exact matches can produce a reason. The constants below are local
+// labels, never a copy of any provider field.
+func classifySkydiveDenial(value, shape string) skydiveDenialEvidence {
+	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "insufficient_permissions", "permission_denied", "permission_error":
-		return "permission"
+		return skydiveDenialEvidence{"permission", shape, "access_denied"}
+	case "missing_scope", "insufficient_scope":
+		return skydiveDenialEvidence{"permission", shape, "scope_required"}
 	case "unsupported_country_region_territory":
-		return "region"
-	case "workspace_disabled", "workspace_deactivated", "account_deactivated":
-		return "account"
-	case "token_expired", "invalid_token", "token_revoked":
-		return "authentication"
+		return skydiveDenialEvidence{"region", shape, "region_unsupported"}
+	case "workspace_disabled", "workspace_deactivated":
+		return skydiveDenialEvidence{"account", shape, "workspace_inactive"}
+	case "account_deactivated":
+		return skydiveDenialEvidence{"account", shape, "account_inactive"}
+	case "token_expired":
+		return skydiveDenialEvidence{"authentication", shape, "expired"}
+	case "invalid_token", "token_revoked":
+		return skydiveDenialEvidence{"authentication", shape, "invalid_or_revoked"}
 	case "insufficient_quota", "usage_limit_reached", "quota_exceeded":
-		return "quota"
-	case "entitlement_required", "feature_not_enabled", "model_not_available", "not_entitled":
-		return "entitlement"
+		return skydiveDenialEvidence{"quota", shape, "usage_limit"}
+	case "skydive_usage_limit_reached", "you have reached your skydive usage limit.", "you have reached your skydive usage limit":
+		return skydiveDenialEvidence{"quota", shape, "skydive_limit"}
+	case "feature_not_enabled", "skydive_not_enabled":
+		return skydiveDenialEvidence{"entitlement", shape, "feature_disabled"}
+	case "skydive is not enabled for this workspace.", "skydive is not enabled for this workspace":
+		return skydiveDenialEvidence{"entitlement", shape, "workspace_feature_disabled"}
+	case "you do not have access to skydive.", "you do not have access to skydive":
+		return skydiveDenialEvidence{"entitlement", shape, "skydive_access_denied"}
+	case "model_not_available":
+		return skydiveDenialEvidence{"entitlement", shape, "model_unavailable"}
+	case "entitlement_required", "not_entitled":
+		return skydiveDenialEvidence{"entitlement", shape, "entitlement_missing"}
+	case "forbidden", "forbidden.", "403 forbidden", "access denied", "access denied.":
+		return skydiveDenialEvidence{"unknown", shape, "generic_denial"}
 	default:
-		return "unknown"
+		return skydiveDenialEvidence{"unknown", shape, "unmapped"}
 	}
 }
 
@@ -468,6 +527,7 @@ func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target Sky
 		if loadErr != nil {
 			return result, loadErr
 		}
+		result.AutoPoolSize = len(pool.accounts)
 		ctx = context.WithValue(s.withOpenAIQuotaAutoPauseContext(ctx), skydivePoolKey{}, pool)
 	} else {
 		_, excluded, err = s.skydiveCandidates(ctx, target)
@@ -476,7 +536,11 @@ func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target Sky
 		return result, err
 	}
 	ctx = WithSkydiveLeaseAdmission(ctx)
-	sel, _, err := s.SelectAccountWithSchedulerForCapability(ctx, &target.GroupID, "", uuid.NewString(), "skydive", excluded, OpenAIUpstreamTransportHTTPSSE, target.capability(), false, false, false)
+	sel, decision, err := s.SelectAccountWithSchedulerForCapability(ctx, &target.GroupID, "", uuid.NewString(), "skydive", excluded, OpenAIUpstreamTransportHTTPSSE, target.capability(), false, false, false)
+	result.CandidateCount = decision.CandidateCount
+	result.TopK = decision.TopK
+	result.StickyPreviousHit = decision.StickyPreviousHit
+	result.StickySessionHit = decision.StickySessionHit
 	if sel != nil && sel.ReleaseFunc != nil {
 		defer sel.ReleaseFunc()
 	}
@@ -555,7 +619,10 @@ func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target Sky
 		// Bound the extra read even on a stalled response. Do not retry the
 		// offer, change accounts, or affect scheduling for unrelated requests.
 		stop := time.AfterFunc(300*time.Millisecond, cancel)
-		result.UpstreamDenial = skydiveDenial(resp)
+		evidence := skydiveDenial(resp)
+		result.UpstreamDenial = evidence.category
+		result.UpstreamDenialShape = evidence.shape
+		result.UpstreamDenialReason = evidence.reason
 		stop.Stop()
 		return result, ErrLiveUnavailable
 	}
