@@ -99,3 +99,85 @@ func TestOpenAIProxyEOFPreferenceAndLastResort(t *testing.T) {
 	require.Zero(t, pick(ctx, map[int64]struct{}{2: {}}), "no repeat failover on the same broken proxy")
 	require.EqualValues(t, 1, pick(WithOpenAIModelDispatchBudget(t.Context()), map[int64]struct{}{2: {}}))
 }
+
+func TestOpenAIProxyEOFRecoveryRamp(t *testing.T) {
+	var c proxyEOFCircuit
+	now := time.Now()
+	for id := int64(1); id <= 5; id++ {
+		c.record(8, id, now)
+	}
+	for _, tt := range []struct {
+		offset  time.Duration
+		allowed int
+	}{{0, 0}, {10 * time.Second, 1}, {15 * time.Second, 4}, {20 * time.Second, 8}} {
+		count := 0
+		for ticket := range uint64(8) {
+			if !c.withhold(8, now.Add(tt.offset), ticket) {
+				count++
+			}
+		}
+		require.Equal(t, tt.allowed, count)
+	}
+	require.True(t, c.record(8, 10, now.Add(11*time.Second)))
+	require.True(t, c.blocked(8, now.Add(20*time.Second)))
+}
+
+func TestOpenAIProxyEOFRequestIsolation(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+	a := openAISchedulerEgressOverflowAccount(40001, 120)
+	b := openAISchedulerEgressOverflowAccount(40002, 120)
+	second := b.EgressBindings[0]
+	second.IsPrimary = false
+	second.Position = 1
+	second.AccountID = a.ID
+	second.BindingID = StableAccountEgressBindingID(a.ID, second.RouteID)
+	a.EgressBindings = append(a.EgressBindings, second)
+	primary := a.EgressBindings[0]
+	g, cache := newOpenAISchedulerEgressOverflowService(t, []Account{a}, 1, func(ctx context.Context, r AccountEgressCacheAcquireRequest, i int) (AccountEgressAcquireResult, error) {
+		require.True(t, r.ExcludedBindingIDs[primary.BindingID])
+		require.False(t, r.ExcludedBindingIDs[second.BindingID])
+		c := r.Config.Candidates[1]
+		return AccountEgressAcquireResult{Status: AccountEgressStatusAcquired, BindingID: c.BindingID, RouteID: c.RouteID, IdentityID: c.IdentityID, ConfigVersion: r.Config.Version, AuthorityRevision: r.Config.AuthorityRevision, LeaseID: r.LeaseID, ActiveTotal: 1, EffectiveCapacity: 2}, nil
+	})
+	c := &g.getOpenAIProxyStreamCircuit().sharedEOF
+	ctx := WithOpenAIModelDispatchBudget(t.Context())
+	g.observeProxyEOF(ctx, &a, io.ErrUnexpectedEOF)
+	require.False(t, c.blocked(*a.ProxyID, time.Now()))
+	p := proxySelectionFrom(c.selectionContext(ctx))
+	require.True(t, p.avoid(*a.ProxyID, a.Proxy, false))
+	require.False(t, p.avoid(*a.ProxyID, a.Proxy, true))
+	require.Nil(t, proxySelectionFrom(c.selectionContext(t.Context())))
+	require.Empty(t, excludedProxyBindings(c.selectionContext(ctx), &a, primary.BindingID))
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			for id := int64(1); id <= 5; id++ {
+				c.record(*a.ProxyID, id, time.Now())
+			}
+			ctx = WithOpenAIModelDispatchBudget(t.Context())
+		}
+		sel, _, err := g.SelectAccountWithScheduler(WithPreferredAccountEgressBinding(ctx, primary.BindingID), nil, "", "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, second.BindingID, sel.Account.SelectedEgress.BindingID)
+		sel.ReleaseFunc()
+	}
+	n, _, _, _ := cache.counts()
+	require.EqualValues(t, 2, n)
+}
+
+func TestOpenAIProxyEOFChatNoDispatchChanges(t *testing.T) {
+	ctx := WithOpenAIProxyEOFTracking(t.Context())
+	require.False(t, HasOpenAIModelDispatchBudget(ctx))
+	g := &OpenAIGatewayService{}
+	c := &g.getOpenAIProxyStreamCircuit().sharedEOF
+	a := openAISchedulerEgressOverflowAccount(40001, 120)
+	for _, id := range []int64{1, 1, 2, 2, 3} {
+		a.ID = id
+		g.observeProxyEOF(ctx, &a, io.ErrUnexpectedEOF)
+		policy := proxySelectionFrom(c.selectionContext(WithOpenAIProxyEOFTracking(ctx)))
+		require.True(t, policy.avoid(*a.ProxyID, a.Proxy, false))
+		require.False(t, policy.avoid(*a.ProxyID+1, a.Proxy, false))
+		require.Equal(t, id == 3, policy.avoid(*a.ProxyID, a.Proxy, true))
+	}
+	require.True(t, c.blocked(*a.ProxyID, time.Now()))
+}

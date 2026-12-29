@@ -169,6 +169,7 @@ var (
 		local eligibleIdentities = {}
 		local effectiveCapacity = 0
 		local primaryIdentityIndex = 0
+		local excluded = ARGV[18 + candidateCount * 9]
 		local offset = 18
 		for candidateIndex = 1, candidateCount do
 			local candidate = {
@@ -185,6 +186,10 @@ var (
 			local expectedMapping = candidate.identityHash .. ':' .. ARGV[offset + 7] .. ':' .. candidate.routeID
 			if redis.call('HGET', configKey, 'binding:' .. candidate.bindingHash) ~= expectedMapping then
 				return {'CONFIG_STALE', '', '0', '', activeTotal, effectiveCapacity, redis.call('ZCARD', waitersKey), nowMillis, storedVersion, storedAuthorityRevision}
+			end
+			-- Validate the durable mapping before applying the optional request mask.
+			if excluded and string.sub(excluded, candidateIndex, candidateIndex) == '1' then
+				candidate.healthy = 0
 			end
 			candidates[candidateIndex] = candidate
 			if candidate.primary == 1 then
@@ -894,6 +899,16 @@ func (c *concurrencyCache) AcquireAccountEgress(
 			)
 		}
 
+		if len(request.ExcludedBindingIDs) > 0 {
+			mask := make([]byte, len(candidates))
+			for i, candidate := range candidates {
+				mask[i] = '0'
+				if request.ExcludedBindingIDs[candidate.BindingID] {
+					mask[i] = '1'
+				}
+			}
+			args = append(args, string(mask))
+		}
 		raw, runErr := accountEgressAcquireScript.Run(ctx, c.rdb, keys, args...).Result()
 		if runErr != nil {
 			return service.AccountEgressAcquireResult{}, runErr

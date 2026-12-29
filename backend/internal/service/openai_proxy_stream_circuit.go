@@ -116,6 +116,9 @@ func (s *OpenAIGatewayService) getOpenAIProxyStreamCircuit() *openAIProxyStreamC
 	s.openaiProxyStreamCircuitOnce.Do(func() {
 		if s.openaiProxyStreamCircuit == nil {
 			s.openaiProxyStreamCircuit = newOpenAIProxyStreamCircuit(resolveOpenAIProxyStreamCircuitSettings(s))
+			if s.cfg != nil && !s.openaiProxyStreamCircuit.settings.disabled {
+				s.openaiProxyStreamCircuit.sharedEOF.pressure.path = s.cfg.Gateway.OpenAIProxyStreamCircuit.PressureFile
+			}
 		}
 	})
 	return s.openaiProxyStreamCircuit
@@ -368,9 +371,18 @@ func openAIProxyStreamQuarantineBypassed(ctx context.Context) bool {
 
 func (s *OpenAIGatewayService) isOpenAIProxyStreamQuarantined(ctx context.Context, account *Account) bool {
 	// An enforce-mode pool may admit a healthy route other than the primary
-	// mirror. Evaluate its circuit only after the actual route is selected.
+	// mirror. Skip entirely only if every bound route would be withheld.
 	if account != nil && account.SelectedEgress == nil && account.LegacyEgressAdmission == nil &&
 		accountUsesEnforcedEgressPool(ctx, s.settingService, account) {
+		if p := proxySelectionFrom(ctx); p != nil && len(account.EgressBindings) > 0 && RequiredAccountEgressBindingFromContext(ctx) == "" {
+			bypass := openAIProxyStreamQuarantineBypassed(ctx)
+			for _, binding := range account.EgressBindings {
+				if !p.avoidRoute(binding.Route, bypass) {
+					return false
+				}
+			}
+			return true
+		}
 		return false
 	}
 	key, ok := openAIProxyStreamCircuitKeyForAccount(account)
@@ -379,7 +391,13 @@ func (s *OpenAIGatewayService) isOpenAIProxyStreamQuarantined(ctx context.Contex
 	}
 	bypass := openAIProxyStreamQuarantineBypassed(ctx)
 	circuit := s.getOpenAIProxyStreamCircuit()
-	return circuit != nil && (circuit.sharedEOF.avoid(ctx, key.proxyID, bypass) || !bypass && circuit.isBlocked(key, time.Now()))
+	if policy := proxySelectionFrom(ctx); policy != nil {
+		_, proxy, _ := openAIEffectiveProxyAttribution(account)
+		if policy.avoid(key.proxyID, proxy, bypass) {
+			return true
+		}
+	}
+	return circuit != nil && !bypass && circuit.isBlocked(key, time.Now())
 }
 
 // logOpenAIProxyStreamQuarantineFailOpen emits a rate-limited warning when a

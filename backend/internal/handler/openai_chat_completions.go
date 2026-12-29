@@ -179,6 +179,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	// 分组利润控制：chat completions 文本入口请求级装门并固定 pricingAt。
 	ccPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	if requestPlatform == service.PlatformOpenAI {
+		ccPricingCtx = service.WithOpenAIProxyEOFTracking(ccPricingCtx)
 		ccPricingCtx = service.WithOpenAIPlusSession(ccPricingCtx, apiKey, forwardModel, promptCacheKey)
 	}
 	c.Request = c.Request.WithContext(ccPricingCtx)

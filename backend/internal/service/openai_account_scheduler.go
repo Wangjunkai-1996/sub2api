@@ -3058,9 +3058,9 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBeforeCyberCooldown(
 	// special endpoints and the independent 429/Candy admission gates.
 	if previousResponseID == "" && requiredImageCapability == "" && RequiredAccountEgressBindingFromContext(ctx) == "" &&
 		(requiredCapability == "" || requiredCapability == OpenAIEndpointCapabilityResponses || requiredCapability == OpenAIEndpointCapabilityChatCompletions) &&
-		NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI && s.getOpenAIProxyStreamCircuit().sharedEOF.latestUntil.Load() > time.Now().UnixNano() {
+		NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI {
 		if _, image := openAIImageSizeRoutingFromContext(ctx); !image {
-			ctx = context.WithValue(ctx, avoidSharedProxyEOF{}, new(atomic.Bool))
+			ctx = s.getOpenAIProxyStreamCircuit().sharedEOF.selectionContext(ctx)
 		}
 	}
 	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
@@ -3078,7 +3078,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBeforeCyberCooldown(
 		return selection, decision, err
 	}
 	blocked := s.getOpenAIProxyStreamCircuit().activeBlockCount(time.Now())
-	if hit, _ := ctx.Value(avoidSharedProxyEOF{}).(*atomic.Bool); hit != nil && hit.Load() {
+	if policy := proxySelectionFrom(ctx); policy != nil && policy.hit.Load() {
 		blocked++
 	}
 	if blocked == 0 {

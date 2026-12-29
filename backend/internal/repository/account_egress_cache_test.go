@@ -1148,3 +1148,26 @@ func TestAccountEgressThreeIdentitiesProvideNineIndependentSlots(t *testing.T) {
 		third.IdentityID:  3,
 	}, load.IdentityLoads)
 }
+
+func TestAccountEgressRequestMaskDoesNotMutatePool(t *testing.T) {
+	cache, _ := newAccountEgressCacheTest(t)
+	a := accountEgressTestCandidate(0, 41, "ip:a")
+	b := accountEgressTestCandidate(1, 42, "ip:b")
+	config := accountEgressTestConfig(3001, 1, 0, a, b)
+	syncAccountEgressTestConfig(t, cache, config)
+	mask := map[string]bool{a.BindingID: true}
+	pick := func(id, required string) service.AccountEgressAcquireResult {
+		result, err := cache.AcquireAccountEgress(t.Context(), service.AccountEgressCacheAcquireRequest{
+			AccountEgressAcquireRequest: service.AccountEgressAcquireRequest{Config: config, LeaseID: id, RequiredBindingID: required, PreferredBindingID: a.BindingID, ExcludedBindingIDs: mask},
+			LeaseTTL:                    service.AccountEgressLeaseTTL, WaiterTTL: time.Minute})
+		require.NoError(t, err)
+		return result
+	}
+	require.Equal(t, service.AccountEgressStatusRequiredBindingUnavailable, pick("pinned", a.BindingID).Status)
+	result := pick("spare", "")
+	require.Equal(t, b.BindingID, result.BindingID)
+	releaseAccountEgressTest(t, cache, config, result)
+	mask[b.BindingID] = true
+	require.Equal(t, service.AccountEgressStatusNoEligibleEgress, pick("none", "").Status)
+	require.Equal(t, a.BindingID, acquireAccountEgressTest(t, cache, config, "fresh", "", a.BindingID).BindingID)
+}
