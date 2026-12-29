@@ -41,6 +41,7 @@ func (s *AccountTestService) SetCandyAuto(ctx context.Context, ids []int64, enab
 }
 
 func parkCandy(ctx context.Context, q redis.Pipeliner, id int64) {
+	clearCandyTurn(ctx, q, id)
 	q.ZRem(ctx, candyRetry, id)
 	q.ZRem(ctx, candyReviews, id)
 	q.Del(ctx, candyKey("review", id))

@@ -102,12 +102,7 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 		return err
 	}
 	if s.candyRedis != nil {
-		if p.Enabled {
-			err = s.candyRedis.Del(ctx, candyDisabled).Err()
-		} else {
-			err = s.candyRedis.Set(ctx, candyDisabled, 1, 0).Err()
-		}
-		if err != nil {
+		if err = s.syncCandyAdmission(ctx, p); err != nil {
 			return err
 		}
 	}
@@ -117,6 +112,8 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 // State tracks reasoning independently of transport errors. Skips don't extend
 // evidence lifetimes or change the consecutive-answer window.
 type CandyState struct {
+	PlusLateness int   `json:"plus_lateness,omitempty"`
+	PlusHeldAt   int64 `json:"plus_held_at,omitempty"`
 	// ReviewID binds recovery progress to one rate-limit incident. The Redis
 	// marker is read before probing and compared again at commit.
 	ReviewID       string `json:"review_id,omitempty"`
@@ -161,6 +158,7 @@ func (st *CandyState) expire(now int64) {
 		st.Since = 0
 		st.Status = "unknown"
 		st.ValidAt = 0
+		st.PlusHeldAt = 0
 		st.LastResult = ""
 		st.Wrong = 0
 		st.Passed = 0

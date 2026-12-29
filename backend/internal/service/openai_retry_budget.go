@@ -48,6 +48,7 @@ type openAIModelDispatchBudget struct {
 	mu       sync.Mutex
 	entryCtx context.Context
 	attempts int
+	proxyEOF map[int64]bool
 }
 
 // WithOpenAIModelDispatchBudget bounds model dispatches across account changes

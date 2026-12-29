@@ -15,6 +15,7 @@
       <p v-if="state.auto_stopped" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'stoppedHint') }}</p>
       <p v-else-if="data.paused" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'diagnosticHint') }}</p>
       <p v-if="state.review_pending" role="status" class="text-amber-700 dark:text-amber-300">{{ t(k + 'reviewPending') }}</p>
+      <p v-else-if="state.plus_held_at" role="status" class="text-amber-700 dark:text-amber-300">{{ t(k + 'plusHold') }}</p>
       <p v-if="state.failures >= 3" role="status" class="text-amber-700 dark:text-amber-300">{{ t(k + 'errors', { n: state.failures }) }}</p>
       <div class="flex flex-wrap gap-3 border-b border-gray-200 dark:border-dark-600">
         <button v-for="item in tabs" :key="item" type="button" :aria-pressed="tab === item" class="border-b-2 py-2"
@@ -41,7 +42,7 @@
     </div>
     <template #footer>
       <div class="flex flex-wrap justify-end gap-2">
-        <button v-if="state?.protection" type="button" class="btn btn-secondary" :disabled="busy" @click="release">{{ t(k + 'release') }}</button>
+        <button v-if="state?.protection || state?.plus_held_at" type="button" class="btn btn-secondary" :disabled="busy" @click="release">{{ t(k + 'release') }}</button>
         <button type="button" class="btn btn-primary" :disabled="busy || !data" @click="load(onlyCheck ? 'diagnostic' : 'manual')">
           {{ t(k + (onlyCheck ? 'diagnostic' : 'retest')) }}
         </button>

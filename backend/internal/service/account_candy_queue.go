@@ -77,6 +77,7 @@ redis.call("SET",KEYS[1],ARGV[3],"EX",75)
 redis.call("ZADD",KEYS[2],now+75,id)
 if op=="auto" then
  redis.call("ZREM",KEYS[5],id)
+ if KEYS[7] then redis.call("ZREM",KEYS[7],id) end
  redis.call("ZADD",KEYS[3],now+75,id)
  redis.call("ZADD",KEYS[6],"XX",now+75,id)
 end
@@ -94,13 +95,14 @@ return 0`)
 // Never overwrite a live v1 claim. Reserve the next round before the boundary
 // even while waiting for a v1 round to finish or when monitoring is disabled.
 // Rollback replicas still run cron. Fence v2/v3 so their scheduled checks cannot
-// bypass the new recovery rules. A rollback without v4
+// bypass the new recovery rules. Fence v4 writers as well so a busy
+// retry cannot discard a Plus reservation. A rollback without v5
 // workers can take over again within 40 seconds.
 var fenceCandyRound = redis.NewScript(`
 local function reserve(key)
  local v=redis.call("GET",key)
- if v and v~="reserved" and v~="v2" and v~="v3" and v~="v4" then return 0 end
- redis.call("SET",key,"v4","EX",40)
+ if v and v~="reserved" and v~="v2" and v~="v3" and v~="v4" and v~="v5" then return 0 end
+ redis.call("SET",key,"v5","EX",40)
  return 1
 end
 if KEYS[2] then reserve(KEYS[2]) end
@@ -133,7 +135,7 @@ func (s *AccountTestService) legacyCandyRoundActive(ctx context.Context, now tim
 		if err != nil {
 			return false, err
 		}
-		if value != "" && value != "v2" && value != "v3" && value != "v4" && value != "reserved" {
+		if value != "" && value != "v2" && value != "v3" && value != "v4" && value != "v5" && value != "reserved" {
 			return true, nil
 		}
 	}
@@ -165,8 +167,11 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 	defer cancel()
 	r := s.candyRedis
 	token := uuid.NewString()
+	if op == "auto" || op == "manual" {
+		token = candyProbeToken + token
+	}
 	lock := candyKey("lock", id)
-	ok, err := claimCandy.Run(ctx, r, []string{lock, candyLeases, candyDue, candyKey("manual", id), candyRetry, candyReviews}, time.Now().Unix(), id, token, op).Int()
+	ok, err := claimCandy.Run(ctx, r, []string{lock, candyLeases, candyDue, candyKey("manual", id), candyRetry, candyReviews, candyPlusTurns}, time.Now().Unix(), id, token, op).Int()
 	if err != nil {
 		return err
 	}
@@ -187,6 +192,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 			r.ZRem(ctx, candyDue, id)
 			r.ZRem(ctx, candyRetry, id)
 			r.ZRem(ctx, candyReviews, id)
+			clearCandyTurn(ctx, r, id)
 			r.Del(ctx, candyKey("review", id))
 			r.SRem(ctx, candyIdle, id)
 		}
@@ -216,7 +222,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 	}
 	switch {
 	case op == "release":
-		if st.Since == 0 {
+		if st.Since == 0 && !(singleSlotPlus(a) && st.plusHoldSince() != 0) {
 			return infraerrors.Conflict("CANDY_NOT_PROTECTED", "Account is not degraded")
 		}
 		c.Status = "released"
@@ -224,7 +230,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 	case st.review != "" && st.reviewDeadline() > now.Unix() && !candyDiagnosticOnly(a) && !a.IsRateLimited():
 		c.Reason = "recovery"
 		c.retryAt = st.reviewDeadline()
-	case op == "auto" && st.review == "" && st.Since == 0 && st.Status != "recovering" && st.Status != "suspect" && st.LastResult != "degraded" && st.LastAt > 0 && !last.IsZero() && now.Sub(last) >= time.Duration(p.IdleMinutes)*time.Minute:
+	case op == "auto" && st.review == "" && st.Since == 0 && st.PlusHeldAt == 0 && st.Status != "recovering" && st.Status != "suspect" && st.LastResult != "degraded" && st.LastAt > 0 && !last.IsZero() && now.Sub(last) >= time.Duration(p.IdleMinutes)*time.Minute:
 		c.Reason = "idle"
 	case s.openaiGatewayService == nil || s.openaiGatewayService.concurrencyService == nil:
 		return errCandyUnavailable
@@ -236,6 +242,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 		}
 	}
 	c.Manual = op != "auto"
+	c.singlePlus = singleSlotPlus(a)
 	persist, stop := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
 	defer stop()
 	// The account was edited between the initial lookup and the preflight
@@ -303,6 +310,7 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 	now := time.Now().Unix()
 	before := st
 	st.advance(*c, p, now)
+	st.advancePlus(*c, before, p, now)
 	st.review = before.review
 	st.ReviewPending = st.review != "" && !(c.Status == "passed" && st.Status == "normal")
 	if c.newReview {
@@ -317,6 +325,10 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 	if !st.ReviewPending {
 		st.ReviewID = ""
 	}
+	st.PlusLateness = 0
+	if c.singlePlus {
+		st.PlusLateness = st.plusLateness(p, now)
+	}
 	c.State = st.displayStatus()
 	if before.displayStatus() != c.State || c.Status == "released" {
 		c.Previous = before.displayStatus()
@@ -330,6 +342,7 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 		return err
 	}
 	return s.saveCandyState(ctx, id, token, st, before.review, func(q redis.Pipeliner) {
+		saveCandyPlus(ctx, q, id, st, *c, p)
 		appendCandySample(ctx, q, id, c.At, "events", event, 200)
 		if c.valid() {
 			appendCandySample(ctx, q, id, c.At, "valid", event, candyHistoryLimit)
@@ -342,7 +355,9 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 		if before.AutoStopped {
 			parkCandy(ctx, q, id)
 		}
-		if st.Since != before.Since || (st.Status == "suspect") != (before.Status == "suspect") {
+		refreshPlus := st.PlusLateness != before.PlusLateness || st.PlusHeldAt != before.PlusHeldAt ||
+			c.singlePlus && c.valid() && before.plusLateness(p, now) > 0
+		if refreshPlus || st.Since != before.Since || (st.Status == "suspect") != (before.Status == "suspect") {
 			q.Set(ctx, candyDirty, 1, candyLifetime)
 		}
 	})
@@ -514,7 +529,7 @@ func (s *AccountTestService) tickCandy(now time.Time) {
 func (s *AccountTestService) dispatchCandy(ctx context.Context, now time.Time) error {
 	r := s.candyRedis
 	// A v2 replica can still win its own tick before seeing the round fence.
-	won, err := r.SetNX(ctx, candyKey("tick:v4", now.Unix()/10), 1, 20*time.Second).Result()
+	won, err := r.SetNX(ctx, candyKey("tick:v5", now.Unix()/10), 1, 20*time.Second).Result()
 	if err != nil || !won {
 		s.refreshCandyPolicy(ctx)
 		return err
@@ -527,15 +542,16 @@ func (s *AccountTestService) dispatchCandy(ctx context.Context, now time.Time) e
 	if err != nil {
 		return err
 	}
+	if err = s.syncCandyAdmission(ctx, p); err != nil {
+		return err
+	}
 	if !p.Enabled {
-		r.Set(ctx, candyDisabled, 1, 0)
 		r.Del(ctx, candyPolicyKey)
 		if s.openaiGatewayService != nil {
 			s.openaiGatewayService.candyPolicy.Store(nil)
 		}
 		return nil
 	}
-	r.Del(ctx, candyDisabled)
 	full, err := r.SetNX(ctx, fmt.Sprintf("account:candy:sync:%d", now.Unix()/180), 1, 4*time.Minute).Result()
 	if err != nil {
 		return err

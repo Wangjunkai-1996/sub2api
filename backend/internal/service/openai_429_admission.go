@@ -52,7 +52,11 @@ func (s *OpenAIGatewayService) AdmitOpenAI429Selection(ctx context.Context, sele
 	account := selection.Account
 	review := selection.candyReviewRequired || (ctx != nil && ctx.Value(candyReviewContextKey{}) != nil)
 	if s != nil && review && (selection.candyReviewRequired || account.OpenAI429Attempt == nil) {
-		if err := s.checkCandyReview(ctx, account); err != nil {
+		group := selection.candyReviewGroup
+		if !selection.candyReviewRequired {
+			group, _ = ctx.Value(candyReviewContextKey{}).(int64)
+		}
+		if err := s.checkCandyGroupReview(ctx, account, group); err != nil {
 			return err
 		}
 	}

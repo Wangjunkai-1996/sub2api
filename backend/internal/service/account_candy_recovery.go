@@ -38,10 +38,12 @@ redis.call('ZADD',KEYS[3],due,id)
 redis.call('ZADD',KEYS[4],due,id)
 redis.call('ZREM',KEYS[5],id)
 redis.call('SREM',KEYS[6],id)
+redis.call('ZREM',KEYS[7],id)
+redis.call('DEL',KEYS[8])
 return 1`)
 
 func candyReviewKeys(id int64) []string {
-	return []string{candyDisabled, candyKey("review", id), candyDue, candyReviews, candyRetry, candyIdle}
+	return []string{candyDisabled, candyKey("review", id), candyDue, candyReviews, candyRetry, candyIdle, candyPlusTurns, candyKey("turn", id)}
 }
 
 func candyReviewEligible(a *Account) bool {
@@ -107,15 +109,24 @@ type candyReviewContextKey struct{}
 // Only the selected account needs a lookup. Do not rely on the periodic
 // policy snapshot: it can predate the limit or omit a cooling account.
 func (s *OpenAIGatewayService) checkCandyReview(ctx context.Context, a *Account) error {
+	group, _ := ctx.Value(candyReviewContextKey{}).(int64)
+	return s.checkCandyGroupReview(ctx, a, group)
+}
+
+func (s *OpenAIGatewayService) checkCandyGroupReview(ctx context.Context, a *Account, group int64) error {
 	checks := s.candyChecks.Load()
 	if checks == nil || !candyReviewEligible(a) {
 		return nil
 	}
-	values, err := checks.candyRedis.MGet(ctx, candyKey("review", a.ID), candyDisabled).Result()
+	keys := []string{candyKey("review", a.ID), candyDisabled}
+	if singleSlotPlus(a) {
+		keys = append(keys, candyKey("lock", a.ID), candyKey("turn", a.ID), candyKey("state", a.ID), candyPlusPools)
+	}
+	values, err := checks.candyRedis.MGet(ctx, keys...).Result()
 	if err != nil {
 		return errors.Join(ErrOpenAI429RecoveryUnavailable, err)
 	}
-	if values[0] != nil && values[1] == nil {
+	if values[1] == nil && (values[0] != nil || len(values) > 2 && candyPlusBlocked(a, group, values[2:])) {
 		return &OpenAI429CooldownError{RetryAfter: time.Second}
 	}
 	return nil
@@ -130,11 +141,24 @@ func (s *AccountTestService) tickCandyReviews(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	r := s.candyRedis
-	ids, err := r.ZRangeByScore(ctx, candyReviews, &redis.ZRangeBy{Min: "-inf", Max: strconv.FormatInt(now.Unix(), 10), Count: 30}).Result()
+	due := &redis.ZRangeBy{Min: "-inf", Max: strconv.FormatInt(now.Unix(), 10), Count: 30}
+	q := r.Pipeline()
+	reviews := q.ZRangeByScore(ctx, candyReviews, due)
+	turns := q.ZRangeByScore(ctx, candyPlusTurns, &redis.ZRangeBy{Min: due.Min, Max: due.Max, Count: 6})
+	_, err := q.Exec(ctx)
+	ids := reviews.Val()
+	// Keep the fast path exclusively for recovery while a review is due.
+	if err == nil && len(ids) == 0 && len(turns.Val()) > 0 {
+		active, e := r.ZCount(ctx, candyLeases, "("+due.Max, "+inf").Result()
+		if e != nil || active >= 24 {
+			return
+		}
+		ids = turns.Val()[:min(len(turns.Val()), 24-int(active))]
+	}
 	if err != nil || len(ids) == 0 {
 		return
 	}
-	if won, err := r.SetNX(ctx, candyKey("review_tick", now.Unix()), 1, 3*time.Second).Result(); err != nil || !won {
+	if won, err := r.SetNX(ctx, candyKey("review_tick:v5", now.Unix()), 1, 3*time.Second).Result(); err != nil || !won {
 		return
 	}
 	p, err := s.CandySettings(ctx)

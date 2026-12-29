@@ -1,6 +1,6 @@
 <template>
   <button type="button" class="mt-1 block w-[218px] rounded text-left text-xs tabular-nums text-gray-600 hover:bg-gray-100 focus-visible:outline-primary-500 dark:text-dark-300 dark:hover:bg-dark-700"
-    :aria-label="[name, t('admin.accounts.candy.title'), status, rate, timing].join(' · ')" @click.stop="$emit('open')">
+    :aria-label="[name, t('admin.accounts.candy.title'), status, rate, timing, plusHold].filter(Boolean).join(' · ')" @click.stop="$emit('open')">
     <span class="flex items-center justify-between gap-1">
       <span>{{ t('admin.accounts.candy.short') }}</span>
       <span class="font-medium" :class="state?.review_pending ? 'text-amber-700 dark:text-amber-300' : color" :title="t('admin.accounts.candy.accountStatus')">{{ status }}</span>
@@ -15,6 +15,7 @@
       <span>{{ streak }}</span>
       <span :title="state.last_at ? new Date(state.last_at * 1000).toLocaleString() : ''">{{ timing }}</span>
     </span>
+    <span v-if="plusHold" class="block text-amber-700 dark:text-amber-300">{{ plusHold }}</span>
     <span v-if="state?.protection" class="text-amber-700 dark:text-amber-300">
       {{ t('admin.accounts.candy.' + state.protection) }} · {{ elapsed(state.protected_at) }}
     </span>
@@ -40,6 +41,7 @@ const valid = computed(() => props.checks.filter(c => ['passed', 'calculation', 
 const rate = computed(() => valid.value.length ? (100 * valid.value.filter(c => c.status === 'passed').length / valid.value.length).toFixed(1) + '%' : '—')
 const key = computed(() => (props.state?.failures ?? 0) >= 3 ? 'error' : props.state?.status ?? 'unknown')
 const status = computed(() => t('admin.accounts.candy.' + (props.state?.review_pending ? 'reviewPending' : key.value)))
+const plusHold = computed(() => props.state?.plus_held_at && !props.state.review_pending ? t('admin.accounts.candy.plusHold') : '')
 const color = computed(() => ({
   normal: 'text-emerald-700 dark:text-emerald-300', suspect: 'text-amber-700 dark:text-amber-300',
   degraded: 'text-red-700 dark:text-red-300', recovering: 'text-blue-700 dark:text-blue-300',

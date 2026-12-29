@@ -681,6 +681,7 @@ type AccountWaitPlan struct {
 
 type AccountSelectionResult struct {
 	candyReviewRequired bool
+	candyReviewGroup    int64
 	Account             *Account
 	Egress              *ResolvedAccountEgress
 	Acquired            bool
