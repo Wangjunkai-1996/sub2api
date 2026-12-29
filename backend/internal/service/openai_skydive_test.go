@@ -389,6 +389,7 @@ func TestSkydiveAutoSingleOffer(t *testing.T) {
 	}{
 		{"ready second", 201, map[int64]time.Duration{8: time.Minute}, 9, false},
 		{"ready first", 201, map[int64]time.Duration{9: time.Minute}, 8, false},
+		{"no retry after 403", 403, nil, 0, false},
 		{"no retry after 429", 429, nil, 0, false},
 		{"no retry after 503", 503, nil, 0, false},
 		{"removed after probe", 201, map[int64]time.Duration{9: time.Minute}, 8, true},
@@ -472,4 +473,33 @@ func TestSkydiveAutoProbeDoesNotTriggerQuotaReset(t *testing.T) {
 	require.True(t, paused)
 	_, notified = openAIAutoResetSchedulerNotifiedAt.Load(a.ID)
 	require.True(t, notified)
+}
+
+func TestSkydiveDenial(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, mitigated, category string
+	}{
+		{"permission", `{"error":{"code":"insufficient_permissions"}}`, "", "permission"},
+		{"region", `{"error":{"code":"unsupported_country_region_territory"}}`, "", "region"},
+		{"account", `{"error":{"code":"workspace_disabled"}}`, "", "account"},
+		{"quota", `{"error":{"code":"insufficient_quota"}}`, "", "quota"},
+		{"entitlement", `{"error":{"code":"feature_not_enabled"}}`, "", "entitlement"},
+		{"edge", "<html>denied</html>", "challenge", "challenge"},
+		{"unknown", `{"error":{"code":"fixture-private","message":"permission_denied"}}`, "", "unknown"},
+		{"html", "<html>cf-</html>", "", "html"},
+		{"detail", `{"detail":{"code":"not_entitled"}}`, "", "entitlement"},
+		{"type", `{"error":{"type":"insufficient_quota"}}`, "", "quota"},
+		{"auth", `{"detail":"token_expired"}`, "", "authentication"},
+		{"generic", `{"detail":"Forbidden"}`, "", "unknown"},
+		{"precedence", `{"error":{"code":"unrecognized","type":"permission_error"}}`, "", "unknown"},
+		{"malformed", `{"error":{"code":"permission_denied"}`, "", "unknown"},
+		{"oversize", `{"error":{"code":"permission_denied"}}` + strings.Repeat(" ", 16384), "", "oversize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := strings.NewReader(tc.body)
+			resp := &http.Response{StatusCode: 403, ContentLength: -1, Header: http.Header{"Cf-Mitigated": {tc.mitigated}}, Body: io.NopCloser(input)}
+			require.Equal(t, tc.category, skydiveDenial(resp))
+			require.LessOrEqual(t, len(tc.body)-input.Len(), 8193)
+		})
+	}
 }

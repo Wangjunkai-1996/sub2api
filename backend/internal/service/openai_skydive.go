@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
 
 const OpenAIEndpointCapabilitySkydive OpenAIEndpointCapability = "skydive"
@@ -380,8 +381,61 @@ func (s *OpenAIGatewayService) SkydiveReady(ctx context.Context, target SkydiveT
 type SkydiveLeaseResult struct {
 	AccountID          int64
 	UpstreamStatus     int
+	UpstreamDenial     string
 	ProviderSessionRef string
 	LeaseMS            int64
+}
+
+// skydiveDenial returns a closed set of audit categories. Never log an
+// upstream body, identifier, arbitrary error code or free-form explanation.
+func skydiveDenial(resp *http.Response) string {
+	if isCloudflareChallengeResponse(resp.Header.Get("cf-mitigated"), "") {
+		return "challenge"
+	}
+	const maxBytes = 8 << 10
+	if resp.ContentLength > maxBytes {
+		return "oversize"
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return "unreadable"
+	}
+	if len(body) > maxBytes {
+		return "oversize"
+	}
+	if isHTMLResponse(body) {
+		return "html"
+	}
+	if !json.Valid(body) {
+		return "unknown"
+	}
+	// Prefer a structured provider code. Accept only exact fallback values,
+	// never infer an account issue from arbitrary prose or a generic HTML page.
+	code := extractUpstreamErrorCode(body)
+	for _, path := range []string{"detail.code", "detail.error.code", "error.type", "detail.type", "detail"} {
+		if code != "" {
+			break
+		}
+		if value := gjson.GetBytes(body, path); value.Type == gjson.String {
+			code = strings.TrimSpace(value.Str)
+		}
+	}
+	switch strings.ToLower(code) {
+	case "insufficient_permissions", "permission_denied", "permission_error":
+		return "permission"
+	case "unsupported_country_region_territory":
+		return "region"
+	case "workspace_disabled", "workspace_deactivated", "account_deactivated":
+		return "account"
+	case "token_expired", "invalid_token", "token_revoked":
+		return "authentication"
+	case "insufficient_quota", "usage_limit_reached", "quota_exceeded":
+		return "quota"
+	case "entitlement_required", "feature_not_enabled", "model_not_available", "not_entitled":
+		return "entitlement"
+	default:
+		return "unknown"
+	}
 }
 
 // SkydiveReference correlates high-entropy identifiers without logging the
@@ -496,6 +550,14 @@ func (s *OpenAIGatewayService) ServeSkydiveLease(ctx context.Context, target Sky
 			}
 		}
 		return result, &OpenAI429CooldownError{RetryAfter: delay}
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		// Bound the extra read even on a stalled response. Do not retry the
+		// offer, change accounts, or affect scheduling for unrelated requests.
+		stop := time.AfterFunc(300*time.Millisecond, cancel)
+		result.UpstreamDenial = skydiveDenial(resp)
+		stop.Stop()
+		return result, ErrLiveUnavailable
 	}
 	if resp.StatusCode != http.StatusCreated {
 		return result, ErrLiveUnavailable
