@@ -3,7 +3,7 @@
     :aria-label="[name, t('admin.accounts.candy.title'), status, rate, timing].join(' · ')" @click.stop="$emit('open')">
     <span class="flex items-center justify-between gap-1">
       <span>{{ t('admin.accounts.candy.short') }}</span>
-      <span class="font-medium" :class="color" :title="t('admin.accounts.candy.accountStatus')">{{ status }}</span>
+      <span class="font-medium" :class="state?.review_pending ? 'text-amber-700 dark:text-amber-300' : color" :title="t('admin.accounts.candy.accountStatus')">{{ status }}</span>
       <span :title="t('admin.accounts.candy.hint')">{{ rate }} ({{ valid.length }})</span>
     </span>
     <span class="my-1 grid h-3 grid-cols-[repeat(60,1fr)] items-end" role="group" :aria-label="t('admin.accounts.candy.hint')">
@@ -39,7 +39,7 @@ const now = computed(() => (props.now ?? clock.value) / 1000)
 const valid = computed(() => props.checks.filter(c => ['passed', 'calculation', 'format'].includes(c.status)).slice(-60))
 const rate = computed(() => valid.value.length ? (100 * valid.value.filter(c => c.status === 'passed').length / valid.value.length).toFixed(1) + '%' : '—')
 const key = computed(() => (props.state?.failures ?? 0) >= 3 ? 'error' : props.state?.status ?? 'unknown')
-const status = computed(() => t('admin.accounts.candy.' + key.value))
+const status = computed(() => t('admin.accounts.candy.' + (props.state?.review_pending ? 'reviewPending' : key.value)))
 const color = computed(() => ({
   normal: 'text-emerald-700 dark:text-emerald-300', suspect: 'text-amber-700 dark:text-amber-300',
   degraded: 'text-red-700 dark:text-red-300', recovering: 'text-blue-700 dark:text-blue-300',
@@ -57,7 +57,7 @@ const elapsed = (at?: number) => at ? t('admin.accounts.candy.minutes', { n: Mat
 const timing = computed(() => {
   const s = props.state
   if (s?.auto_stopped) return t('admin.accounts.candy.stopped')
-  if (s?.next_at && (s.status !== 'normal' || s.failures)) {
+  if (s?.next_at && (s.review_pending || s.status !== 'normal' || s.failures)) {
     const n = Math.ceil(s.next_at - now.value)
     if (n >= 120) return t('admin.accounts.candy.retryMinutes', { n: Math.ceil(n / 60) })
     return n > 0 ? t('admin.accounts.candy.retryIn', { n }) : t('admin.accounts.candy.due')

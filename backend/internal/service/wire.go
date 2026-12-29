@@ -309,6 +309,9 @@ func ProvideAccountTestService(
 		tlsFPProfileService,
 	)
 	service.candyRedis = redisClient
+	if openAIGatewayService != nil && redisClient != nil {
+		openAIGatewayService.candyChecks.Store(service)
+	}
 	service.agentIdentityWS = openAIGatewayService
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)

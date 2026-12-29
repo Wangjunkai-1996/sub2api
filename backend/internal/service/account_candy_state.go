@@ -13,7 +13,7 @@ import (
 const candySettingsKey = "openai_candy_settings"
 const candyLifetime = 7 * 24 * time.Hour
 const candyWindow = 30 * 60
-const candyConfirmedInterval = 30 * 60
+const candyLegacyInterval = 30 * 60
 
 type CandySettings struct {
 	GroupRouting    CandyGroupRouting `json:"group_routing"`
@@ -31,12 +31,17 @@ type CandySettings struct {
 	BurstGuard      bool              `json:"burst_guard"`
 }
 
+type storedCandySettings struct {
+	CandySettings
+	CadenceVersion int `json:"cadence_version"`
+}
+
 func defaultCandySettings() CandySettings {
 	return CandySettings{
 		// GPT - Plus. Empty lists leave the current memberships untouched.
 		GroupRouting: CandyGroupRouting{Enabled: true, Normal: []int64{}, Suspect: []int64{}, Degraded: []int64{13}},
 		Enabled:      true, Mode: "monitor", Wrong: 3, Recovery: 3,
-		NormalMinutes: 3, MaxMinutes: 18, RetrySeconds: 30, DegradedMinutes: 5, IdleMinutes: 60,
+		NormalMinutes: 1, MaxMinutes: 5, RetrySeconds: 30, DegradedMinutes: 5, IdleMinutes: 60,
 		MaxPercent: 30, MinAvailable: 1, BurstGuard: true,
 	}
 }
@@ -67,8 +72,14 @@ func (s *AccountTestService) CandySettings(ctx context.Context) (CandySettings, 
 	if strings.TrimSpace(raw) == "" {
 		return p, nil
 	}
-	if err = json.Unmarshal([]byte(raw), &p); err != nil {
+	stored := storedCandySettings{CandySettings: p}
+	if err = json.Unmarshal([]byte(raw), &stored); err != nil {
 		return p, err
+	}
+	p = stored.CandySettings
+	// Migrate the previous default pair without overwriting custom intervals.
+	if stored.CadenceVersion == 0 && p.NormalMinutes == 3 && p.MaxMinutes == 18 {
+		p.NormalMinutes, p.MaxMinutes = 1, 5
 	}
 	return p, p.validate()
 }
@@ -83,12 +94,22 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 	if err := s.validateCandyGroups(ctx, p.GroupRouting); err != nil {
 		return err
 	}
-	data, err := json.Marshal(p)
+	data, err := json.Marshal(storedCandySettings{CandySettings: p, CadenceVersion: 1})
 	if err != nil {
 		return err
 	}
 	if err = s.settingService.settingRepo.Set(ctx, candySettingsKey, string(data)); err != nil {
 		return err
+	}
+	if s.candyRedis != nil {
+		if p.Enabled {
+			err = s.candyRedis.Del(ctx, candyDisabled).Err()
+		} else {
+			err = s.candyRedis.Set(ctx, candyDisabled, 1, 0).Err()
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return s.invalidateCandyPolicy(ctx)
 }
@@ -96,6 +117,11 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 // State tracks reasoning independently of transport errors. Skips don't extend
 // evidence lifetimes or change the consecutive-answer window.
 type CandyState struct {
+	// ReviewID binds recovery progress to one rate-limit incident. The Redis
+	// marker is read before probing and compared again at commit.
+	ReviewID       string `json:"review_id,omitempty"`
+	ReviewPending  bool   `json:"review_pending,omitempty"`
+	review         string
 	AutoStopped    bool    `json:"auto_stopped,omitempty"`
 	LastResult     string  `json:"last_result,omitempty"`
 	Status         string  `json:"status"`
@@ -157,8 +183,9 @@ func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 	st.expire(now)
 	previousDue := st.NextAt
 	st.NextAt = now + int64(p.NormalMinutes)*60
-	// A failed or skipped manual retest must not shorten a 29 cooldown.
-	if c.Manual && st.LastResult == "degraded" && (c.Status == "failed" || c.Status == "skipped") && previousDue > now {
+	// An inconclusive manual check must not undo persistent-error backoff.
+	// An actual rate limit has its own higher-priority retry deadline.
+	if c.Manual && st.LastResult == "degraded" && (c.Status == "failed" || c.Status == "skipped") && !c.newReview && c.retryAt == 0 {
 		defer func() {
 			if st.NextAt < previousDue {
 				st.NextAt = previousDue
@@ -179,17 +206,22 @@ func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 		if c.Reason == "busy" || c.Reason == "budget" {
 			st.NextAt = now + 30
 		}
+		if c.retryAt > 0 {
+			st.NextAt = c.retryAt
+		}
 		return
 	}
 	st.Idle = false
 	st.LastAt = c.At
 	if !c.valid() {
 		st.Failures++
-		if st.Failures < 3 && c.HTTPStatus != 429 {
+		if st.Failures < 3 {
 			st.NextAt = now + 60
-		}
-		if st.Failures >= 3 {
+		} else {
 			st.NextAt = now + int64(p.MaxMinutes)*60
+		}
+		if c.retryAt > 0 {
+			st.NextAt = c.retryAt
 		}
 		return
 	}
@@ -209,7 +241,15 @@ func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 		st.Streak = nil
 	}
 	// Enforce the window across the whole sequence, not just adjacent answers.
-	for len(st.Streak) > 0 && c.At-st.Streak[0] > candyWindow {
+	window := int64(candyWindow)
+	if c.Status == "passed" {
+		// Custom intervals must still permit the configured streak. Allow
+		// one extra minute per answer for probe time and dispatch jitter.
+		if span := int64(p.Recovery * (p.NormalMinutes + 1) * 60); span > window {
+			window = span
+		}
+	}
+	for len(st.Streak) > 0 && c.At-st.Streak[0] > window {
 		st.Streak = st.Streak[1:]
 	}
 	st.Streak = append(st.Streak, c.At)
@@ -218,24 +258,20 @@ func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 	}
 	if c.Status == "passed" {
 		st.Wrong = 0
-		st.Passed++
-		if st.Since != 0 {
+		// Stable accounts stay stable even when the oldest sample leaves the
+		// window. A new or interrupted streak must fit inside the window.
+		if st.Status == "normal" && st.Passed >= p.Recovery && st.Since == 0 {
+			st.Passed++
+		} else {
 			st.Passed = len(st.Streak)
-			if st.Passed < p.Recovery {
-				st.Status = "recovering"
-				st.NextAt = now + 60
-				return
-			}
-			st.Since = 0
-			st.Passed = 0
-			st.Streak = nil
 		}
+		if st.Passed < p.Recovery {
+			st.Status = "recovering"
+			return
+		}
+		st.Since = 0
 		st.Status = "normal"
-		if st.Passed >= 6 {
-			st.NextAt = now + int64(p.MaxMinutes)*60
-		} else if st.Passed >= 3 {
-			st.NextAt = now + int64(min(10, p.MaxMinutes))*60
-		}
+		st.NextAt = now + int64(p.MaxMinutes)*60
 		return
 	}
 	st.Passed = 0
@@ -244,24 +280,29 @@ func (st *CandyState) advance(c CandyCheck, p CandySettings, now int64) {
 	} else {
 		st.Wrong++
 	}
-	if st.Since == 0 && st.Wrong >= p.Wrong {
+	// 29 is strong evidence immediately. Keep checking quickly until the
+	// ordinary wrong-answer threshold is reached, then back off.
+	if st.Since == 0 && (st.Wrong >= p.Wrong || st.LastResult == "degraded") {
 		st.Since = c.At
 	}
-	if st.Since != 0 {
-		st.Status = "degraded"
-		st.NextAt = now + int64(p.DegradedMinutes)*60
-		if now-st.Since >= 1800 {
-			st.NextAt = now + 600
-		}
-	} else {
+	if st.Since == 0 {
 		st.Status = "suspect"
 		st.NextAt = now + 60
 		if st.Wrong == 1 {
 			st.NextAt = now + int64(p.RetrySeconds)
 		}
+		return
 	}
-	if st.LastResult == "degraded" {
-		st.NextAt = now + candyConfirmedInterval
+	st.Status = "degraded"
+	switch {
+	case st.Wrong < p.Wrong:
+		st.NextAt = now + 60
+	case st.Wrong == p.Wrong:
+		st.NextAt = now + int64(p.DegradedMinutes)*60
+	case st.Wrong == p.Wrong+1:
+		st.NextAt = now + 600
+	default:
+		st.NextAt = now + 1800
 	}
 }
 
@@ -279,7 +320,7 @@ func (st *CandyState) restoreCandyInterval(samples []CandyCheck) {
 		c.Answer = c.Preview
 	}
 	st.LastResult = c.answerResult()
-	if st.LastResult == "degraded" && st.NextAt < st.ValidAt+candyConfirmedInterval {
-		st.NextAt = st.ValidAt + candyConfirmedInterval
+	if st.LastResult == "degraded" && st.NextAt < st.ValidAt+candyLegacyInterval {
+		st.NextAt = st.ValidAt + candyLegacyInterval
 	}
 }

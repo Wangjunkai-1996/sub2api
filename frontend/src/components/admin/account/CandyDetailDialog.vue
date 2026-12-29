@@ -14,6 +14,7 @@
       </dl>
       <p v-if="state.auto_stopped" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'stoppedHint') }}</p>
       <p v-else-if="data.paused" class="text-sm text-gray-600 dark:text-dark-300">{{ t(k + 'diagnosticHint') }}</p>
+      <p v-if="state.review_pending" role="status" class="text-amber-700 dark:text-amber-300">{{ t(k + 'reviewPending') }}</p>
       <p v-if="state.failures >= 3" role="status" class="text-amber-700 dark:text-amber-300">{{ t(k + 'errors', { n: state.failures }) }}</p>
       <div class="flex flex-wrap gap-3 border-b border-gray-200 dark:border-dark-600">
         <button v-for="item in tabs" :key="item" type="button" :aria-pressed="tab === item" class="border-b-2 py-2"

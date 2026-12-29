@@ -26,8 +26,10 @@ func TestCandyTransitions(t *testing.T) {
 		require.Equal(t, delay, st.NextAt-now)
 		now += delay
 	}
-	for _, delay := range []int64{180, 180, 600, 600, 600, 1080} {
-		check("passed", "normal", delay)
+	check("passed", "recovering", 60)
+	check("passed", "recovering", 60)
+	for range 6 {
+		check("passed", "normal", 300)
 	}
 	check("calculation", "suspect", 30)
 	check("format", "suspect", 60)
@@ -35,20 +37,20 @@ func TestCandyTransitions(t *testing.T) {
 	since := st.Since
 	check("failed", "degraded", 60)
 	check("failed", "degraded", 60)
-	check("failed", "degraded", 1080)
+	check("failed", "degraded", 300)
 	require.Equal(t, 3, st.Failures)
 	require.Equal(t, since, st.Since)
 	check("passed", "recovering", 60)
-	check("skipped", "recovering", 180)
-	require.EqualValues(t, 1740, now-since)
-	check("format", "degraded", 300)
-	check("format", "degraded", 600)
+	check("skipped", "recovering", 60)
+	require.EqualValues(t, 840, now-since)
+	check("format", "degraded", 60)
+	check("format", "degraded", 60)
 	check("passed", "recovering", 60)
 	check("passed", "recovering", 60)
-	check("passed", "normal", 180)
+	check("passed", "normal", 300)
 	require.Zero(t, st.Since)
 	check("format", "suspect", 30)
-	check("passed", "normal", 180)
+	check("passed", "recovering", 60)
 	check("calculation", "suspect", 30)
 	now += 900
 	check("calculation", "suspect", 60)
@@ -124,7 +126,7 @@ func TestCandySharedLease(t *testing.T) {
 	ctx := t.Context()
 	var wg sync.WaitGroup
 	var wins atomic.Int32
-	keys := []string{candyKey("lock", 1), candyLeases, candyDue, candyKey("manual", 1), candyRetry}
+	keys := []string{candyKey("lock", 1), candyLeases, candyDue, candyKey("manual", 1), candyRetry, candyReviews}
 	r.ZAdd(ctx, candyDue, redis.Z{Score: 1, Member: 1})
 	for i := range 40 {
 		wg.Go(func() {
@@ -141,7 +143,7 @@ func TestCandySharedLease(t *testing.T) {
 	}
 	wg.Wait()
 	require.EqualValues(t, 1, wins.Load())
-	require.ErrorIs(t, s.commitCandy(ctx, 1, "old", CandyState{}, CandyCheck{Status: "passed"}, defaultCandySettings()), errCandyBusy)
+	require.ErrorIs(t, s.commitCandy(ctx, 1, "old", CandyState{}, &CandyCheck{Status: "passed"}, defaultCandySettings()), errCandyBusy)
 	require.NoError(t, dropCandy.Run(ctx, r, keys[:2], "old", 1).Err())
 	require.Equal(t, "owner", r.Get(ctx, keys[0]).Val())
 	for i := 2; i <= 30; i++ {
@@ -157,7 +159,7 @@ func candyRecord(t *testing.T, s *AccountTestService, c CandyCheck) {
 	require.NoError(t, err)
 	lock := candyKey("lock", 1)
 	require.NoError(t, s.candyRedis.Set(ctx, lock, "owner", time.Minute).Err())
-	require.NoError(t, s.commitCandy(ctx, 1, "owner", st, c, defaultCandySettings()))
+	require.NoError(t, s.commitCandy(ctx, 1, "owner", st, &c, defaultCandySettings()))
 	s.candyRedis.Del(ctx, lock)
 }
 
@@ -272,13 +274,10 @@ func TestCandyScheduling(t *testing.T) {
 	}{
 		{candyModel, "", 1}, {"gpt-5.6-sol", "", 0}, {candyModel, "pinned", 0},
 	} {
-		ids, _ := g.candyExclusions(ctx, nil, tc.model, PlatformOpenAI, tc.previous, false, "", "")
-		require.Len(t, ids, tc.want)
+		require.Equal(t, tc.want == 1, g.candyTextRequest(ctx, nil, tc.model, PlatformOpenAI, tc.previous, false, "", ""))
 	}
-	ids, _ := g.candyExclusions(WithOpenAIImageSizeRouting(ctx, "auto"), nil, candyModel, PlatformOpenAI, "", false, OpenAIEndpointCapabilityResponses, "")
-	require.Empty(t, ids)
-	ids, _ = g.candyExclusions(ctx, nil, candyModel, PlatformOpenAI, "", false, OpenAIEndpointCapabilityEmbeddings, "")
-	require.Empty(t, ids)
+	require.False(t, g.candyTextRequest(WithOpenAIImageSizeRouting(ctx, "auto"), nil, candyModel, PlatformOpenAI, "", false, OpenAIEndpointCapabilityResponses, ""))
+	require.False(t, g.candyTextRequest(ctx, nil, candyModel, PlatformOpenAI, "", false, OpenAIEndpointCapabilityEmbeddings, ""))
 	selectID := func(excluded map[int64]struct{}) int64 {
 		result, _, err := g.SelectAccountWithScheduler(ctx, nil, "", "", candyModel, excluded, OpenAIUpstreamTransportAny, false)
 		if err != nil {
@@ -353,7 +352,7 @@ func TestCandyLegacyRoundHandoff(t *testing.T) {
 		require.False(t, owned)
 		require.Equal(t, claim, s.candyRedis.Get(ctx, key).Val())
 		require.ErrorIs(t, s.CandyAction(ctx, 1, "manual"), errCandyBusy)
-		require.Equal(t, "v3", s.candyRedis.Get(ctx, next).Val())
+		require.Equal(t, "v4", s.candyRedis.Get(ctx, next).Val())
 		owned, err = s.ownsCandyRound(ctx, now.Add(time.Minute))
 		require.NoError(t, err)
 		require.True(t, owned)
@@ -373,7 +372,7 @@ func TestCandyMixedVersionRound(t *testing.T) {
 	require.NoError(t, s.dispatchCandy(ctx, now))
 	for _, id := range []int64{round, round + 1} {
 		key := candyKey("round", id)
-		require.Equal(t, "v3", r.Get(ctx, key).Val())
+		require.Equal(t, "v4", r.Get(ctx, key).Val())
 		require.Positive(t, r.TTL(ctx, key).Val())
 		require.LessOrEqual(t, r.TTL(ctx, key).Val(), 40*time.Second)
 	}
@@ -388,18 +387,18 @@ func TestCandyMixedVersionRound(t *testing.T) {
 func TestCandyConfirmedInterval(t *testing.T) {
 	p := defaultCandySettings()
 	now := time.Now().Unix()
-	for _, since := range []int64{0, now - 60, now - 3600} {
-		st := CandyState{Since: since}
-		st.advance(CandyCheck{At: now, Status: "calculation", Answer: " 29\n"}, p, now)
-		require.Equal(t, now+1800, st.NextAt)
-		st.advance(CandyCheck{At: now + 40, Manual: true, Status: "failed", HTTPStatus: 429}, p, now+40)
-		require.Equal(t, now+1800, st.NextAt)
-		st.advance(CandyCheck{At: now + 80, Manual: true, Status: "skipped", Reason: "busy"}, p, now+80)
-		require.Equal(t, now+1800, st.NextAt)
-		st.advance(CandyCheck{At: now + 120, Manual: true, Status: "passed", Answer: "21"}, p, now+120)
-		require.Equal(t, "normal", st.LastResult)
-		require.Less(t, st.NextAt, now+1800)
+	streak := CandyState{}
+	for i, delay := range []int64{60, 60, 300, 600, 1800, 1800} {
+		streak.advance(CandyCheck{At: now, Status: "calculation", Answer: " 29\n"}, p, now+1)
+		require.Equal(t, "degraded", streak.Status)
+		require.NotZero(t, streak.Since)
+		require.Equal(t, i+1, streak.Wrong)
+		require.Equal(t, now+1+delay, streak.NextAt)
+		now = streak.NextAt
 	}
+	streak.advance(CandyCheck{At: now, Manual: true, Status: "passed", Answer: "21"}, p, now)
+	require.Equal(t, "recovering", streak.Status)
+	require.Equal(t, now+60, streak.NextAt)
 	st := CandyState{}
 	st.advance(CandyCheck{At: now, Status: "calculation", Answer: "129"}, p, now)
 	require.Equal(t, now+30, st.NextAt)

@@ -1104,8 +1104,7 @@ func (s *AccountTestService) runOpenAIAccountTest(c *gin.Context, account *Accou
 		if resp.StatusCode == http.StatusOK {
 			candy.readResponse(resp.Body)
 		} else {
-			candy.Reason = "http"
-			candy.HTTPStatus = resp.StatusCode
+			candy.httpFailure(resp)
 		}
 		return nil
 	}
@@ -2327,8 +2326,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		if resp.StatusCode == http.StatusOK {
 			candy.readChat(resp.Body)
 		} else {
-			candy.Reason = "http"
-			candy.HTTPStatus = resp.StatusCode
+			candy.httpFailure(resp)
 		}
 		return nil
 	}

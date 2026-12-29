@@ -2925,20 +2925,28 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	blocked, demote := s.candyExclusions(ctx, groupID, requestedModel, platform, previousResponseID, previousResponseCanMove, requiredCapability, requiredImageCapability)
-	if len(blocked) > 0 {
-		filtered := make(map[int64]struct{}, len(excludedIDs)+len(blocked))
-		for id := range excludedIDs {
-			filtered[id] = struct{}{}
+	var soft map[int64]struct{}
+	if s.candyTextRequest(ctx, groupID, requestedModel, platform, previousResponseID, previousResponseCanMove, requiredCapability, requiredImageCapability) {
+		ctx = context.WithValue(ctx, candyReviewContextKey{}, true)
+		hard, reserve := s.candyGroupExclusions(groupID)
+		if len(hard) > 0 {
+			for id := range excludedIDs {
+				hard[id] = struct{}{}
+			}
+			excludedIDs = hard
 		}
-		for id := range blocked {
+		soft = reserve
+	}
+	if len(soft) > 0 {
+		filtered := soft
+		for id := range excludedIDs {
 			filtered[id] = struct{}{}
 		}
 		selected, decision, err := s.selectWithoutCandy(ctx, groupID, previousResponseID, sessionHash, requestedModel, filtered, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 		// Never bypass a hard continuation, auth, or routing error. Only retry
 		// capacity failures; keep all exclusions supplied by the caller.
 		waiting := selected != nil && !selected.Acquired && selected.WaitPlan != nil
-		if !demote || (!waiting && !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts)) {
+		if !waiting && !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts) {
 			return selected, decision, err
 		}
 		if selected != nil && selected.ReleaseFunc != nil {
@@ -2989,6 +2997,10 @@ func (s *OpenAIGatewayService) selectWithoutCandy(
 		}
 
 		cooldownErr := s.RecheckOpenAICyberAccountCooldown(ctx, selection.Account)
+		selection.candyReviewRequired = ctx.Value(candyReviewContextKey{}) != nil
+		if cooldownErr == nil && selection.candyReviewRequired && !selection.Acquired {
+			cooldownErr = s.checkCandyReview(ctx, selection.Account)
+		}
 		if cooldownErr == nil {
 			// A profit-gated selection is still subject to the handler's final
 			// admission check. Persist the route only for ungated selections; the
@@ -3005,7 +3017,8 @@ func (s *OpenAIGatewayService) selectWithoutCandy(
 		if errors.Is(cooldownErr, ErrOpenAICyberAccountCooldownStateUnavailable) {
 			return nil, decision, cooldownErr
 		}
-		if !errors.Is(cooldownErr, ErrOpenAICyberAccountCooldownBlocked) {
+		var waitingReview *OpenAI429CooldownError
+		if !errors.Is(cooldownErr, ErrOpenAICyberAccountCooldownBlocked) && !errors.As(cooldownErr, &waitingReview) {
 			return nil, decision, cooldownErr
 		}
 		if effectiveExcludedIDs == nil {

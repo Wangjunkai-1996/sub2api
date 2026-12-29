@@ -50,6 +50,12 @@ func (s *OpenAIGatewayService) AdmitOpenAI429Selection(ctx context.Context, sele
 		return nil
 	}
 	account := selection.Account
+	review := selection.candyReviewRequired || (ctx != nil && ctx.Value(candyReviewContextKey{}) != nil)
+	if s != nil && review && (selection.candyReviewRequired || account.OpenAI429Attempt == nil) {
+		if err := s.checkCandyReview(ctx, account); err != nil {
+			return err
+		}
+	}
 	if !account.IsOpenAIOAuthLike() || account.IsShadow() || account.OpenAI429Attempt != nil {
 		return nil
 	}
@@ -64,6 +70,18 @@ func (s *OpenAIGatewayService) AdmitOpenAI429Selection(ctx context.Context, sele
 	}
 	if attempt == nil {
 		return &OpenAI429CooldownError{RetryAfter: delay}
+	}
+	// A pre-upgrade 429 or an interrupted enqueue may have no candy marker.
+	// Return the shared lease instead of using a customer as the first probe.
+	if review && attempt.Probe() {
+		held, err := s.enqueueCandyReview(account, time.Now(), false, "repair")
+		if err != nil || held {
+			attempt.Release()
+			if err != nil {
+				return errors.Join(ErrOpenAI429RecoveryUnavailable, err)
+			}
+			return &OpenAI429CooldownError{RetryAfter: time.Second}
+		}
 	}
 	requestAccount := *account
 	requestAccount.OpenAI429Attempt = attempt

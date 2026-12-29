@@ -28,6 +28,17 @@ const global = { stubs: {
 } }
 
 describe('AccountCandyHistory', () => {
+  it('shows a pending rate-limit recheck before normal scheduling resumes', async () => {
+    const pending: CandyState = { ...state, status: 'recovering', passed: 1, review_pending: true }
+    const list = mount(AccountCandyHistory, { props: { checks, state: pending, name: 'A' } })
+    expect(list.get('button').attributes('aria-label')).toContain('candy.reviewPending')
+    expect(list.text()).toContain('candy.progress')
+    vi.mocked(candyAPI.detail).mockResolvedValue({ state: pending, valid: [], events: [], changes: [] })
+    const dialog = mount(CandyDetailDialog, { props: { id: 1, name: 'A' }, global })
+    await flushPromises()
+    expect(dialog.get('[role="status"]').text()).toContain('candy.reviewPending')
+  })
+
   it('keeps the list and details consistent without changing the account state or pass rate', async () => {
     const valid: CandyCheck[] = [
       { at: 1, status: 'passed', answer: '21' },

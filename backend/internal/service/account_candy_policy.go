@@ -15,11 +15,12 @@ const candyPolicyKey = "account:candy:policy"
 // Immutable, group-scoped snapshot. A stale or unavailable snapshot adds no
 // exclusions. The gateway never fetches per-account history on the hot path.
 type candyPolicy struct {
-	Mode   string
-	Shared bool
-	Groups map[int64]map[int64]int64 // group -> account -> first protection time
-	Alerts []int64
-	Until  int64
+	Mode     string
+	Shared   bool
+	Groups   map[int64]map[int64]int64 // group -> account -> first protection time
+	Suspects map[int64]map[int64]bool
+	Alerts   []int64
+	Until    int64
 }
 
 func (s *AccountTestService) invalidateCandyPolicy(ctx context.Context) error {
@@ -79,13 +80,18 @@ func (s *AccountTestService) publishCandyPolicy(ctx context.Context, accounts []
 }
 
 func buildCandyPolicy(accounts []Account, states map[int64]CandyState, p CandySettings, prev *candyPolicy, shared bool, now int64) *candyPolicy {
-	result := &candyPolicy{Mode: p.Mode, Shared: shared, Until: now + 240, Groups: make(map[int64]map[int64]int64)}
+	result := &candyPolicy{Mode: p.Mode, Shared: shared, Until: now + 240, Groups: make(map[int64]map[int64]int64), Suspects: make(map[int64]map[int64]bool)}
 	totals := map[int64]int{}
 	bad := map[int64][]int64{}
+	cooling := map[int64]map[int64]int64{}
 	for i := range accounts {
 		a := &accounts[i]
 		st, ok := states[a.ID]
-		if !ok || !a.IsSchedulable() || !a.IsModelSupported(candyModel) {
+		if !ok || !a.IsModelSupported(candyModel) {
+			continue
+		}
+		available := a.IsSchedulable()
+		if !available && !(a.IsRateLimited() && p.Enabled && prev != nil && prev.Mode == p.Mode && st.Since != 0) {
 			continue
 		}
 		groups := a.GroupIDs
@@ -97,7 +103,24 @@ func buildCandyPolicy(accounts []Account, states map[int64]CandyState, p CandySe
 			model = normalizeOpenAIModelForUpstream(a, model)
 		}
 		for _, g := range groups {
+			if !available {
+				// Preserve existing protections, but cooling accounts do not
+				// count toward capacity or consume a new isolation slot.
+				if since := prev.Groups[g][a.ID]; since >= st.Since && st.Model == model {
+					if cooling[g] == nil {
+						cooling[g] = map[int64]int64{}
+					}
+					cooling[g][a.ID] = since
+				}
+				continue
+			}
 			totals[g]++
+			if p.Enabled && p.Mode != "monitor" && st.Status == "suspect" && st.Model == model {
+				if result.Suspects[g] == nil {
+					result.Suspects[g] = map[int64]bool{}
+				}
+				result.Suspects[g][a.ID] = true
+			}
 			if st.Since != 0 && st.Model == model {
 				bad[g] = append(bad[g], a.ID)
 			}
@@ -154,37 +177,69 @@ func buildCandyPolicy(accounts []Account, states map[int64]CandyState, p CandySe
 		}
 	}
 	sort.Slice(result.Alerts, func(i, j int) bool { return result.Alerts[i] < result.Alerts[j] })
+	for g, ids := range cooling {
+		if result.Groups[g] == nil {
+			result.Groups[g] = ids
+		} else {
+			for id, at := range ids {
+				result.Groups[g][id] = at
+			}
+		}
+	}
 	return result
 }
 
-func (s *OpenAIGatewayService) candyExclusions(ctx context.Context, group *int64, model, platform, previous string, movable bool, capability OpenAIEndpointCapability, image OpenAIImagesCapability) (map[int64]int64, bool) {
-	p := s.candyPolicy.Load()
-	if p == nil || p.Until <= time.Now().Unix() || (p.Mode != "demote" && p.Mode != "isolate") ||
-		model != candyModel || image != "" || NormalizeOpenAICompatiblePlatform(platform) != PlatformOpenAI {
-		return nil, false
+func (s *OpenAIGatewayService) candyTextRequest(ctx context.Context, group *int64, model, platform, previous string, movable bool, capability OpenAIEndpointCapability, image OpenAIImagesCapability) bool {
+	if model != candyModel || image != "" || NormalizeOpenAICompatiblePlatform(platform) != PlatformOpenAI {
+		return false
 	}
 	switch capability {
 	case "", OpenAIEndpointCapabilityResponses, OpenAIEndpointCapabilityChatCompletions:
 	default:
-		return nil, false
+		return false
+	}
+	if _, isImage := openAIImageSizeRoutingFromContext(ctx); isImage {
+		return false
+	}
+	if previous == "" {
+		return true
+	}
+	if !movable {
+		return false
+	}
+	marker, err := s.inspectOpenAIMovableResponseEgressMarkers(ctx, group, previous)
+	return err == nil && !marker.HasEgressBinding
+}
+
+// Hard exclusions survive the capacity fallback. Suspects and demoted
+// accounts remain available as a last resort, subject to the 429 gate.
+func (s *OpenAIGatewayService) candyGroupExclusions(group *int64) (hard, soft map[int64]struct{}) {
+	p := s.candyPolicy.Load()
+	if p == nil || p.Until <= time.Now().Unix() || (p.Mode != "demote" && p.Mode != "isolate") {
+		return nil, nil
 	}
 	g := derefGroupID(group)
 	if p.Shared {
 		g = 0
 	}
-	ids := p.Groups[g]
-	// Responses image tools also use a text model as their outer request.
-	if _, isImage := openAIImageSizeRoutingFromContext(ctx); isImage {
-		return nil, false
-	}
-	if len(ids) > 0 && previous != "" {
-		if !movable {
-			return nil, false
+	if len(p.Groups[g]) > 0 {
+		ids := make(map[int64]struct{}, len(p.Groups[g]))
+		for id := range p.Groups[g] {
+			ids[id] = struct{}{}
 		}
-		marker, err := s.inspectOpenAIMovableResponseEgressMarkers(ctx, group, previous)
-		if err != nil || marker.HasEgressBinding {
-			return nil, false
+		if p.Mode == "isolate" {
+			hard = ids
+		} else {
+			soft = ids
 		}
 	}
-	return ids, p.Mode == "demote"
+	if len(p.Suspects[g]) > 0 {
+		if soft == nil {
+			soft = make(map[int64]struct{})
+		}
+		for id := range p.Suspects[g] {
+			soft[id] = struct{}{}
+		}
+	}
+	return hard, soft
 }

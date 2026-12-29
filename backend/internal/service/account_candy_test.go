@@ -23,7 +23,8 @@ func TestCandyGrading(t *testing.T) {
 	const completed = `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","text":"21"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}]}}`
 	const delta = "data: " + `{"type":"response.output_text.delta","delta":"21"}` + "\n"
 	for _, tc := range []struct{ stream, status, answer string }{
-		{fmt.Sprintf(completed, "21不对，正确答案是29"), "passed", "21不对，正确答案是29"},
+		{fmt.Sprintf(completed, "21不对，正确答案是29"), "format", "21不对，正确答案是29"},
+		{fmt.Sprintf(completed, "不是21"), "format", "不是21"},
 		{fmt.Sprintf(completed, "答案是21个"), "passed", "答案是21个"},
 		{delta + fmt.Sprintf(completed, " 121\n"), "calculation", " 121\n"},
 		{fmt.Sprintf(completed, "-21"), "calculation", "-21"},
@@ -154,7 +155,9 @@ func TestCandyRoundAndHistory(t *testing.T) {
 	require.NotContains(t, bars, shadow.ID)
 	require.Len(t, bars[5], 60)
 	require.Empty(t, bars[5][59].Answer)
-	require.Equal(t, "suspect", state[5].Status)
+	require.Equal(t, "degraded", state[5].Status)
+	require.True(t, state[5].ReviewPending)
+	require.NotZero(t, state[5].Since)
 	require.Equal(t, 2, state[5].Failures)
 	for id, reason := range map[int64]string{7: "paused", 8: "inactive", 10: "limited"} {
 		d, err := svc.CandyDetail(ctx, id)
@@ -193,11 +196,13 @@ func TestManualCandyCheckClaimsRecoveryProbe(t *testing.T) {
 
 	cache.statuses = map[int64]*OpenAI429Status{account.ID: {Phase: "pending"}}
 	check := svc.checkCandy(t.Context(), &account, false)
-	require.Equal(t, "recovery", check.Reason)
+	require.Equal(t, "passed", check.Status)
+	require.Equal(t, 1, cache.accepted)
+	upstream.responses = append(upstream.responses, newJSONResponse(200, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"21"}]}]}}`))
 	cache.statuses = nil
 	check = svc.checkCandy(t.Context(), &account, true)
 	require.Equal(t, "passed", check.Status)
-	require.Equal(t, 1, cache.accepted)
+	require.Equal(t, 2, cache.accepted)
 }
 
 func TestCandyChatCompletions(t *testing.T) {
@@ -281,6 +286,11 @@ func TestCandyGroupRouting(t *testing.T) {
 	} {
 		c := CandyCheck{Status: "failed"}
 		c.grade(tc.answer)
+		if c.Status == "passed" {
+			c.State = "recovering"
+			require.Empty(t, rules.targets(c))
+			c.State = "normal"
+		}
 		require.Equal(t, tc.want, rules.targets(c), tc.answer)
 	}
 	for _, status := range []string{"skipped", "failed", "released"} {
@@ -299,7 +309,7 @@ func TestCandyGroupRouting(t *testing.T) {
 	require.NoError(t, s.applyCandyGroups(ctx, a, c, rules))
 	require.Empty(t, repo.assignments, "API keys must never move")
 	a.Type = AccountTypeOAuth
-	require.NoError(t, s.applyCandyGroups(ctx, a, CandyCheck{Status: "passed", Answer: "21"}, rules))
+	require.NoError(t, s.applyCandyGroups(ctx, a, CandyCheck{Status: "passed", Answer: "21", State: "normal"}, rules))
 	require.NoError(t, s.applyCandyGroups(ctx, a, CandyCheck{Status: "calculation", Answer: "31"}, rules))
 	require.Equal(t, [][]int64{{12, 44}, {64}}, repo.assignments)
 	p.GroupRouting.Enabled = false
@@ -412,7 +422,7 @@ func TestCandyManualGroupAssignment(t *testing.T) {
 	require.Equal(t, [][]int64{{13}}, repo.assignments)
 	d, err := s.CandyDetail(ctx, a.ID)
 	require.NoError(t, err)
-	require.Equal(t, "suspect", d.State.Status, "one answer is sufficient for routing, independent of the streak")
+	require.Equal(t, "degraded", d.State.Status, "29 triggers protection immediately")
 	require.True(t, d.Valid[0].Manual)
 	repo.assignmentErr = ErrGroupNotFound
 	require.NoError(t, s.candyRedis.Del(ctx, candyKey("manual", a.ID)).Err())

@@ -20,7 +20,7 @@ func (s *AccountTestService) readCandyStates(ctx context.Context, accounts []Acc
 	for i := range accounts {
 		a := &accounts[i]
 		if supportsOpenAITextProbe(a, candyModel) {
-			keys = append(keys, candyKey("state", a.ID))
+			keys = append(keys, candyKey("state", a.ID), candyKey("review", a.ID))
 			eligible = append(eligible, a)
 		}
 	}
@@ -32,7 +32,8 @@ func (s *AccountTestService) readCandyStates(ctx context.Context, accounts []Acc
 		return nil, err
 	}
 	now := time.Now().Unix()
-	for i, v := range vals {
+	for i, a := range eligible {
+		v := vals[2*i]
 		var st CandyState
 		if b, ok := v.(string); ok {
 			if err = json.Unmarshal([]byte(b), &st); err != nil {
@@ -40,7 +41,11 @@ func (s *AccountTestService) readCandyStates(ctx context.Context, accounts []Acc
 			}
 		}
 		st.expire(now)
-		a := eligible[i]
+		st.review, _ = vals[2*i+1].(string)
+		st.ReviewPending = st.review != ""
+		if st.ReviewPending && st.review != st.ReviewID {
+			st.NextAt = st.reviewDeadline()
+		}
 		st.AutoStopped = a.getExtraBool(candyAutoStoppedKey)
 		states[a.ID] = st
 	}
@@ -57,6 +62,12 @@ func (s *AccountTestService) candySummaries(ctx context.Context, accounts []Acco
 		return nil, err
 	}
 	for id, st := range states {
+		if p.Enabled && !st.AutoStopped {
+			st.prepareReview(p)
+		} else {
+			st.ReviewPending = false
+		}
+		st.ReviewID = ""
 		st.Streak = nil
 		st.RecoveryTarget = p.Recovery
 		if !p.Enabled || st.AutoStopped {
