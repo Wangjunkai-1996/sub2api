@@ -76,20 +76,24 @@ func TestSkydiveRestrictedAdmission(t *testing.T) {
 	}
 }
 
-type skyRateLimitedUpstream struct {
+type skyLeaseUpstream struct {
 	service.HTTPUpstream
 	calls       int
 	payload     string
 	beforeLimit func(context.Context)
+	forbidden   bool
 }
 
-func (s *skyRateLimitedUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+func (s *skyLeaseUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	s.calls++
 	b, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, err
 	}
 	s.payload = string(b)
+	if s.forbidden {
+		return &http.Response{StatusCode: 403, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"insufficient_permissions","message":"private reason"}}`))}, nil
+	}
 	if s.calls == 1 {
 		if s.beforeLimit != nil {
 			s.beforeLimit(req.Context())
@@ -102,18 +106,22 @@ func (s *skyRateLimitedUpstream) Do(req *http.Request, _ string, _ int64, _ int)
 // Exercise the shared Redis admission scripts with a controlled clock. Neither
 // the read-only readiness check nor a racing lease may send a second offer.
 func TestSkydiveOAuthCooldown(t *testing.T) {
-	checkSkydiveOAuthCooldown(t, "media")
+	checkSkydiveLeaseFailure(t, "media")
 }
 
 func TestSkydiveSharedTextRecovery(t *testing.T) {
-	checkSkydiveOAuthCooldown(t, "text")
+	checkSkydiveLeaseFailure(t, "text")
 }
 
 func TestSkydiveLate429AfterConcurrentTextLimit(t *testing.T) {
-	checkSkydiveOAuthCooldown(t, "late")
+	checkSkydiveLeaseFailure(t, "late")
 }
 
-func checkSkydiveOAuthCooldown(t *testing.T, recovery string) {
+func TestSkydiveForbiddenAudit(t *testing.T) {
+	checkSkydiveLeaseFailure(t, "forbidden")
+}
+
+func checkSkydiveLeaseFailure(t *testing.T, recovery string) {
 	t.Helper()
 	now := time.Now().Truncate(time.Millisecond)
 	redisServer := miniredis.RunT(t)
@@ -136,7 +144,7 @@ func checkSkydiveOAuthCooldown(t *testing.T, recovery string) {
 	account := service.Account{ID: 72, AccountGroups: []service.AccountGroup{{AccountID: 72, GroupID: repo.group.ID, Group: &repo.group}}, GroupIDs: []int64{repo.group.ID}, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1,
 		Credentials: map[string]any{"access_token": "fixture-only", "chatgpt_account_id": "workspace-fixture"}, Extra: map[string]any{"skydive_enabled": true}}
 	accounts := &openAIWSUsageHandlerAccountRepoStub{account: account}
-	upstream := &skyRateLimitedUpstream{}
+	upstream := &skyLeaseUpstream{forbidden: recovery == "forbidden"}
 	gateway := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg,
 		nil, concurrency, service.NewBillingService(cfg, nil), service.NewRateLimitService(accounts, nil, cfg, nil, nil), billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
 	h := NewOpenAIGatewayHandler(gateway, concurrency, billing, keys, nil, nil, nil, nil, cfg)
@@ -178,6 +186,21 @@ func checkSkydiveOAuthCooldown(t *testing.T, recovery string) {
 	}
 	orderID := uuid.NewString()
 	w := send(fmt.Sprintf(body, orderID))
+	if upstream.forbidden {
+		require.Equal(t, http.StatusServiceUnavailable, w.Code)
+		require.Empty(t, w.Body.String())
+		require.Empty(t, w.Header().Get("Retry-After"))
+		require.Equal(t, 1, upstream.calls)
+		events := logs.FilterMessage("skydive.lease.closed").All()
+		require.Len(t, events, 1)
+		fields := events[0].ContextMap()
+		require.EqualValues(t, 403, fields["upstream_status"])
+		require.Empty(t, fields["provider_session_ref"])
+		require.NotContains(t, fmt.Sprint(fields, w.Header()), "private reason")
+		require.NotContains(t, fmt.Sprint(fields, w.Header()), "insufficient_permissions")
+		require.Equal(t, "permission", fields["upstream_denial"])
+		return
+	}
 	require.Equal(t, 429, w.Code)
 	require.Equal(t, "30", w.Header().Get("Retry-After"))
 	require.Empty(t, w.Body.String())
