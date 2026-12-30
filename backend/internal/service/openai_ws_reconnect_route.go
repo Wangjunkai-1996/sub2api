@@ -157,7 +157,7 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 		if pin, ok := preview.distinctTurnBinding(c, frame, thread); ok && strings.HasPrefix(current.Owner, "native/"+pin.bindingID()+"/") {
 			released := route.waitForRelease(ctx)
 			if released == nil {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_unavailable attempt=%s", attempt)
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_unavailable attempt=%s %s", attempt, wsObservedRoute(current, frame))
 				return ctx, ErrOpenAIWSReconnectRejected
 			}
 			current = *released
@@ -167,10 +167,10 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 	if (route.pin.RouteID != 0 && route.pin.bindingID() == "") ||
 		(strings.HasPrefix(current.Revision, "unconfirmed/") && !route.admitFreshTurn(c, frame, thread)) {
 		if _, distinct := current.distinctTurnBinding(c, frame, thread); distinct && ctx.Err() == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s", route.attempt)
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
 			return ctx, ErrOpenAIWSFreshTurnNotSent
 		}
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed attempt=%s", route.attempt)
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
 	verified := current.confirmed() && openAIWSReconnectThreadMatches(c, frame, thread)
@@ -193,14 +193,14 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 	}
 	if current.Owner != "" {
 		if !verified || !strings.HasPrefix(current.Owner, "native/"+current.bindingID()+"/") {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_conflict attempt=%s", route.attempt)
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_conflict attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
 			return ctx, ErrOpenAIWSReconnectRejected
 		}
 		if _, idle := store.idleReaders.Load(openAIWSIdleReader{key, current}); !idle {
 			// A different slot may already be draining the old socket.
 			// Never cancel that owner, or accept a different revision.
 			if !route.portable || route.waitForRelease(ctx) == nil {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_unavailable attempt=%s", route.attempt)
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_unavailable attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
 				return ctx, ErrOpenAIWSReconnectRejected
 			}
 		}

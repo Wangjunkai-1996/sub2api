@@ -554,11 +554,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}, nil
 	}
 
-	writeClientMessage := func(message []byte) error {
+	writeClientMessage := func(message []byte, terminal *wsTurnObservation) error {
 		writeCtx, cancel := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
 		defer cancel()
 		message = restoreCodexToolNamesFromContext(c, message)
 		message = rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), message)
+		if terminal != nil {
+			terminal.sent = observedTerminalShape(message)
+		}
 		return clientConn.Write(writeCtx, coderws.MessageText, message)
 	}
 
@@ -1091,7 +1094,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				reserve:  history.reserve,
 				disabled: !cacheTurn,
 			}
-			send := writeClientMessage
+			send := func(message []byte) error { return writeClientMessage(message, nil) }
 			var deliveredID string
 			if routeGuard != nil {
 				frame := currentBridgePayload.rawForHash
@@ -1103,7 +1106,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				lastWriteTurn = turn
 				send = func(message []byte) error {
-					if err := writeClientMessage(message); err != nil {
+					if err := writeClientMessage(message, nil); err != nil {
 						return err
 					}
 					event := parseRawJSONView(message)
@@ -1482,6 +1485,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				upstreamPayload = listPayload
 			}
 		}
+		var obs wsTurnObservation
+		if imageBillingModel == "" && (routeGuard != nil || attemptField != "") && gjson.GetBytes(payload, "generate").Type != gjson.False {
+			obs = wsTurnObservation{attempt: kkaiattribution.WSAttemptTag(attemptField, turn), stage: "before_write", raw: "none", sent: "none", batch: "none"}
+			defer obs.finish()
+		}
 		routeCompleted, discardLease = false, false
 		if routeGuard != nil {
 			// Snapshot the latest committed batch before this write marks the
@@ -1500,6 +1508,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			attemptedWrite = true
 		}
 		lastWriteTurn = turn
+		obs.stage = "write_unknown"
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
@@ -1507,6 +1516,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				false,
 			)
 		}
+		obs.stage = "awaiting_first_event"
 		if debugEnabled {
 			logOpenAIWSModeDebug(
 				"ingress_ws_turn_request_sent account_id=%d turn=%d conn_id=%s payload_bytes=%d",
@@ -1591,7 +1601,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if readErr != nil {
 				lease.MarkBroken()
 				if blockedToolClose != nil {
-					_ = writeClientMessage(openAIWSBlockedToolEvent(responseID, originalModel, turnStreamID, nil, usage))
+					_ = writeClientMessage(openAIWSBlockedToolEvent(responseID, originalModel, turnStreamID, nil, usage), nil)
 					return nil, blockedToolClose
 				}
 				// A stale pooled socket can die before the first event. Allow
@@ -1618,6 +1628,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, response := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if obs.attempt != "" {
+				obs.stage = "event"
+				switch eventType {
+				case "response.output_item.done":
+					obs.done++
+				case "response.completed", "response.done":
+					obs.raw = observedTerminalShape(upstreamMessage)
+					obs.stage = "terminal_seen"
+				case "response.failed", "response.incomplete", "response.canceled", "response.cancelled", "error":
+					obs.stage = "unsuccessful"
+				}
+			}
 			if interrupt != nil && (eventType == "error" || isOpenAIWSTerminalEvent(eventType)) {
 				interrupt.retire()
 			}
@@ -1823,6 +1845,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					}
 					item := gjson.GetBytes(restoreCodexToolNamesFromContext(c, upstreamMessage), "item")
 					if !delivered.add(item) {
+						obs.batch = "rejected_" + observedOutputKind(item)
 						clientTurnID = "" // Ambiguous output cannot authorize a future move.
 					}
 				}
@@ -1900,7 +1923,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					messages := append(pendingClientMessages, clientMessage)
 					pendingClientMessages = nil
 					pendingClientMessageBytes = 0
-					for _, message := range messages {
+					for index, message := range messages {
 						// A continuation can arrive as soon as any event carrying this ID is
 						// visible. Bind account, egress, and connection routing first.
 						bindResponseRouting()
@@ -1914,9 +1937,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 								message = marked
 							}
 						}
-						if err := writeClientMessage(timing.ForClient(message)); err != nil {
+						var terminal *wsTurnObservation
+						if index == len(messages)-1 && obs.stage == "terminal_seen" {
+							terminal = &obs
+						}
+						if err := writeClientMessage(timing.ForClient(message), terminal); err != nil {
+							obs.stage = "client_write_failed"
 							if isOpenAIWSClientDisconnectError(err) {
 								clientDisconnected = true
+								obs.disconnected = true
 								closeStatus, closeReason := summarizeOpenAIWSReadCloseError(err)
 								logOpenAIWSModeInfo(
 									"ingress_ws_client_disconnected_drain account_id=%d turn=%d conn_id=%s close_status=%s close_reason=%s",
@@ -1935,6 +1964,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							)
 						}
 						wroteDownstream = true
+						obs.written = true
+						if terminal != nil {
+							obs.stage = "terminal_written"
+						}
 					}
 					if !clientDisconnected {
 						markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
@@ -1979,10 +2012,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							logOpenAIWSModeInfo("ingress_ws_reconnect outcome=retain_conflict attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 						}
 					}
-					_ = writeClientMessage(openAIWSBlockedToolEvent(responseID, originalModel, turnStreamID, upstreamMessage, usage))
+					_ = writeClientMessage(openAIWSBlockedToolEvent(responseID, originalModel, turnStreamID, upstreamMessage, usage), nil)
 				} else if cleanCompletion && clientTurnID != "" && len(delivered) > 0 {
 					output := gjson.GetBytes(restoreCodexToolNamesFromContext(c, upstreamMessage), "response.output")
 					completedBatch = delivered.confirm(clientTurnID, output)
+					obs.batch = "mismatch"
+					if completedBatch != "" {
+						obs.batch = "confirmed"
+					}
 				}
 				if clientDisconnected {
 					lease.MarkBroken()
@@ -2777,9 +2814,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=commit_conflict attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 					return nil
 				}
+				logOpenAIWSModeInfo("ingress_ws_commit attempt=%s result=confirmed batch=%t", kkaiattribution.WSAttemptTag(attemptField, turn), completedBatch != "")
 				if moved {
 					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=completed attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 				}
+			} else if routeCompleted {
+				logOpenAIWSModeInfo("ingress_ws_commit attempt=%s result=skipped store_disabled=%t thread_match=%t", kkaiattribution.WSAttemptTag(attemptField, turn), storeDisabled, sessionOnly || openAIWSReconnectThreadMatches(c, currentClientPayload, threadID))
 			}
 		} else if stateStore != nil && storeDisabled && sessionHash != "" {
 			ttl := s.openAIWSSessionStickyTTL()

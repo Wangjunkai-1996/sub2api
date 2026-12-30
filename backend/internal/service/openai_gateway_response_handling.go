@@ -880,6 +880,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			searchCounter += countGrokNativeSearchCallsInSSEDataDedup(dataBytes, streamSearchSeen)
 			searchCounter = grokSearchCountWithTerminalUsage(searchCounter, dataBytes)
 
+			upstreamShape := ""
+			if textFirstOutput && (eventType == "response.completed" || eventType == "response.done") {
+				upstreamShape = observedTerminalShape(dataBytes)
+			}
 			// Correct Codex tool calls if needed (apply_patch -> edit, etc.)
 			if correctedData, corrected := s.toolCorrector.CorrectToolCallsInSSEBytes(dataBytes); corrected {
 				dataBytes = correctedData
@@ -915,6 +919,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			restoredData = restoreCodexToolNamesFromSSEContext(c, restoredData, eventType)
 			restoredData = restoreOpenAIResponsesInstructionsEchoInEvent(c, restoredData)
+			if upstreamShape != "" {
+				logger.LegacyPrintf("service.openai_gateway", "responses_terminal_observe transport=http_stream upstream_shape=%s client_shape=%s done_count=%d", upstreamShape, observedTerminalShape(restoredData), streamDoneItems.Count())
+			}
 			if !bytes.Equal(restoredData, dataBytes) {
 				dataBytes = restoredData
 				data = string(restoredData)
