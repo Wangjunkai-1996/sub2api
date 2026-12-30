@@ -58,7 +58,14 @@ func readOpenAIWSClientMessageWithTimeoutStart(
 		messageType, payload, err := conn.Read(context.Background())
 		readDone <- openAIWSClientReadResult{messageType: messageType, payload: payload, err: err}
 	}()
+	return awaitOpenAIWSClientMessage(controlCtx, conn, timeout, timeoutStatus, timeoutReason, timeoutStart, timeoutActive, readDone)
+}
 
+// A native turn may already have a read waiting for an interrupt. Reuse it
+// with the same idle timeout and lease-loss close ordering as a regular read.
+func awaitOpenAIWSClientMessage(controlCtx context.Context, conn *coderws.Conn, timeout time.Duration,
+	timeoutStatus coderws.StatusCode, timeoutReason string, timeoutStart <-chan struct{}, timeoutActive func() bool,
+	readDone <-chan openAIWSClientReadResult) (coderws.MessageType, []byte, error) {
 	var timer *time.Timer
 	var timeoutCh <-chan time.Time
 	startTimeout := func() {

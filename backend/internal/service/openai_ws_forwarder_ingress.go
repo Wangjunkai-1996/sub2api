@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/wsttft"
@@ -561,15 +562,26 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return clientConn.Write(writeCtx, coderws.MessageText, message)
 	}
 
+	interruptField := c.GetString(kkaiattribution.WSInterruptHeader)
+	var ahead *openAIWSInterruptWindow
 	readClientMessage := func(readCtx context.Context) ([]byte, error) {
 		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
-		msgType, payload, readErr := ReadOpenAIWSClientMessage(
-			readCtx,
-			clientConn,
-			idleTimeout,
-			coderws.StatusNormalClosure,
-			"websocket idle timeout",
-		)
+		var msgType coderws.MessageType
+		var payload []byte
+		var readErr error
+		if ahead != nil {
+			msgType, payload, readErr = awaitOpenAIWSClientMessage(readCtx, clientConn, idleTimeout, coderws.StatusNormalClosure, "websocket idle timeout", nil, nil, ahead.read)
+			ahead = nil
+			// A racing interrupt belongs to the previous response even when
+			// the terminal won. Never admit it as the next billable turn.
+			if readErr == nil && len(payload) <= 4096 && gjson.GetBytes(payload, "type").Str == "response.interrupt" {
+				payload = nil
+				msgType = 0
+			}
+		}
+		if msgType == 0 && readErr == nil {
+			msgType, payload, readErr = ReadOpenAIWSClientMessage(readCtx, clientConn, idleTimeout, coderws.StatusNormalClosure, "websocket idle timeout")
+		}
 		if readErr != nil {
 			var closeErr *OpenAIWSClientCloseError
 			if errors.As(readErr, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure {
@@ -1458,9 +1470,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 		var turnStreamID, clientTurnID string
 		var delivered openAIWSReconnectBatch
-		if routeGuard != nil {
+		if routeGuard != nil || interruptField != "" {
 			turnStreamID = gjson.GetBytes(payload, "stream_id").String()
 			clientTurnID = openAIWSReconnectTurnID(currentClientPayload)
+		}
+		if routeGuard != nil {
 			completedBatch = ""
 			if routeGuard.migrating {
 				historyTools.collect(upstreamPayload, clientTurnID)
@@ -1483,6 +1497,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		readCtx := ctx
 		pendingClientMessages := make([][]byte, 0, 4)
 		pendingClientMessageBytes := int64(0)
+		var interrupt *openAIWSInterruptWindow
+		defer func() { interrupt.retire() }()
+		// A migrating route needs an ordinary completed response before
+		// the binding can be committed. Drain this turn instead.
+		canInterrupt := interruptField != "" && clientTurnID != "" && account.Platform == PlatformOpenAI &&
+			(routeGuard == nil || !routeGuard.migrating) && gjson.GetBytes(payload, "generate").Type != gjson.False
 		mappedModel := ""
 		var mappedModelBytes []byte
 		if originalModel != "" {
@@ -1528,6 +1548,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, response := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if interrupt != nil && (eventType == "error" || isOpenAIWSTerminalEvent(eventType)) {
+				interrupt.retire()
+			}
 			if routeGuard != nil {
 				// Match NewAPI's identity checks before routing, billing or committing.
 				nested, top, streamID := response.Get("id"), gjson.GetBytes(upstreamMessage, "response_id"), gjson.GetBytes(upstreamMessage, "stream_id")
@@ -1544,6 +1567,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						(responseID != "" && responseID != eventResponseID))) {
 					return nil, errors.New("upstream websocket response identity changed")
 				}
+			}
+			if eventType == "error" && interruptField != "" && interrupt.unsupported(upstreamMessage, responseID, turnStreamID) {
+				interruptField = ""
+				logOpenAIWSModeInfo("ingress_ws_interrupt outcome=unsupported_draining")
+				continue
 			}
 			observeOpenAI429RecoveryOutput(ctx, account, upstreamMessage, eventType)
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
@@ -1716,7 +1744,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			if !clientDisconnected && blockedToolClose == nil {
-				if clientTurnID != "" && eventType == "response.output_item.done" {
+				if routeGuard != nil && clientTurnID != "" && eventType == "response.output_item.done" {
 					if delivered == nil {
 						delivered = make(openAIWSReconnectBatch)
 					}
@@ -1803,6 +1831,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						// A continuation can arrive as soon as any event carrying this ID is
 						// visible. Bind account, egress, and connection routing first.
 						bindResponseRouting()
+						if canInterrupt && interrupt == nil && !isTerminalEvent && !terminateOnRelayedError &&
+							responseID != "" && gjson.GetBytes(message, "type").Str == "response.created" &&
+							gjson.GetBytes(message, "response.id").Str == responseID && len(message) < (1<<20)-128 {
+							if marked, err := sjson.SetBytes(message, interruptField, true); err == nil {
+								interrupt = &openAIWSInterruptWindow{}
+								interrupt.start(ctx, clientConn, lease, responseID, turnStreamID, s.openAIWSWriteTimeout())
+								ahead = interrupt
+								message = marked
+							}
+						}
 						if err := writeClientMessage(timing.ForClient(message)); err != nil {
 							if isOpenAIWSClientDisconnectError(err) {
 								clientDisconnected = true

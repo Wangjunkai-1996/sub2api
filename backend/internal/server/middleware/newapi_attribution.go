@@ -91,6 +91,9 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 			}
 			if request.Method == http.MethodGet && strings.HasSuffix(path, "/responses") {
 				nonce := request.Header.Get(kkaiattribution.NonceHeader)
+				if request.Header.Get(kkaiattribution.WSInterruptHeader) == "1" {
+					c.Set(kkaiattribution.WSInterruptHeader, kkaiattribution.WSInterruptField(nonce))
+				}
 				if request.Header.Get(wsttft.Header) == "1" {
 					c.Set(wsttft.Header, wsttft.Field(nonce))
 				}
