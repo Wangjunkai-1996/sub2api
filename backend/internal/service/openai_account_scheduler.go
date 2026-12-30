@@ -2915,7 +2915,7 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 		if !route.alternate.CompareAndSwap(false, true) {
 			return nil, decision, ErrOpenAIWSReconnectRejected
 		}
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=alternate_selection")
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=alternate_selection attempt=%s", route.attempt)
 		excluded := make(map[int64]struct{}, len(excludedIDs)+1)
 		for id := range excludedIDs {
 			excluded[id] = struct{}{}
@@ -2929,7 +2929,7 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 			selection, decision, err = s.selectAccountWithScheduler(bridge, groupID, "", "", requestedModel, excluded, requiredTransport, requiredCapability, "", requireCompact, platform, false, useUpstreamTokenCost)
 		}
 		if err != nil || selection == nil || selection.Account == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=no_alternate")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=no_alternate attempt=%s", route.attempt)
 		}
 		return markPreserveStickyBinding(selection, true), decision, err
 	}

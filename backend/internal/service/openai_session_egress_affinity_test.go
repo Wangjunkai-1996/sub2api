@@ -15,16 +15,20 @@ type egressAffinityConcurrencyCache struct {
 	ConcurrencyCache
 	*accountEgressCacheStub
 
-	waitAllowed    bool
-	waitErr        error
-	waitIncrements int
-	waitDecrements int
-	recoveryProbe  bool
+	waitAllowed      bool
+	waitErr          error
+	waitIncrements   int
+	waitDecrements   int
+	recoveryProbe    bool
+	coolingAccountID int64
 }
 
 func (c *egressAffinityConcurrencyCache) AcquireOpenAI429Attempt(
-	_ context.Context, _ int64, _, token string, _ time.Duration,
+	_ context.Context, accountID int64, _, token string, _ time.Duration,
 ) (OpenAI429Admission, error) {
+	if accountID == c.coolingAccountID && accountID > 0 {
+		return OpenAI429Admission{RetryAfter: time.Minute}, nil
+	}
 	return OpenAI429Admission{Allowed: true, Generation: token, Probe: c.recoveryProbe}, nil
 }
 
