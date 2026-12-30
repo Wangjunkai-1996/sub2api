@@ -562,7 +562,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return clientConn.Write(writeCtx, coderws.MessageText, message)
 	}
 
-	interruptField := c.GetString(kkaiattribution.WSInterruptHeader)
+	attemptField := c.GetString(kkaiattribution.WSInterruptHeader)
+	interruptField := attemptField
 	var ahead *openAIWSInterruptWindow
 	readClientMessage := func(readCtx context.Context) ([]byte, error) {
 		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
@@ -695,8 +696,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		p.payloadBytes = len(p.payloadRaw)
 		return p.payloadRaw != nil
 	}
+	turn, lastWriteTurn := 1, 0
 	rejectReconnect := func(raw []byte) error {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=full_input_required")
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=full_input_required attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 		writeCtx, cancel := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
 		defer cancel()
 		event := []byte(`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"full_input_required","message":"Reconnect with complete, self-contained input and no previous response ID."}}`)
@@ -710,7 +712,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		_ = clientConn.Write(writeCtx, coderws.MessageText, event)
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "full_input_required", ErrOpenAIWSReconnectRejected)
 	}
-	turn, lastWriteTurn := 1, 0
 	// First-attempt local admission only. A failover may be replaying a
 	// different turn, and an attempted WriteJSON may already have succeeded.
 	markNotSent := func(refusal *OpenAIWSClientCloseError) {
@@ -720,7 +721,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 	}
 	routeUnavailable := func(uncontested bool) error {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=route_unavailable")
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=route_unavailable attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 		refusal := &OpenAIWSClientCloseError{statusCode: coderws.StatusTryAgainLater, reason: "session routing unavailable; please retry later", err: ErrOpenAIWSReconnectRejected}
 		if uncontested {
 			markNotSent(refusal)
@@ -778,7 +779,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			mode, routeGuard = "bridge", guard
 			turnState = ""
 			c.Request.Header.Del(openAIWSTurnStateHeader)
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=bridge_selected")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=bridge_selected attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 		} else if useHTTPBridge {
 			// A large first frame may use the bridge on its existing route.
 			// Keep strict ownership and never pass it native replay state.
@@ -1141,10 +1142,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if bridgeErr != nil || result == nil || deliveredID == "" || deliveredID != result.RequestID ||
 					(result.UpstreamTerminalEvent != "response.completed" && result.UpstreamTerminalEvent != "response.done") ||
 					routeGuard.completeBridge(ctx) != nil {
-					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=bridge_unconfirmed")
+					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=bridge_unconfirmed attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 					return routeUnavailable(false)
 				}
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=bridge_completed")
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=bridge_completed attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 			}
 			if bridgeErr != nil {
 				var failoverErr *UpstreamFailoverError
@@ -1632,7 +1633,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if eventType == "error" && interruptField != "" && interrupt.unsupported(upstreamMessage, responseID, turnStreamID) {
 				interruptField = ""
-				logOpenAIWSModeInfo("ingress_ws_interrupt outcome=unsupported_draining")
+				logOpenAIWSModeInfo("ingress_ws_interrupt outcome=unsupported_draining attempt=%s", interrupt.attempt)
 				continue
 			}
 			observeOpenAI429RecoveryOutput(ctx, account, upstreamMessage, eventType)
@@ -1897,7 +1898,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							responseID != "" && gjson.GetBytes(message, "type").Str == "response.created" &&
 							gjson.GetBytes(message, "response.id").Str == responseID && len(message) < (1<<20)-128 {
 							if marked, err := sjson.SetBytes(message, interruptField, true); err == nil {
-								interrupt = &openAIWSInterruptWindow{}
+								interrupt = &openAIWSInterruptWindow{attempt: kkaiattribution.WSAttemptTag(attemptField, turn)}
 								interrupt.start(ctx, clientConn, lease, responseID, turnStreamID, s.openAIWSWriteTimeout())
 								ahead = interrupt
 								message = marked
@@ -1955,7 +1956,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							}
 						}
 						if err := routeGuard.retainPrevious(ctx, stoppedBatch); err != nil {
-							logOpenAIWSModeInfo("ingress_ws_reconnect outcome=retain_conflict")
+							logOpenAIWSModeInfo("ingress_ws_reconnect outcome=retain_conflict attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 						}
 					}
 					_ = writeClientMessage(openAIWSBlockedToolEvent(responseID, originalModel, turnStreamID, upstreamMessage, usage))
@@ -2734,11 +2735,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if err := routeGuard.complete(ctx, connID, turnState, completedBatch); err != nil {
 					// The success is already visible. Never invite a replay.
 					sessionLease.MarkBroken()
-					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=commit_conflict")
+					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=commit_conflict attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 					return nil
 				}
 				if moved {
-					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=completed")
+					logOpenAIWSModeInfo("ingress_ws_reconnect outcome=completed attempt=%s", kkaiattribution.WSAttemptTag(attemptField, turn))
 				}
 			}
 		} else if stateStore != nil && storeDisabled && sessionHash != "" {

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -21,6 +22,7 @@ type openAIWSBridgeSelectionKey struct{}
 // Keep the observed revision until proxy admission. A scheduler preference
 // (including a shared parent session) is never a completion certificate.
 type openAIWSReconnectRoute struct {
+	attempt         string
 	key             openAIWSSessionPreemptKey
 	store           *defaultOpenAIWSStateStore
 	observed        OpenAIWSSessionRoute
@@ -106,11 +108,13 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 	if !ok || store.routes == nil {
 		return ctx, nil
 	}
+	attempt := kkaiattribution.WSAttemptTag(c.GetString(kkaiattribution.WSInterruptHeader), 1)
 	current, err := store.readReconnectRoute(ctx, key)
 	if err != nil {
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=store_unavailable attempt=%s", attempt)
 		return ctx, err
 	}
-	route := &openAIWSReconnectRoute{key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
 	if current == (OpenAIWSSessionRoute{}) {
 		// Old shared relay keys can only suggest a network path. Do not
 		// import another user's socket, turn state, revision or owner.
@@ -119,17 +123,36 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 			oldKey.sessionHash = base
 			old, err := store.readReconnectRoute(ctx, oldKey)
 			if err != nil {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=legacy_read_failed attempt=%s", attempt)
 				return ctx, err
 			}
 			if old.Owner != "" || strings.HasPrefix(old.Revision, "unconfirmed/") {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=legacy_conflict attempt=%s", attempt)
 				return ctx, ErrOpenAIWSReconnectRejected
 			}
 			route.pin = OpenAIWSSessionRoute{AccountID: old.AccountID, RouteID: old.RouteID}
 		}
 	}
+	// A different, self-contained turn can arrive while a failed socket is
+	// unwinding. Preview eligibility only. Never evict the old owner or use
+	// the preview for routing: admission below requires the exact readback.
+	if binding := current.bindingID(); binding != "" && strings.HasPrefix(current.Revision, "unconfirmed/") &&
+		strings.HasPrefix(current.Owner, "native/"+binding+"/") {
+		preview := openAIWSReconnectRoute{observed: current}
+		preview.observed.Owner = ""
+		if preview.admitFreshTurn(c, frame, thread) {
+			released := route.waitForRelease(ctx)
+			if released == nil {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_unavailable attempt=%s", attempt)
+				return ctx, ErrOpenAIWSReconnectRejected
+			}
+			current = *released
+			route.observed = current
+		}
+	}
 	if (route.pin.RouteID != 0 && route.pin.bindingID() == "") ||
 		(strings.HasPrefix(current.Revision, "unconfirmed/") && !route.admitFreshTurn(c, frame, thread)) {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed")
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed attempt=%s", route.attempt)
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
 	verified := current.confirmed() && openAIWSReconnectThreadMatches(c, frame, thread)
@@ -139,21 +162,27 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 		route.bridgeCandidate = route.portable && batch == "" && s.openAIWSHTTPBridgeEnabled() &&
 			s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled && s.httpUpstream != nil && openAIWSBridgeResumeInput(frame)
 		if !route.portable {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s", openAIWSReconnectBlockReason(frame, batch))
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s attempt=%s", openAIWSReconnectBlockReason(frame, batch), route.attempt)
 		}
 	} else if route.pin.bindingID() != "" {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unverified_history")
+		outcome := "unverified_history"
+		if route.freshTurn && route.released.Load() {
+			outcome = "fresh_turn_released"
+		} else if route.freshTurn {
+			outcome = "fresh_turn"
+		}
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s attempt=%s", outcome, route.attempt)
 	}
 	if current.Owner != "" {
 		if !verified || !strings.HasPrefix(current.Owner, "native/"+current.bindingID()+"/") {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_conflict")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_conflict attempt=%s", route.attempt)
 			return ctx, ErrOpenAIWSReconnectRejected
 		}
 		if _, idle := store.idleReaders.Load(openAIWSIdleReader{key, current}); !idle {
 			// A different slot may already be draining the old socket.
 			// Never cancel that owner, or accept a different revision.
-			if !route.portable || !route.waitForRelease(ctx) {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_unavailable")
+			if !route.portable || route.waitForRelease(ctx) == nil {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_unavailable attempt=%s", route.attempt)
 				return ctx, ErrOpenAIWSReconnectRejected
 			}
 		}
@@ -221,7 +250,7 @@ func (r *openAIWSReconnectRoute) releaseIdleReader() error {
 
 // Cancellation only stops a local reader. Wait for the owner to actually
 // leave the shared store; neither a timeout nor a cache miss proves release.
-func (r *openAIWSReconnectRoute) waitForRelease(ctx context.Context) bool {
+func (r *openAIWSReconnectRoute) waitForRelease(ctx context.Context) *OpenAIWSSessionRoute {
 	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
 	expected := r.observed
@@ -229,22 +258,22 @@ func (r *openAIWSReconnectRoute) waitForRelease(ctx context.Context) bool {
 	for delay := 10 * time.Millisecond; ctx.Err() == nil; delay = min(delay*2, 80*time.Millisecond) {
 		cur, err := r.store.readReconnectRoute(ctx, r.key)
 		if err != nil || ctx.Err() != nil {
-			return false
+			return nil
 		}
 		if cur == expected {
 			r.released.Store(true)
-			return true
+			return &cur
 		}
 		if cur != r.observed {
-			return false
+			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return nil
 		case <-time.After(delay):
 		}
 	}
-	return false
+	return nil
 }
 
 func (r *openAIWSReconnectRoute) canMove() bool {
@@ -274,16 +303,17 @@ func (r *openAIWSReconnectRoute) matches(key openAIWSSessionPreemptKey, cur Open
 func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, route *openAIWSReconnectRoute, req OpenAIAccountScheduleRequest) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	decision := OpenAIAccountScheduleDecision{Layer: openAIAccountScheduleLayerSessionSticky}
 	if s.checkChannelPricingRestriction(ctx, req.GroupID, req.RequestedModel) {
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=channel_restricted attempt=%s", route.attempt)
 		return nil, decision, ErrOpenAIWSReconnectRejected
 	}
 	// A disabled account can exit sticky selection before slot acquisition.
 	// Win the idle read first even in that case, then require durable release.
 	if route.portable && route.observed.Owner != "" && !route.released.Load() {
-		if ctx.Err() != nil || route.releaseIdleReader() != nil || !route.waitForRelease(ctx) {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=handoff_conflict")
+		if ctx.Err() != nil || route.releaseIdleReader() != nil || route.waitForRelease(ctx) == nil {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=handoff_conflict attempt=%s", route.attempt)
 			return nil, decision, ErrOpenAIWSReconnectRejected
 		}
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=idle_released")
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=idle_released attempt=%s", route.attempt)
 	}
 	req.StickyAccountID = route.pin.AccountID
 	req.SessionHash = route.key.sessionHash
@@ -295,11 +325,11 @@ func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, rout
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrAccountEgressCapacityFull):
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=capacity_full")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=capacity_full attempt=%s", route.attempt)
 		case errors.Is(err, ErrAccountEgressNoRoute):
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=egress_unavailable")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=egress_unavailable attempt=%s", route.attempt)
 		default:
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=selection_error")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=selection_error attempt=%s", route.attempt)
 		}
 		return nil, decision, err
 	}
@@ -311,9 +341,9 @@ func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, rout
 			selected.ReleaseFunc()
 		}
 		if selected == nil || selected.Account == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=original_unavailable")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=original_unavailable attempt=%s", route.attempt)
 		} else {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=binding_unavailable")
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=binding_unavailable attempt=%s", route.attempt)
 		}
 		return nil, decision, ErrAccountEgressNoRoute
 	}
