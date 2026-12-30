@@ -564,14 +564,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 	attemptField := c.GetString(kkaiattribution.WSInterruptHeader)
 	interruptField := attemptField
-	var ahead *openAIWSInterruptWindow
+	var ahead chan openAIWSClientReadResult
 	readClientMessage := func(readCtx context.Context) ([]byte, error) {
 		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
 		var msgType coderws.MessageType
 		var payload []byte
 		var readErr error
 		if ahead != nil {
-			msgType, payload, readErr = awaitOpenAIWSClientMessage(readCtx, clientConn, idleTimeout, coderws.StatusNormalClosure, "websocket idle timeout", nil, nil, ahead.read)
+			msgType, payload, readErr = awaitOpenAIWSClientMessage(readCtx, clientConn, idleTimeout, coderws.StatusNormalClosure, "websocket idle timeout", nil, nil, ahead)
 			ahead = nil
 			// A racing interrupt belongs to the previous response even when
 			// the terminal won. Never admit it as the next billable turn.
@@ -686,6 +686,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	var routeGuard *openAIWSRouteGuard
 	var warmupID, warmupConn, reconnectBatch string
 	prepareReconnect := func(p *openAIWSClientPayload) bool {
+		if reconnect != nil && reconnect.freshTurn && strings.Contains(routeGuard.current.Revision, "/interrupted/") {
+			// Recheck the actual frame against the same revision. Inline
+			// reasoning never leaves this binding or needs its IDs stripped.
+			preview := openAIWSReconnectRoute{observed: routeGuard.current}
+			return preview.admitFreshTurn(c, p.rawForHash, threadID)
+		}
 		_, reconnectBatch, _ = strings.Cut(routeGuard.current.Revision, "/tools/")
 		if !openAIWSIndependentFrame(p.rawForHash, warmupID, reconnectBatch) {
 			return false
@@ -1539,7 +1545,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		if routeGuard != nil {
 			completedBatch = ""
-			if routeGuard.migrating {
+			if routeGuard.migrating || (turn == 1 && reconnect != nil && reconnect.freshTurn) {
 				historyTools.collect(upstreamPayload, clientTurnID)
 			} else if clientTurnID == "" || clientTurnID != historyTools.turnID {
 				historyTools = openAIWSReconnectTools{}
@@ -1566,6 +1572,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// the binding can be committed. Drain this turn instead.
 		canInterrupt := interruptField != "" && clientTurnID != "" && account.Platform == PlatformOpenAI &&
 			(routeGuard == nil || !routeGuard.migrating) && gjson.GetBytes(payload, "generate").Type != gjson.False
+		canRecordStop := canInterrupt && routeGuard != nil && !routeGuard.compat && turnStoreDisabled
 		mappedModel := ""
 		var mappedModelBytes []byte
 		if originalModel != "" {
@@ -1807,6 +1814,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			if !clientDisconnected && blockedToolClose == nil {
+				if canRecordStop && (eventType == "response.output_item.added" || eventType == "response.output_item.done") {
+					canRecordStop = openAIWSInterruptTextItem(gjson.GetBytes(upstreamMessage, "item"))
+				}
 				if routeGuard != nil && clientTurnID != "" && eventType == "response.output_item.done" {
 					if delivered == nil {
 						delivered = make(openAIWSReconnectBatch)
@@ -1899,8 +1909,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							gjson.GetBytes(message, "response.id").Str == responseID && len(message) < (1<<20)-128 {
 							if marked, err := sjson.SetBytes(message, interruptField, true); err == nil {
 								interrupt = &openAIWSInterruptWindow{attempt: kkaiattribution.WSAttemptTag(attemptField, turn)}
-								interrupt.start(ctx, clientConn, lease, responseID, turnStreamID, s.openAIWSWriteTimeout())
-								ahead = interrupt
+								interrupt.start(ctx, clientConn, lease, responseID, turnStreamID, s.openAIWSWriteTimeout(), ahead)
+								ahead = interrupt.read
 								message = marked
 							}
 						}
@@ -1940,6 +1950,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if routeGuard != nil && !clientDisconnected && strings.TrimSpace(eventResponseID) != "" && (eventType == "response.completed" || eventType == "response.done") {
 					status := openAIWSTerminalTypeWithStatus(upstreamMessage, eventType)
 					routeCompleted = (status == "response.completed" || status == "response.done") && !gjson.GetBytes(upstreamMessage, "response.error").IsObject() && !gjson.GetBytes(upstreamMessage, "error").IsObject()
+				}
+				if canRecordStop && !clientDisconnected && interruptField != "" && blockedToolClose == nil &&
+					interrupt.confirmed(eventType, responseID, response, upstreamMessage) && openAIWSReconnectThreadMatches(c, currentClientPayload, threadID) {
+					// Keep the unconfirmed fence for migration and old readers.
+					// Only a different task on this exact binding can use this receipt.
+					next := routeGuard.current
+					next.Revision = strings.Replace(next.Revision, "/turn/", "/interrupted/", 1)
+					if err := routeGuard.swap(ctx, next); err != nil {
+						logOpenAIWSModeInfo("ingress_ws_interrupt outcome=commit_conflict attempt=%s", interrupt.attempt)
+					}
 				}
 				cleanCompletion := routeCompleted && response.Get("error").Type == gjson.Null &&
 					response.Get("incomplete_details").Type == gjson.Null && gjson.GetBytes(upstreamMessage, "error").Type == gjson.Null
@@ -2235,9 +2255,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		if !skipBeforeTurn && hooks != nil && hooks.BeforeTurn != nil {
-			if err := hooks.BeforeTurn(turn); err != nil {
-				if refusal, ok := err.(*OpenAIWSClientCloseError); ok && refusal.StatusCode() == coderws.StatusTryAgainLater && refusal.Unwrap() == nil {
-					markNotSent(refusal)
+			err := hooks.BeforeTurn(turn)
+			if err != nil && turn > 1 && lastWriteTurn < turn && !hooks.RetryAttempt && ahead == nil {
+				ahead, err = waitOpenAIWSBriefCooldown(ctx, clientConn, turn, err)
+			}
+			if err != nil {
+				if refusal, ok := err.(*OpenAIWSClientCloseError); ok && refusal.StatusCode() == coderws.StatusTryAgainLater {
+					// Only local slot refusals and explicit cooldowns prove this
+					// create was rejected before dispatch. Keep unknown causes closed.
+					switch refusal.Unwrap().(type) {
+					case nil, *OpenAI429CooldownError:
+						markNotSent(refusal)
+					}
 				}
 				return err
 			}
@@ -2632,6 +2661,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 
+		// A read started during cooldown also covers the account recheck
+		// and lease acquisition. Honor a stop before committing the write.
+		select {
+		case msg := <-ahead:
+			if msg.err != nil || gjson.GetBytes(msg.payload, "type").Str == "response.cancel" {
+				return context.Canceled
+			}
+			ahead <- msg
+		default:
+		}
 		allowPrevResponseRecovery := (routeGuard == nil || !routeGuard.migrating) && !turnPrevRecoveryTried &&
 			s.openAIWSIngressPreviousResponseRecoveryEnabled() &&
 			currentPreviousResponseID != "" &&

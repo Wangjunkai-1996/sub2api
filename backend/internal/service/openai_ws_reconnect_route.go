@@ -75,7 +75,8 @@ func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, th
 	}
 	turn := openAIWSReconnectTurnID(frame)
 	parts := strings.Split(cur.Revision, "/")
-	if turn == "" || len(parts) != 5 || parts[2] == "" || parts[3] != "turn" ||
+	if turn == "" || len(parts) != 5 || parts[0] != "unconfirmed" || parts[2] == "" ||
+		(parts[3] != "turn" && parts[3] != "interrupted") ||
 		len(parts[4]) != 2*sha256.Size || openAIWSRouteTurnDigest(turn) == parts[4] {
 		return false
 	}
@@ -83,7 +84,7 @@ func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, th
 		return false
 	}
 	account, route, ok := parseStableAccountEgressBindingID(parts[1])
-	if !ok || (cur.bindingID() != "" && cur.bindingID() != parts[1]) || !openAIWSIndependentFrame(frame, "", "") {
+	if !ok || (cur.bindingID() != "" && cur.bindingID() != parts[1]) || !openAIWSReconnectInput(frame, "", "", parts[3] == "interrupted") {
 		return false
 	}
 	r.pin = OpenAIWSSessionRoute{AccountID: account, RouteID: route}
@@ -136,11 +137,10 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 	// A different, self-contained turn can arrive while a failed socket is
 	// unwinding. Preview eligibility only. Never evict the old owner or use
 	// the preview for routing: admission below requires the exact readback.
-	if binding := current.bindingID(); binding != "" && strings.HasPrefix(current.Revision, "unconfirmed/") &&
-		strings.HasPrefix(current.Owner, "native/"+binding+"/") {
+	if strings.HasPrefix(current.Revision, "unconfirmed/") && strings.HasPrefix(current.Owner, "native/") {
 		preview := openAIWSReconnectRoute{observed: current}
 		preview.observed.Owner = ""
-		if preview.admitFreshTurn(c, frame, thread) {
+		if preview.admitFreshTurn(c, frame, thread) && strings.HasPrefix(current.Owner, "native/"+preview.pin.bindingID()+"/") {
 			released := route.waitForRelease(ctx)
 			if released == nil {
 				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_unavailable attempt=%s", attempt)
@@ -354,8 +354,11 @@ func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, rout
 }
 
 func (r *openAIWSReconnectRoute) canFallback(ctx context.Context, err error) bool {
+	// A confirmed cooldown makes the pinned account unavailable, but a
+	// failed recovery-state lookup must not authorize a move.
+	_, cooling := err.(*OpenAI429CooldownError)
 	return r.canMove() && ctx.Err() == nil &&
-		(errors.Is(err, ErrAccountEgressNoRoute) || errors.Is(err, ErrAccountEgressCapacityFull))
+		(cooling || errors.Is(err, ErrAccountEgressNoRoute) || errors.Is(err, ErrAccountEgressCapacityFull))
 }
 
 // The bridge can resume a full new question, never an empty prewarm or a

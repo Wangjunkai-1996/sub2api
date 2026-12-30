@@ -104,6 +104,10 @@ var openAIWSDeclarationID = regexp.MustCompile(`^at_[0-9a-f]{8}-[0-9a-f]{4}-[0-9
 // Codex labels inline items. Drop only the direct item ID on an account
 // change. The call_id linking each invocation to its output must survive.
 func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
+	return normalizeOpenAIWSReconnectItems(body, false)
+}
+
+func normalizeOpenAIWSReconnectItems(body []byte, afterStop bool) []byte {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body
@@ -116,7 +120,19 @@ func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
 			return false
 		}
 		raw := item.Raw
-		if id := item.Get("id"); id.Exists() {
+		if afterStop && item.Get("type").Str == "reasoning" {
+			// Only the validation copy may omit inline encrypted reasoning.
+			// Never treat a reference to an upstream item as inline history.
+			id, status, summary := item.Get("id"), item.Get("status"), item.Get("summary")
+			if !openAIWSOnlyFields(item, "type", "id", "status", "summary", "encrypted_content", "content") ||
+				hasDuplicateJSONObjectKeys(item) || strings.TrimSpace(item.Get("encrypted_content").Str) == "" ||
+				(id.Exists() && !strings.HasPrefix(id.Str, "rs_")) || item.Get("content").Type != gjson.Null ||
+				(status.Type != gjson.Null && status.Str != "completed") || !summary.IsArray() || !openAIWSIndependentFields(summary, 3) {
+				valid = false
+				return false
+			}
+			raw, changed = `{"type":"reasoning"}`, true
+		} else if id := item.Get("id"); id.Exists() {
 			prefix, _, _ := strings.Cut(id.Str, "_")
 			kind := item.Get("type").Str
 			matches := kind == "message" && prefix == "msg" ||
@@ -154,7 +170,11 @@ func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
 // already removed an encrypted item by the time the upstream payload is built.
 // The gateway cannot reconstruct omitted history or verify its semantics.
 func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
-	root := parseRawJSONView(stripOpenAIWSReconnectItemIDs(raw))
+	return openAIWSReconnectInput(raw, warmupID, expectedBatch, false)
+}
+
+func openAIWSReconnectInput(raw []byte, warmupID, expectedBatch string, afterStop bool) bool {
+	root := parseRawJSONView(normalizeOpenAIWSReconnectItems(raw, afterStop))
 	if !root.IsObject() || !openAIWSIndependentFields(root, 0) {
 		return false
 	}
@@ -191,6 +211,8 @@ func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
 		}
 		kind := item.Get("type").String()
 		switch kind {
+		case "reasoning":
+			return afterStop && user && pending == 0
 		case "additional_tools":
 			// A declaration is neither history nor a tool result. Accept the
 			// Codex prefix only. Never splice declarations into a pending turn.
@@ -205,7 +227,7 @@ func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
 				if pending != 0 || (awaitingReply && !afterResult) {
 					return false
 				}
-				current, followup = reply && !awaitingReply, afterResult
+				current, followup = (reply || afterStop) && !awaitingReply, afterResult
 				user = true
 			case "assistant":
 				if !user || pending != 0 {

@@ -4,8 +4,10 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	coderws "github.com/coder/websocket"
+	"github.com/tidwall/gjson"
 )
 
 type openAIWS429RecoveryContextKey struct{}
@@ -153,6 +155,50 @@ func (r *openAIWS429Recovery) begin(number int) error {
 		attempt.lifecycleMu.Unlock()
 	}
 	return nil
+}
+
+// Recheck only account admission, never the handler's slot/pricing hooks or
+// an upstream write. Hand the one pending read to the usual interrupt window.
+func waitOpenAIWSBriefCooldown(ctx context.Context, client *coderws.Conn, turn int, err error) (chan openAIWSClientReadResult, error) {
+	refusal, ok := err.(*OpenAIWSClientCloseError)
+	if !ok || refusal.StatusCode() != coderws.StatusTryAgainLater {
+		return nil, err
+	}
+	cooldown, ok := refusal.Unwrap().(*OpenAI429CooldownError)
+	recovery, _ := ctx.Value(openAIWS429RecoveryContextKey{}).(*openAIWS429Recovery)
+	if !ok || recovery == nil || cooldown.RetryAfter <= 0 || cooldown.RetryAfter > 250*time.Millisecond {
+		return nil, err
+	}
+	timer := time.NewTimer(cooldown.RetryAfter)
+	defer timer.Stop()
+	pending := startOpenAIWSClientRead(client)
+	for listen := pending; ; {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case msg := <-listen:
+			if msg.err != nil {
+				return nil, context.Canceled
+			}
+			switch gjson.GetBytes(msg.payload, "type").Str {
+			case "response.cancel":
+				return nil, context.Canceled
+			case "response.interrupt":
+				// A targeted interrupt before this create has an ID belongs
+				// to the previous response. Do not cancel the new request.
+				pending = startOpenAIWSClientRead(client)
+				listen = pending
+				continue
+			}
+			pending <- msg // Keep a pipelined create in serial order.
+			listen = nil
+		case <-timer.C:
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return pending, recovery.begin(turn)
+		}
+	}
 }
 
 func (r *openAIWS429Recovery) finish(number int) {

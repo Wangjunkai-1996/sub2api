@@ -7,9 +7,83 @@ import (
 	"testing"
 	"time"
 
+	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func TestOpenAIWS429CooldownBeforeToolResult(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"call_1","name":"edit","arguments":"{}"}`
+	for _, tc := range []struct {
+		name        string
+		retry       bool
+		cacheErr    error
+		delay       time.Duration
+		wantNotSent int
+	}{
+		{name: "cooldown before first send", delay: time.Minute, wantNotSent: 2},
+		{name: "still cooling after recheck", delay: time.Millisecond, wantNotSent: 2},
+		{name: "cooldown on failover", retry: true, delay: time.Millisecond},
+		{name: "recovery unavailable", cacheErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &openAIWSCaptureConn{events: [][]byte{
+				[]byte(`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[` + call + `]}}`),
+			}}
+			cfg := newWSFailLoudTestConfig()
+			pool := newOpenAIWSConnPool(cfg)
+			t.Cleanup(pool.Close)
+			pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: up})
+			cache := &selectionRecoveryTestCache{}
+			svc := &OpenAIGatewayService{
+				cfg: cfg, cache: &stubGatewayCache{}, concurrencyService: NewConcurrencyService(cache),
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), openaiWSPool: pool,
+			}
+			account := &Account{
+				ID: 7204, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+				Extra: map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+			}
+			server, done := startWSIngressTestServerWithHooks(t, svc, account, &OpenAIWSIngressHooks{
+				RetryAttempt: tc.retry,
+				BeforeTurn: func(turn int) error {
+					if turn == 2 {
+						cache.deferred = map[int64]time.Duration{account.ID: tc.delay}
+						cache.stateErr = tc.cacheErr
+					}
+					return nil
+				},
+			})
+			client := dialOpenAIWSExecutionScopeClient(t, server.URL, "thread")
+			defer client.CloseNow()
+			writeOpenAIWSExecutionScopeRequest(t, client, `{"type":"response.create","model":"gpt-5.4","store":false,"input":[{"role":"user","content":"edit"}]}`)
+			event := readOpenAIWSExecutionScopeEvent(t, client)
+			require.Equal(t, "call_1", gjson.GetBytes(event, "response.output.0.call_id").String())
+			writeOpenAIWSExecutionScopeRequest(t, client, `{"type":"response.create","model":"gpt-5.4","store":false,"previous_response_id":"resp_1","input":[{"type":"function_call_output","call_id":"call_1","output":"done"}]}`)
+			select {
+			case err := <-done:
+				var refusal *OpenAIWSClientCloseError
+				require.ErrorAs(t, err, &refusal)
+				if tc.cacheErr == nil {
+					var cooldown *OpenAI429CooldownError
+					require.ErrorAs(t, err, &cooldown)
+				} else {
+					require.ErrorIs(t, err, ErrOpenAI429RecoveryUnavailable)
+				}
+				assert.Equal(t, coderws.StatusTryAgainLater, refusal.StatusCode())
+				assert.Equal(t, tc.wantNotSent, refusal.NotSentTurn)
+				if tc.name == "still cooling after recheck" {
+					assert.Len(t, cache.attempts, 3)
+				} else {
+					assert.Len(t, cache.attempts, 2)
+				}
+				assert.Len(t, up.writes, 1, "the tool result must not reach the cooling account")
+			case <-time.After(5 * time.Second):
+				t.Fatal("expected a refusal before dispatch")
+			}
+		})
+	}
+}
 
 func TestOpenAIWS429RecoveryResamplesEveryTurn(t *testing.T) {
 	cache := &selectionRecoveryTestCache{probe: true}

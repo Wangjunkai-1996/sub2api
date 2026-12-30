@@ -40,11 +40,15 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 		{"migrate declarations after warmup", true, true, AccountEgressStatusRequiredBindingUnavailable},
 		{"migrate after warmup", true, true, AccountEgressStatusRequiredBindingUnavailable},
 		{"migrate after wait", true, false, AccountEgressStatusFull},
+		{"migrate cooling account", true, false, ""},
+		{"cooling account mismatched tool", true, false, ""},
 		{"session cannot migrate", false, false, AccountEgressStatusRequiredBindingUnavailable},
 		{"delta cannot migrate", true, false, AccountEgressStatusRequiredBindingUnavailable},
 		{"changed while waiting", true, false, AccountEgressStatusFull},
 		{"lost terminal", true, false, ""},
 		{"new task after interruption", true, false, ""},
+		{"confirmed stop with inline history", true, false, ""},
+		{"confirmed stop repeated tool", true, false, ""},
 		{"cancel waiting", true, false, AccountEgressStatusFull},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,8 +121,31 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				c.Request.Header.Set("thread-id", "thread1")
 			}
 			full := wsResumeFull
+			if strings.Contains(tc.name, "cooling account") {
+				slots.coolingAccountID = a.ID
+				const call = `{"type":"function_call","name":"edit","call_id":"call_1","arguments":"{}"}`
+				batch := make(openAIWSReconnectBatch)
+				require.True(t, batch.add(gjson.Parse(call)))
+				proof := batch.confirm("task1", gjson.Parse("["+call+"]"))
+				require.NotEmpty(t, proof)
+				cache.route.Revision += "/tools/" + proof
+				full = `{"type":"response.create","model":"gpt-5.1","store":false,"instructions":"do this","client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"task1\"}"},` +
+					`"input":[{"role":"user","content":"edit"},` + call + `,{"type":"function_call_output","call_id":"call_1","output":"done"}]}`
+				if tc.name == "cooling account mismatched tool" {
+					full = strings.Replace(full, `"name":"edit"`, `"name":"other"`, 1)
+				}
+			}
 			if strings.Contains(tc.name, "declarations") {
 				full = strings.Replace(full, `"input":[`, `"input":[`+wsReconnectDeclaration+`,`, 1)
+			}
+			if strings.HasPrefix(tc.name, "confirmed stop") {
+				cache.route.Revision = "unconfirmed/901:42/previous/interrupted/" + openAIWSRouteTurnDigest("first")
+				full = `{"type":"response.create","model":"gpt-5.1","store":false,"instructions":"do this","client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input":[{"role":"user","content":"first"},{"type":"reasoning","id":"rs_a","encrypted_content":"opaque","summary":[]},{"role":"user","content":"next"}]}`
+			}
+			if tc.name == "confirmed stop repeated tool" {
+				const call = `{"type":"function_call","call_id":"old","name":"edit","arguments":"{}"}`
+				full = strings.Replace(full, `{"role":"user","content":"next"}`, call+`,{"type":"function_call_output","call_id":"old","output":"saved"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}`, 1)
+				up.events = append(up.events, []byte(`{"type":"response.output_item.done","item":`+call+`}`))
 			}
 			frames := []string{full}
 			if tc.name == "new task after interruption" || tc.name == "lost terminal" {
@@ -175,7 +202,7 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			prepared, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frames[0]))
 			require.NoError(t, err)
 			selected, _, err := svc.SelectAccountWithSchedulerForCapability(prepared, &group, "", "shared", "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
-			if tc.name == "session cannot migrate" || tc.name == "delta cannot migrate" || tc.name == "cancel waiting" {
+			if tc.name == "session cannot migrate" || tc.name == "delta cannot migrate" || tc.name == "cancel waiting" || tc.name == "cooling account mismatched tool" {
 				require.Error(t, err)
 				require.Nil(t, selected)
 				require.Equal(t, []string{"901:42"}, attempts)
@@ -203,7 +230,7 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				require.Equal(t, []string{"901:42"}, attempts)
 			}
 			require.Equal(t, binding, selected.Account.SelectedEgress.BindingID)
-			if tc.name == "migrate declarations" {
+			if tc.name == "migrate declarations" || tc.name == "migrate cooling account" {
 				repeated, _, e := svc.SelectAccountWithSchedulerForCapability(prepared, &group, "", "shared", "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
 				require.ErrorIs(t, e, ErrOpenAIWSReconnectRejected)
 				require.Nil(t, repeated)
@@ -267,6 +294,13 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				return
 			}
 			require.Empty(t, cache.owners)
+			if tc.name == "confirmed stop repeated tool" {
+				require.ErrorIs(t, proxyErr, ErrOpenAIWSReconnectRejected)
+				require.Equal(t, "tool_replay_blocked", gjson.GetBytes(event, "response.incomplete_details.reason").Str)
+				require.NotContains(t, string(event), "call_id")
+				require.Len(t, up.writes, 1)
+				return
+			}
 			if tc.name == "lost terminal" {
 				require.Error(t, proxyErr)
 				var failover *UpstreamFailoverError
@@ -457,7 +491,7 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 	cfg := newWSFailLoudTestConfig()
 	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
 	newTask := strings.Replace(wsResumeFull, `"input"`, `"client_metadata":{"turn_id":"second","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input"`, 1)
-	for _, name := range []string{"released", "held", "changed owner", "changed revision", "changed binding", "read error", "cancelled", "same turn", "no prior turn", "wrong owner", "warmup", "tool result", "private reference", "parent delta"} {
+	for _, name := range []string{"released", "first turn interrupted", "held", "changed owner", "changed revision", "changed binding", "read error", "cancelled", "same turn", "no prior turn", "wrong owner", "warmup", "tool result", "private reference", "parent delta"} {
 		t.Run(name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest("GET", "/", nil)
@@ -468,6 +502,10 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 			frame := newTask
 			old := OpenAIWSSessionRoute{AccountID: 901, RouteID: 42, Revision: "unconfirmed/901:42/lost/turn/" + openAIWSRouteTurnDigest("first"), Owner: "native/901:42/active"}
 			switch name {
+			case "first turn interrupted":
+				old.AccountID, old.RouteID = 0, 0
+				old.Revision = strings.Replace(old.Revision, "/turn/", "/interrupted/", 1)
+				frame = strings.Replace(frame, `{"role":"user","content":"test"},{"role":"assistant","content":"done"},`, "", 1)
 			case "same turn":
 				frame = strings.ReplaceAll(frame, "second", "first")
 			case "no prior turn":
@@ -508,7 +546,7 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 				require.Equal(t, old, cache.first, "normal continuation must not consult the reconnect route")
 				return
 			}
-			if name != "released" {
+			if name != "released" && name != "first turn interrupted" {
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 				require.Nil(t, r)
 				require.Empty(t, cache.owners)
