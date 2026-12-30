@@ -737,9 +737,9 @@ func (s *OpenAIGatewayService) acquirePreviousResponseAccountSlot(
 	defer s.concurrencyService.DecrementAccountWaitCount(ctx, account.ID)
 
 	wait := cfg.StickySessionWaitTimeout
-	if pinnedOpenAIWSReconnect(ctx) != nil {
+	if route := pinnedOpenAIWSReconnect(ctx); route != nil {
 		wait = min(wait, openAIWSReconnectWait)
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=waiting_for_original_egress")
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=waiting_for_original_egress attempt=%s", route.attempt)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()

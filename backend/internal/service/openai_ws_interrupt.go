@@ -15,6 +15,7 @@ import (
 // delivers exactly one targeted interrupt or retains the next ordinary frame
 // for serial admission. Never start a second reader on the same client.
 type openAIWSInterruptWindow struct {
+	attempt string
 	read    chan openAIWSClientReadResult
 	mu      sync.Mutex
 	retired bool
@@ -57,10 +58,10 @@ func (w *openAIWSInterruptWindow) forward(ctx context.Context, lease *openAIWSCo
 		// The generation was already sent. A partial control write is not
 		// grounds for a second generation or a signed not-sent response.
 		lease.MarkBroken()
-		logOpenAIWSModeInfo("ingress_ws_interrupt outcome=write_failed")
+		logOpenAIWSModeInfo("ingress_ws_interrupt outcome=write_failed attempt=%s", w.attempt)
 		return
 	}
-	logOpenAIWSModeInfo("ingress_ws_interrupt outcome=sent")
+	logOpenAIWSModeInfo("ingress_ws_interrupt outcome=sent attempt=%s", w.attempt)
 }
 
 func (w *openAIWSInterruptWindow) retire() {

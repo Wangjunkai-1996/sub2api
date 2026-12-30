@@ -452,6 +452,84 @@ func TestWSReconnectRemoteHandoff(t *testing.T) {
 	}
 }
 
+func TestWSReconnectFreshTurnHandoff(t *testing.T) {
+	group := int64(7)
+	cfg := newWSFailLoudTestConfig()
+	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
+	newTask := strings.Replace(wsResumeFull, `"input"`, `"client_metadata":{"turn_id":"second","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input"`, 1)
+	for _, name := range []string{"released", "held", "changed owner", "changed revision", "changed binding", "read error", "cancelled", "same turn", "no prior turn", "wrong owner", "warmup", "tool result", "private reference", "parent delta"} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("GET", "/", nil)
+			c.Set("api_key", &APIKey{ID: 15, GroupID: &group})
+			c.Request.Header.Set("thread-id", "thread1")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			frame := newTask
+			old := OpenAIWSSessionRoute{AccountID: 901, RouteID: 42, Revision: "unconfirmed/901:42/lost/turn/" + openAIWSRouteTurnDigest("first"), Owner: "native/901:42/active"}
+			switch name {
+			case "same turn":
+				frame = strings.ReplaceAll(frame, "second", "first")
+			case "no prior turn":
+				old.Revision = "unconfirmed/901:42/lost"
+			case "wrong owner":
+				old.Owner = "native/901:43/active"
+			case "warmup":
+				frame = strings.Replace(frame, `"input":`, `"generate":false,"input":`, 1)
+			case "tool result":
+				frame = strings.Replace(frame, `{"role":"user","content":"next"}`, `{"type":"function_call_output","call_id":"call_x","output":"ok"}`, 1)
+			case "private reference":
+				frame = strings.Replace(frame, `"input":[`, `"input":[{"type":"item_reference","id":"private"},`, 1)
+			case "parent delta":
+				frame = strings.Replace(frame, `"input":`, `"previous_response_id":"parent","input":`, 1)
+			}
+			next := old
+			next.Owner = ""
+			switch name {
+			case "held":
+				next = old
+			case "changed owner":
+				next.Owner = "native/901:42/other"
+			case "changed revision":
+				next.Revision = strings.Replace(old.Revision, "lost", "other", 1)
+			case "changed binding":
+				next.RouteID++
+			case "cancelled":
+				cancel()
+			}
+			cache := &wsDrainingRouteCache{first: old, next: next, fail: name == "read error"}
+			cache.route = next
+			svc := &OpenAIGatewayService{cfg: cfg, cache: cache}
+			prepared, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frame))
+			r := openAIWSReconnectFromContext(prepared)
+			if name == "parent delta" {
+				require.NoError(t, err)
+				require.Nil(t, r)
+				require.Equal(t, old, cache.first, "normal continuation must not consult the reconnect route")
+				return
+			}
+			if name != "released" {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Nil(t, r)
+				require.Empty(t, cache.owners)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, r)
+			require.True(t, r.matches(r.key, next, "901:42"))
+			require.False(t, r.matches(r.key, next, "902:43"))
+			require.False(t, r.matches(r.key, old, "901:42"))
+			one, err := svc.readNativeWSRoute(prepared, r.store, r.key, "901:42")
+			require.NoError(t, err)
+			two, err := svc.readNativeWSRoute(prepared, r.store, r.key, "901:42")
+			require.NoError(t, err)
+			require.NoError(t, one.claim(prepared, "native"))
+			require.ErrorIs(t, two.claim(prepared, "native"), ErrOpenAIWSReconnectRejected)
+			require.NoError(t, one.beforeWrite(prepared, false, "second"))
+		})
+	}
+}
+
 func (*wsUnavailableRouteCache) ReadOpenAIWSSessionRoute(context.Context, int64, OpenAIWSSessionRouteKeys) (OpenAIWSSessionRoute, error) {
 	return OpenAIWSSessionRoute{}, errors.New("cache unavailable")
 }
