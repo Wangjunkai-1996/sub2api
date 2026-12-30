@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,6 +99,7 @@ func openAIWSReconnectThreadMatches(c *gin.Context, raw []byte, threadID string)
 }
 
 var openAIWSReconnectItemID = regexp.MustCompile(`^(msg|fc|fco)_[a-zA-Z0-9_-]+$`)
+var openAIWSDeclarationID = regexp.MustCompile(`^at_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // Codex labels inline items. Drop only the direct item ID on an account
 // change. The call_id linking each invocation to its output must survive.
@@ -120,7 +122,11 @@ func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
 			matches := kind == "message" && prefix == "msg" ||
 				kind == "function_call" && prefix == "fc" ||
 				kind == "function_call_output" && prefix == "fco"
-			if !matches || len(id.Str) > 64 || !openAIWSReconnectItemID.MatchString(id.Str) || hasDuplicateJSONObjectKeys(item) {
+			local := matches && len(id.Str) <= 64 && openAIWSReconnectItemID.MatchString(id.Str)
+			if kind == "additional_tools" {
+				local = openAIWSDeclarationID.MatchString(id.Str)
+			}
+			if !local || hasDuplicateJSONObjectKeys(item) {
 				valid = false
 				return false
 			}
@@ -174,7 +180,7 @@ func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
 	var lastBatch []gjson.Result
 	calls := map[string]string{}
 	pending := 0
-	input.ForEach(func(_, item gjson.Result) bool {
+	input.ForEach(func(index, item gjson.Result) bool {
 		afterResult := toolTail
 		current, toolTail, followup = false, false, false
 		if !item.IsObject() {
@@ -185,6 +191,10 @@ func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
 		}
 		kind := item.Get("type").String()
 		switch kind {
+		case "additional_tools":
+			// A declaration is neither history nor a tool result. Accept the
+			// Codex prefix only. Never splice declarations into a pending turn.
+			return index.Int() == 0 && openAIWSInlineDeclaration(item, root.Get("tools"))
 		case "", "message":
 			if item.Get("call_id").Exists() || !openAIWSIndependentContent(item.Get("content")) {
 				return false
@@ -247,7 +257,9 @@ func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
 		return false
 	}
 	if !toolTail && !followup {
-		return current
+		// A newer question cannot erase a pending, attested batch by
+		// omitting its calls and presenting an older completed answer.
+		return current && expectedBatch == ""
 	}
 	turnID := openAIWSReconnectTurnID(raw)
 	if expectedBatch == "" || turnID == "" {
@@ -269,6 +281,109 @@ func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
 		return stopped && ok && oldTurn != "" && oldTurn != newTurn && oldCalls == newCalls
 	}
 	return digest == expectedBatch
+}
+
+// Check the original location and namespace of every inline definition.
+// A local label alone is never proof that its contents can move.
+func openAIWSInlineDeclaration(item, top gjson.Result) bool {
+	if item.Get("role").Str != "developer" || !openAIWSOnlyFields(item, "type", "role", "tools", "id") {
+		return false
+	}
+	if id := item.Get("id"); id.Exists() && !openAIWSDeclarationID.MatchString(id.Str) {
+		return false
+	}
+	names := make(map[string]bool)
+	top.ForEach(func(_, tool gjson.Result) bool {
+		if name := tool.Get("name").Str; name != "" {
+			names[name] = true
+		}
+		return true
+	})
+	return openAIWSInlineTools(item.Get("tools"), names, true)
+}
+
+func openAIWSOnlyFields(obj gjson.Result, allowed ...string) bool {
+	ok := obj.IsObject()
+	obj.ForEach(func(key, _ gjson.Result) bool {
+		ok = slices.Contains(allowed, key.Str)
+		return ok
+	})
+	return ok
+}
+
+func openAIWSInlineTools(tools gjson.Result, names map[string]bool, namespaceAllowed bool) bool {
+	if !tools.IsArray() || !tools.Get("0").Exists() {
+		return false
+	}
+	for _, tool := range tools.Array() {
+		name := tool.Get("name").Str
+		if name == "" || strings.TrimSpace(name) != name || names[name] {
+			return false
+		}
+		names[name] = true
+		if d := tool.Get("description"); d.Exists() && d.Type != gjson.String {
+			return false
+		}
+		switch tool.Get("type").Str {
+		case "namespace":
+			if !namespaceAllowed || !openAIWSOnlyFields(tool, "type", "name", "description", "tools") ||
+				!openAIWSInlineTools(tool.Get("tools"), make(map[string]bool), false) {
+				return false
+			}
+		case "function":
+			if !openAIWSOnlyFields(tool, "type", "name", "description", "parameters", "strict") {
+				return false
+			}
+			if strict := tool.Get("strict"); strict.Exists() && strict.Type != gjson.True && strict.Type != gjson.False {
+				return false
+			}
+			if schema := tool.Get("parameters"); !schema.IsObject() || !openAIWSLocalSchema(schema, 0) {
+				return false
+			}
+		case "custom":
+			if !openAIWSOnlyFields(tool, "type", "name", "description", "format") {
+				return false
+			}
+			format := tool.Get("format")
+			if !format.Exists() || (format.Get("type").Str == "text" && openAIWSOnlyFields(format, "type")) {
+				continue
+			}
+			if !openAIWSOnlyFields(format, "type", "syntax", "definition") || format.Get("type").Str != "grammar" ||
+				(format.Get("syntax").Str != "lark" && format.Get("syntax").Str != "regex") || strings.TrimSpace(format.Get("definition").Str) == "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// JSON Schema property names are data (including "id"). References must
+// remain inside this document, and object keys must be unambiguous.
+func openAIWSLocalSchema(value gjson.Result, depth int) bool {
+	if depth > 32 {
+		return false
+	}
+	if !value.IsArray() && !value.IsObject() {
+		return true
+	}
+	if value.IsObject() && hasDuplicateJSONObjectKeys(value) {
+		return false
+	}
+	ok := true
+	value.ForEach(func(k, v gjson.Result) bool {
+		switch k.Str {
+		case "$ref", "$dynamicRef", "$recursiveRef":
+			ok = strings.HasPrefix(v.Str, "#")
+		case "$id":
+			ok = false
+		default:
+			ok = openAIWSLocalSchema(v, depth+1)
+		}
+		return ok
+	})
+	return ok
 }
 
 func openAIWSIndependentContent(value gjson.Result) bool {

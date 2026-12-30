@@ -8,6 +8,58 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const (
+	wsReconnectLabel       = `"id":"at_019001cc-4599-7aac-b034-eee4cf17f100",`
+	wsReconnectFunction    = `{"type":"function","name":"read","description":"read text","parameters":{"type":"object","properties":{"id":{"type":"string"}}},"strict":false}`
+	wsReconnectNamespace   = `{"type":"namespace","name":"local","description":"local","tools":[` + wsReconnectFunction + `,{"type":"custom","name":"patch","description":"edit","format":{"type":"grammar","syntax":"lark","definition":"start: TEXT"}}]}`
+	wsReconnectDeclaration = `{"type":"additional_tools",` + wsReconnectLabel + `"role":"developer","tools":[` + wsReconnectNamespace + `]}`
+)
+
+func TestWSReconnectToolDeclarations(t *testing.T) {
+	const marker = `"input":[`
+	frame := func(decl string) []byte {
+		return []byte(strings.Replace(wsResumeFull, marker, marker+decl+",", 1))
+	}
+	original := frame(wsReconnectDeclaration)
+	plain := frame(strings.Replace(wsReconnectDeclaration, wsReconnectLabel, "", 1))
+	require.True(t, openAIWSIndependentFrame(original, "", ""))
+	require.True(t, openAIWSIndependentFrame(plain, "", ""))
+	require.Equal(t, plain, stripOpenAIWSReconnectItemIDs(original))
+	require.Equal(t, frame(wsReconnectDeclaration), original)
+	for _, tc := range []struct{ name, before, after string }{
+		{"foreign", "at_", "rs_"},
+		{"non UUID", wsReconnectLabel, `"id":"at_local",`},
+		{"duplicate label", wsReconnectLabel, wsReconnectLabel + wsReconnectLabel},
+		{"role", "developer", "user"},
+		{"spurious output", wsReconnectLabel, `"call_id":"call_1",`},
+		{"empty", wsReconnectNamespace, ""},
+		{"unresolved namespace", wsReconnectNamespace, `{"name":"local","type":"namespace"}`},
+		{"duplicate namespace", wsReconnectNamespace, wsReconnectNamespace + "," + wsReconnectNamespace},
+		{"duplicate name", `"patch"`, `"read"`},
+		{"duplicate key", `"read"`, `"read","name":"again"`},
+		{"duplicate schema key", `"properties"`, `"properties":{},"properties"`},
+		{"external schema", `"properties"`, `"$ref":"https://example.invalid/schema","properties"`},
+		{"remote resource", `"strict":false`, `"file_id":"resource"`},
+		{"hosted tool", wsReconnectFunction, `{"type":"web_search","name":"web"}`},
+		{"private reasoning", wsReconnectLabel, `"encrypted_content":"opaque",`},
+		{"nested reference", `"syntax":"lark"`, `"syntax":"lark","id":"foreign"`},
+		{"unsupported nested type", `"grammar"`, `"remote"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, openAIWSIndependentFrame(frame(strings.Replace(wsReconnectDeclaration, tc.before, tc.after, 1)), "", ""))
+		})
+	}
+	for _, body := range []string{
+		`{"input":[` + wsReconnectDeclaration + `,{"role":"user","content":"continue"}]}`,
+		`{"input":[` + wsReconnectDeclaration + `,{"type":"function_call_output","call_id":"c","output":"done"}]}`,
+		strings.Replace(wsResumeFull, marker, `"tools":[`+wsReconnectNamespace+`],`+marker+wsReconnectDeclaration+",", 1),
+		strings.Replace(wsResumeFull, `{"role":"user","content":"next"}`, wsReconnectDeclaration+`,{"role":"user","content":"next"}`, 1),
+		string(frame(wsReconnectDeclaration + `,{"type":"reasoning","encrypted_content":"opaque"}`)),
+	} {
+		require.False(t, openAIWSIndependentFrame([]byte(body), "", ""))
+	}
+}
+
 func TestWSReconnectIndependentFrame(t *testing.T) {
 	const (
 		question = `{"role":"user","content":[{"type":"input_text","text":"check"}]}`
@@ -106,6 +158,10 @@ func TestWSReconnectToolBatch(t *testing.T) {
 	require.True(t, batch.add(gjson.Parse(b)))
 	proof := batch.confirm("task1", gjson.Parse("["+b+","+a+"]"))
 	require.NotEmpty(t, proof)
+	withDecl := strings.Replace(both, `"input":[`, `"input":[`+wsReconnectDeclaration+",", 1)
+	require.True(t, openAIWSIndependentFrame([]byte(withDecl), "", proof))
+	require.False(t, openAIWSIndependentFrame([]byte(withDecl), "", ""))
+	require.False(t, openAIWSIndependentFrame([]byte(wsResumeFull), "", proof))
 	require.Empty(t, batch.confirm("task1", gjson.Result{}))
 	require.Empty(t, batch.confirm("task1", gjson.Parse("["+a+"]")))
 	require.Empty(t, batch.confirm("task1", gjson.Parse("["+a+","+b+","+b+"]")))
