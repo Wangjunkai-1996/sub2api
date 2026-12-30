@@ -122,15 +122,18 @@ func (g *openAIWSRouteGuard) claim(ctx context.Context, mode string) error {
 
 // Recheck ownership immediately before each write. A lost reply leaves the
 // confirmed account usable, but no longer eligible for a cross-account move.
-func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool) error {
+func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnID string) error {
 	next := g.current
-	if !warmup && !strings.HasPrefix(next.Revision, "unconfirmed/") {
+	if !warmup {
 		// Without a prior success, record only the attempted target. Do not
 		// publish the legacy account/route pair until the business reply.
 		if next.AccountID == 0 {
 			next.RouteID = 0
 		}
 		next.Revision = "unconfirmed/" + g.target + "/" + uuid.NewString()
+		if turnID != "" && !g.compat {
+			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
+		}
 	}
 	return g.swap(ctx, next)
 }

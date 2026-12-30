@@ -736,7 +736,12 @@ func (s *OpenAIGatewayService) acquirePreviousResponseAccountSlot(
 	}
 	defer s.concurrencyService.DecrementAccountWaitCount(ctx, account.ID)
 
-	waitCtx, cancel := context.WithTimeout(ctx, cfg.StickySessionWaitTimeout)
+	wait := cfg.StickySessionWaitTimeout
+	if pinnedOpenAIWSReconnect(ctx) != nil {
+		wait = min(wait, openAIWSReconnectWait)
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=waiting_for_original_egress")
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	for {
 		timer := time.NewTimer(accountEgressWaitPollInterval)
@@ -755,6 +760,15 @@ func (s *OpenAIGatewayService) acquirePreviousResponseAccountSlot(
 		// Recovery admission belongs to the request, not this temporary wait.
 		result, err = acquireAccountSlotForSelection(waitCtx, s.concurrencyService, s.settingService, account)
 		if err == nil && result != nil && result.Acquired {
+			if result.Egress == nil || waitCtx.Err() != nil || !result.Egress.Lease.bindAfterWait(ctx) {
+				if result.ReleaseFunc != nil {
+					result.ReleaseFunc()
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, ErrAccountEgressUnavailable
+			}
 			return result, nil
 		}
 		if !errors.Is(err, ErrAccountEgressCapacityFull) {

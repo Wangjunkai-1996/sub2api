@@ -126,8 +126,9 @@ type openAIHTTPResponseInvalidStateStore interface {
 }
 
 type defaultOpenAIWSStateStore struct {
-	cache  GatewayCache
-	routes OpenAIWSSessionRouteCache
+	cache       GatewayCache
+	routes      OpenAIWSSessionRouteCache
+	idleReaders sync.Map // openAIWSIdleReader -> context.CancelFunc, only between completed native turns
 
 	responseToAccountMu  sync.RWMutex
 	responseToAccount    map[string]openAIWSAccountBinding

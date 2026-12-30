@@ -85,9 +85,12 @@ func wrapOpenAIWSFallback(reason string, err error) error {
 
 // OpenAIWSClientCloseError 表示应以指定 WebSocket close code 主动关闭客户端连接的错误。
 type OpenAIWSClientCloseError struct {
-	statusCode coderws.StatusCode
-	reason     string
-	err        error
+	// Positive only for a local routing refusal before the first write of this
+	// create. Never derive this from a close code or an upstream error message.
+	NotSentTurn int
+	statusCode  coderws.StatusCode
+	reason      string
+	err         error
 }
 
 type openAIWSIngressTurnError struct {
@@ -171,8 +174,11 @@ func isOpenAIWSIngressTurnRetryable(err error) bool {
 	if turnErr.wroteDownstream {
 		return false
 	}
-	// Only the local closed-lease error proves the frame never reached the
-	// writer. A failed write or first read can follow a billable generation.
+	if turnErr.stage == "read_reused_upstream" {
+		return isOpenAIUpstreamConnectionResetError(turnErr.cause)
+	}
+	// On fresh or managed connections the local closed-lease error is
+	// the only proof that the frame never reached the writer.
 	return turnErr.stage == "write_upstream" && errors.Is(turnErr.cause, errOpenAIWSConnClosed)
 }
 

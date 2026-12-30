@@ -3736,6 +3736,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		releaseTurnSlots()
 	}()
 
+	// A retry of this client frame must never enter the new-connection path.
+	proxyAttempted := false
+	closeBeforeProxy := func(reason string) {
+		if !proxyAttempted {
+			reason = middleware2.NewAPIWSNotSentReason(c, 1, reason)
+		}
+		closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, reason)
+	}
 	userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
 	if err != nil {
 		reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
@@ -3743,7 +3751,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	if !userAcquired {
-		closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "too many concurrent requests, please retry later")
+		closeBeforeProxy("too many concurrent requests, please retry later")
 		return
 	}
 	currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
@@ -3758,7 +3766,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return false
 		}
 		if !userAcquired {
-			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "too many concurrent requests, please retry later")
+			closeBeforeProxy("too many concurrent requests, please retry later")
 			return false
 		}
 		currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
@@ -3893,9 +3901,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
+	if requestPlatform == service.PlatformOpenAI && !imageIntent && previousResponseID == "" {
+		ctx, err = h.gatewayService.WithOpenAIWSReconnectRoute(ctx, c, firstMessage)
+		if err != nil {
+			reqLog.Warn("openai.websocket_reconnect_route_unavailable")
+			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "session routing unavailable; please retry later")
+			return
+		}
+	}
 	wsPoolDenials := newCompositePoolPlatformDenials()
-	// A retry of this client frame must never enter the new-connection path.
-	proxyAttempted := false
 	wsSelectionCtx := ctx
 
 	for {
@@ -3928,6 +3942,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "previous_response_not_found")
 				return
 			}
+			if errors.Is(err, service.ErrOpenAIWSReconnectRejected) {
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "session routing unavailable; please retry later")
+				return
+			}
 			reqLog.Warn("openai.websocket_account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
@@ -3935,7 +3953,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if lastFailoverErr != nil {
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				closeBeforeProxy("no available account")
 			}
 			return
 		}
@@ -3943,7 +3961,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if lastFailoverErr != nil {
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				closeBeforeProxy("no available account")
 			}
 			return
 		}
@@ -3965,7 +3983,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					if attemptPolicyWS.Failure.QuotaErr != nil {
 						closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
 					} else {
-						closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+						closeBeforeProxy("no available account")
 					}
 					return
 				}
@@ -4000,7 +4018,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		if !selection.Acquired {
-			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
+			closeBeforeProxy("account is busy, please retry later")
 			return
 		}
 		// Both scheduler-held slots and fast acquisitions require the same final checks.
@@ -4010,7 +4028,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			reqLog.Debug("openai.websocket_account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 				reqLog.Warn("openai.websocket_profit_veto_attempts_exhausted", zap.Int("profit_veto_count", profitVetoCount))
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				closeBeforeProxy("no available account")
 				return
 			}
 			continue
@@ -4031,7 +4049,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 			if _, alreadyExcluded := failedAccountIDs[account.ID]; alreadyExcluded || strictPreviousResponseAffinity {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account unavailable, please retry later")
+				closeBeforeProxy("account unavailable, please retry later")
 				return
 			}
 			failedAccountIDs[account.ID] = struct{}{}
@@ -4538,7 +4556,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			reqLog.Warn("openai.websocket_proxy_failed", proxyFailedFields...)
 			if hasClientCloseErr {
-				closeOpenAIClientWS(wsConn, closeErr.StatusCode(), closeErr.Reason())
+				reason := middleware2.NewAPIWSNotSentReason(c, closeErr.NotSentTurn, closeErr.Reason())
+				closeOpenAIClientWS(wsConn, closeErr.StatusCode(), reason)
 				return
 			}
 			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "upstream websocket proxy failed")

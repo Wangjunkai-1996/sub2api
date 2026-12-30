@@ -1,0 +1,367 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+const wsResumeFull = `{"type":"response.create","model":"gpt-5.1","store":false,"instructions":"do this","input":[{"role":"user","content":"test"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}]}`
+
+func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
+	const warm = `{"type":"response.create","model":"gpt-5.1","store":false,"generate":false,"input":[]}`
+	const completed = `{"type":"response.completed","response":{"id":"resp_final","status":"completed","usage":{"input_tokens":5,"output_tokens":1}}}`
+	for _, tc := range []struct {
+		name            string
+		thread, prewarm bool
+		status          AccountEgressStatus
+	}{
+		{"session only", false, false, ""},
+		{"session after warmup", false, true, ""},
+		{"thread after warmup", false, true, ""},
+		{"busy thread after warmup", false, true, ""},
+		{"wait for original", true, false, AccountEgressStatusFull},
+		{"migrate", true, false, AccountEgressStatusRequiredBindingUnavailable},
+		{"migrate after warmup", true, true, AccountEgressStatusRequiredBindingUnavailable},
+		{"migrate after wait", true, false, AccountEgressStatusFull},
+		{"session cannot migrate", false, false, AccountEgressStatusRequiredBindingUnavailable},
+		{"delta cannot migrate", true, false, AccountEgressStatusRequiredBindingUnavailable},
+		{"changed while waiting", true, false, AccountEgressStatusFull},
+		{"lost terminal", true, false, ""},
+		{"new task after interruption", true, false, ""},
+		{"cancel waiting", true, false, AccountEgressStatusFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			group := int64(7)
+			a := openAISessionEgressAffinityTestAccount()
+			b := openAILegacyNonBatchFailoverTestAccount(902, 43, group, 0)
+			for _, acc := range []*Account{a, b} {
+				acc.GroupIDs = []int64{group}
+				acc.Extra = map[string]any{"openai_oauth_responses_websockets_v2_enabled": true}
+				acc.Credentials = map[string]any{"access_token": "token", "chatgpt_account_id": "test"}
+			}
+			cache := &wsRouteTestCache{
+				openAIWSSessionPreemptCacheStub: openAIWSSessionPreemptCacheStub{GatewayCache: &egressAffinityGatewayCache{}},
+				route:                           OpenAIWSSessionRoute{AccountID: a.ID, RouteID: 42, Revision: "native/901:42/confirmed"},
+			}
+			if !tc.thread {
+				cache.route.Revision = "legacy/session"
+			}
+			var attempts []string
+			slots := &egressAffinityConcurrencyCache{waitAllowed: true, accountEgressCacheStub: &accountEgressCacheStub{
+				acquireFn: func(_ context.Context, req AccountEgressCacheAcquireRequest, n int) (AccountEgressAcquireResult, error) {
+					attempts = append(attempts, req.RequiredBindingID)
+					if tc.name == "cancel waiting" {
+						cancel()
+					}
+					if n == 0 && tc.status != "" {
+						return AccountEgressAcquireResult{Status: tc.status, LeaseID: req.LeaseID}, nil
+					}
+					candidate := req.Config.Candidates[0]
+					if req.RequiredBindingID != "" {
+						var ok bool
+						candidate, ok = req.Config.Candidate(req.RequiredBindingID)
+						if !ok {
+							return AccountEgressAcquireResult{}, errors.New("wrong account")
+						}
+					}
+					return AccountEgressAcquireResult{Status: AccountEgressStatusAcquired, LeaseID: req.LeaseID, BindingID: candidate.BindingID,
+						RouteID: candidate.RouteID, IdentityID: candidate.IdentityID, ConfigVersion: req.Config.Version, AuthorityRevision: req.Config.AuthorityRevision,
+						EffectiveCapacity: req.Config.EffectiveCapacity()}, nil
+				},
+			}}
+			concurrency := NewConcurrencyService(slots)
+			defer concurrency.accountEgressAllocator.Close()
+			cfg := newWSFailLoudTestConfig()
+			cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
+			cfg.Gateway.Scheduling.StickySessionMaxWaiting = 2
+			cfg.Gateway.Scheduling.StickySessionWaitTimeout = time.Second
+			if tc.name == "migrate after wait" {
+				cfg.Gateway.Scheduling.StickySessionWaitTimeout = time.Millisecond
+			}
+			pool := newOpenAIWSConnPool(cfg)
+			defer pool.Close()
+			up := &openAIWSCaptureConn{}
+			dialer := &openAIWSCaptureDialer{conn: up}
+			pool.setClientDialerForTest(dialer)
+			svc := &OpenAIGatewayService{cfg: cfg, cache: cache, openaiWSPool: pool, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector: NewCodexToolCorrector(), concurrencyService: concurrency,
+				settingService: NewSettingService(accountEgressSettingRepoStub{value: string(AccountEgressPoolRolloutEnforce)}, nil),
+				accountRepo:    stubOpenAIAccountRepo{accounts: []Account{*a, *b}}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("GET", "/", nil)
+			c.Set("api_key", &APIKey{ID: 15, GroupID: &group})
+			c.Request.Header.Set("session-id", "shared")
+			if tc.thread {
+				c.Request.Header.Set("thread-id", "thread1")
+			}
+			frames := []string{wsResumeFull}
+			if tc.name == "new task after interruption" || tc.name == "lost terminal" {
+				newTask := strings.Replace(wsResumeFull, `"input"`, `"client_metadata":{"turn_id":"second","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input"`, 1)
+				frames[0] = strings.ReplaceAll(newTask, "second", "first")
+				if tc.name == "new task after interruption" {
+					cache.route.Revision = "unconfirmed/901:42/lost/turn/" + openAIWSRouteTurnDigest("first")
+					_, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frames[0]))
+					require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+					frames[0] = newTask
+				}
+			}
+			if tc.name == "delta cannot migrate" {
+				frames[0] = `{"type":"response.create","model":"gpt-5.1","input":[{"role":"user","content":"next"}]}`
+			}
+			if tc.prewarm {
+				frames = []string{warm, strings.Replace(wsResumeFull, `"input"`, `"previous_response_id":"resp_warm","input"`, 1)}
+				if strings.HasSuffix(tc.name, "thread after warmup") {
+					frames[1] = strings.Replace(frames[1], `"input"`, `"client_metadata":{"thread_id":"real-thread"},"input"`, 1)
+					if tc.name == "busy thread after warmup" {
+						scope, _ := resolveOpenAIWSExecutionScope(c, []byte(frames[1]), 15)
+						_, e := cache.ClaimOpenAIResponsesSessionWindow(ctx, group, openAIWSSessionPreemptCacheHash(15, scope), []byte("native/901:42/live"), time.Minute)
+						require.NoError(t, e)
+					}
+				}
+				up.events = append(up.events, []byte(`{"type":"response.completed","response":{"id":"resp_warm","status":"completed"}}`))
+			}
+			if tc.name == "lost terminal" {
+				up.events = append(up.events, []byte(`{"type":"response.output_text.delta","delta":"hello"}`))
+			} else {
+				up.events = append(up.events, []byte(completed))
+			}
+			prepared, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frames[0]))
+			require.NoError(t, err)
+			selected, _, err := svc.SelectAccountWithSchedulerForCapability(prepared, &group, "", "shared", "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
+			if tc.name == "session cannot migrate" || tc.name == "delta cannot migrate" || tc.name == "cancel waiting" {
+				require.Error(t, err)
+				require.Nil(t, selected)
+				require.Equal(t, []string{"901:42"}, attempts)
+				require.Equal(t, slots.waitIncrements, slots.waitDecrements)
+				require.Zero(t, dialer.DialCount())
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			require.True(t, selected.Acquired)
+			defer selected.ReleaseFunc()
+			binding := "901:42"
+			if strings.HasPrefix(tc.name, "migrate") {
+				binding = "902:43"
+				require.Equal(t, []string{"901:42", ""}, attempts)
+			} else if tc.status == AccountEgressStatusFull {
+				require.Equal(t, []string{"901:42", "901:42"}, attempts)
+				require.Equal(t, 1, slots.waitIncrements)
+				require.Equal(t, 1, slots.waitDecrements)
+			} else {
+				require.Equal(t, []string{"901:42"}, attempts)
+			}
+			require.Equal(t, binding, selected.Account.SelectedEgress.BindingID)
+			if tc.name == "changed while waiting" {
+				cache.route.Revision = "native/901:42/newer"
+			}
+			var charges []OpenAIUsage
+			hooks := &OpenAIWSIngressHooks{AfterTurn: func(_ int, r *OpenAIForwardResult, _ error) {
+				if r != nil && r.Usage != (OpenAIUsage{}) {
+					charges = append(charges, r.Usage)
+				}
+			}}
+			done := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, e := coderws.Accept(w, r, nil)
+				if e == nil {
+					defer conn.CloseNow()
+					var frame []byte
+					_, frame, e = conn.Read(ctx)
+					if e == nil {
+						e = svc.ProxyResponsesWebSocketFromClient(prepared, c, conn, selected.Account, "token", frame, hooks)
+					}
+				}
+				done <- e
+			}))
+			defer server.Close()
+			client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			require.NoError(t, err)
+			defer client.CloseNow()
+			var event []byte
+			for _, frame := range frames {
+				require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(frame)))
+				_, event, err = client.Read(ctx)
+				if err != nil {
+					break
+				}
+			}
+			_ = client.CloseNow()
+			var proxyErr error
+			select {
+			case proxyErr = <-done:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if tc.name == "busy thread after warmup" || tc.name == "changed while waiting" {
+				require.ErrorIs(t, proxyErr, ErrOpenAIWSReconnectRejected)
+				var refusal *OpenAIWSClientCloseError
+				require.ErrorAs(t, proxyErr, &refusal)
+				require.Zero(t, refusal.NotSentTurn)
+				if tc.prewarm {
+					require.Len(t, up.writes, 1)
+					require.Equal(t, false, up.writes[0]["generate"])
+					scope, _ := resolveOpenAIWSExecutionScope(c, []byte(frames[1]), 15)
+					require.Equal(t, map[string][]byte{cache.key(group, openAIWSSessionPreemptCacheHash(15, scope)): []byte("native/901:42/live")}, cache.owners)
+				} else {
+					require.Zero(t, dialer.DialCount())
+				}
+				require.Empty(t, charges)
+				return
+			}
+			require.Empty(t, cache.owners)
+			if tc.name == "lost terminal" {
+				require.Error(t, proxyErr)
+				var failover *UpstreamFailoverError
+				require.NotErrorAs(t, proxyErr, &failover)
+				require.Len(t, up.writes, 1)
+				require.Empty(t, charges)
+				for _, frame := range []string{wsResumeFull, frames[0]} {
+					_, err = svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frame))
+					require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				}
+				fresh, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(strings.ReplaceAll(frames[0], "first", "second")))
+				require.NoError(t, err)
+				original := openAIWSReconnectFromContext(fresh)
+				require.Equal(t, binding, original.pin.bindingID())
+				require.False(t, original.canMove)
+				return
+			}
+			require.NoError(t, proxyErr)
+			require.NoError(t, err)
+			require.Equal(t, "resp_final", gjson.GetBytes(event, "response.id").Str)
+			require.Len(t, up.writes, len(frames))
+			require.Equal(t, 1, dialer.DialCount())
+			if tc.prewarm {
+				require.Equal(t, false, up.writes[0]["generate"])
+			}
+			require.NotEqual(t, false, up.lastWrite["generate"])
+			got, e := marshalOpenAIUpstreamJSON(up.lastWrite["input"])
+			require.NoError(t, e)
+			require.JSONEq(t, gjson.Get(wsResumeFull, "input").Raw, string(got))
+			require.Equal(t, []OpenAIUsage{{InputTokens: 5, OutputTokens: 1}}, charges)
+			require.Equal(t, binding, cache.route.bindingID())
+			require.Equal(t, tc.thread || tc.name == "thread after warmup", cache.route.confirmed())
+		})
+	}
+}
+
+func TestWSReconnectVerifiedScope(t *testing.T) {
+	scope := func(user, token int64, origin string) string {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx := context.WithValue(context.Background(), ctxkey.NewAPIUserID, user)
+		ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, token)
+		ctx = context.WithValue(ctx, ctxkey.NewAPIOrigin, origin)
+		c.Request = httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+		c.Request.Header.Set("thread-id", "shared")
+		id, _ := resolveOpenAIWSExecutionScope(c, nil, 15)
+		return id
+	}
+	first := scope(1, 1, "gateway")
+	require.Equal(t, first, scope(1, 1, "gateway"))
+	require.NotEqual(t, first, scope(1, 2, "gateway"))
+	require.NotEqual(t, first, scope(2, 1, "gateway"))
+	require.NotEqual(t, first, scope(1, 1, "other"))
+	require.NotEqual(t, first, scope(0, 0, ""))
+}
+
+func TestWSReconnectIdleHandoff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	group := int64(7)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/", nil)
+	c.Set("api_key", &APIKey{ID: 15, GroupID: &group})
+	c.Request.Header.Set("thread-id", "main")
+	scope, _ := resolveOpenAIWSExecutionScope(c, nil, 15)
+	key := openAIWSSessionPreemptKey{group, 15, scope}
+	cfg := newWSFailLoudTestConfig()
+	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
+	cache := &wsRouteTestCache{openAIWSSessionPreemptCacheStub: openAIWSSessionPreemptCacheStub{GatewayCache: &egressAffinityGatewayCache{}}}
+	svc := &OpenAIGatewayService{cfg: cfg, cache: cache}
+	store := svc.getOpenAIWSStateStore().(*defaultOpenAIWSStateStore)
+	g, err := svc.readNativeWSRoute(ctx, store, key, "901:42")
+	require.NoError(t, err)
+	require.NoError(t, g.claim(ctx, "native"))
+	defer svc.releaseOpenAIWSSessionPreemptOwner(context.Background(), key, g.current.Owner)
+	prepare := func() (context.Context, error) { return svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(wsResumeFull)) }
+	require.NoError(t, g.beforeWrite(ctx, false, ""))
+	_, err = prepare()
+	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected, "active generation")
+	require.NoError(t, g.complete(ctx, "socket", "state", ""))
+	_, err = prepare()
+	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected, "a completion alone does not prove that the reader is idle")
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, e := g.readNext(ctx, func(read context.Context) ([]byte, error) {
+			close(started)
+			<-read.Done()
+			return []byte(wsResumeFull), nil
+		})
+		done <- e
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	left, err := prepare()
+	require.NoError(t, err)
+	right, err := prepare()
+	require.NoError(t, err)
+	one, two := openAIWSReconnectFromContext(left), openAIWSReconnectFromContext(right)
+	require.False(t, one.canMove)
+	require.NoError(t, one.releaseIdleReader())
+	require.ErrorIs(t, two.releaseIdleReader(), ErrOpenAIWSReconnectRejected)
+	select {
+	case err = <-done:
+		require.ErrorIs(t, err, errOpenAIWSSessionPreempted)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, err = prepare()
+	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+}
+
+type wsUnavailableRouteCache struct{ wsRouteTestCache }
+
+func (*wsUnavailableRouteCache) ReadOpenAIWSSessionRoute(context.Context, int64, OpenAIWSSessionRouteKeys) (OpenAIWSSessionRoute, error) {
+	return OpenAIWSSessionRoute{}, errors.New("cache unavailable")
+}
+func TestWSReconnectRouteEvidence(t *testing.T) {
+	group := int64(7)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/", nil)
+	c.Set("api_key", &APIKey{ID: 15, GroupID: &group})
+	ctx := context.Background()
+	cfg := newWSFailLoudTestConfig()
+	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
+	svc := &OpenAIGatewayService{cfg: cfg, cache: &wsUnavailableRouteCache{}}
+	for _, frame := range []string{wsResumeFull, `{"prompt_cache_key":"same"}`} {
+		plain, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frame))
+		require.NoError(t, err)
+		require.Nil(t, openAIWSReconnectFromContext(plain))
+	}
+	c.Request.Header.Set("thread-id", "real")
+	_, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(wsResumeFull))
+	require.ErrorContains(t, err, "cache unavailable")
+	plain, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(`{"previous_response_id":"resp_1"}`))
+	require.NoError(t, err)
+	require.Nil(t, openAIWSReconnectFromContext(plain), "strict continuation must use its own binding")
+}

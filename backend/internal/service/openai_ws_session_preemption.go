@@ -115,7 +115,7 @@ func (s *OpenAIGatewayService) BeginOpenAIWSIngressSessionPreemptionWithClient(
 		preemptScope, preemptThreadID = resolveOpenAIWSExecutionScope(c, firstClientMessage, preemptAPIKeyID)
 		// Native admission is deferred until the final bridge decision and
 		// input checks. A rejected connection must not evict a running turn.
-		if s.nativeReconnectStore(account, preemptGroupID, preemptAPIKeyID, preemptThreadID) != nil {
+		if openAIWSReconnectFromContext(ctx) != nil || s.nativeReconnectStore(account, preemptGroupID, preemptAPIKeyID, preemptThreadID) != nil {
 			return ctx, func() {}, false
 		}
 	}
