@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/wsttft"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -87,6 +88,7 @@ func TestNewAPIAttributionVerifiesWebSocketHandshakeAndRejectsTampering(t *testi
 }
 
 type newAPIAttributionObserved struct {
+	ttftField string
 	billingID any
 	trustedID any
 	tokenID   any
@@ -110,6 +112,7 @@ func newAPIAttributionTestRouter(handler gin.HandlerFunc) (*gin.Engine, *newAPIA
 		observed.origin = c.Request.Context().Value(ctxkey.NewAPIOrigin)
 		observed.requestID = c.Request.Context().Value(ctxkey.NewAPIRequestID)
 		observed.headers = c.Request.Header.Clone()
+		observed.ttftField = c.GetString(wsttft.Header)
 	})
 	router.Use(handler)
 	router.NoRoute(func(c *gin.Context) {
@@ -117,6 +120,36 @@ func newAPIAttributionTestRouter(handler gin.HandlerFunc) (*gin.Engine, *newAPIA
 		c.Status(http.StatusOK)
 	})
 	return router, observed
+}
+
+func TestNewAPIAttributionWSTTFTOnlyForVerifiedOptIn(t *testing.T) {
+	handler, err := newAPIAttribution(config.NewAPIAttributionConfig{
+		Origins: []string{newAPIAttributionTestOrigin}, Secret: newAPIAttributionTestSecret,
+	}, &newAPIAttributionTestNonces{reserved: make(map[string]time.Time)})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		method, opt  string
+		signed, want bool
+	}{
+		{http.MethodGet, "1", true, true}, {http.MethodGet, "", true, false},
+		{http.MethodGet, "1", false, false}, {http.MethodPost, "1", true, false},
+	} {
+		req := httptest.NewRequest(tc.method, "/v1/responses", nil)
+		if tc.signed {
+			req = newAPIAttributionSignedRequest(t, newAPIAttributionTestOrigin, "/v1/responses", 42, tc.method)
+		}
+		req.Header.Set(wsttft.Header, tc.opt)
+		nonce := req.Header.Get(kkaiattribution.NonceHeader)
+		router, observed := newAPIAttributionTestRouter(handler)
+		router.ServeHTTP(httptest.NewRecorder(), req)
+		require.True(t, observed.called)
+		require.Empty(t, observed.headers.Values(wsttft.Header))
+		if tc.want {
+			require.Equal(t, wsttft.Field(nonce), observed.ttftField)
+		} else {
+			require.Empty(t, observed.ttftField)
+		}
+	}
 }
 
 func TestNewAPIAttributionSignedUsersRemainDistinct(t *testing.T) {

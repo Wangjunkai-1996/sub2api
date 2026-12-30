@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/wsttft"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -62,6 +63,13 @@ func newOpenAIWSDownstreamWriteContext(controlCtx context.Context, hooks *OpenAI
 		writeParent = context.Background()
 	}
 	return context.WithTimeout(writeParent, timeout)
+}
+
+func newAPIWSTTFTField(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	return c.GetString(wsttft.Header)
 }
 
 func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
@@ -1446,7 +1454,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		usage := OpenAIUsage{}
 		imageCounter := newOpenAIImageOutputCounter()
-		var firstTokenMs *int
+		timing := wsttft.NewTurn(newAPIWSTTFTField(c), payload)
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 		var turnStreamID, clientTurnID string
 		var delivered openAIWSReconnectBatch
@@ -1489,6 +1497,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		for {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(readCtx, s.openAIWSReadTimeout())
+			receivedAt := time.Now()
 			if readErr != nil {
 				lease.MarkBroken()
 				if blockedToolClose != nil {
@@ -1684,10 +1693,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if isTerminalEvent {
 				terminalEventCount++
 			}
-			if firstTokenMs == nil && isTokenEvent {
-				ms := int(time.Since(turnStart).Milliseconds())
-				firstTokenMs = &ms
-			}
+			timing.Observe(eventType, upstreamMessage, receivedAt.Sub(turnStart), isTokenEvent)
 			imageCounter.AddSSEData(upstreamMessage)
 
 			if !clientDisconnected && blockedToolClose == nil {
@@ -1797,7 +1803,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						// A continuation can arrive as soon as any event carrying this ID is
 						// visible. Bind account, egress, and connection routing first.
 						bindResponseRouting()
-						if err := writeClientMessage(message); err != nil {
+						if err := writeClientMessage(timing.ForClient(message)); err != nil {
 							if isOpenAIWSClientDisconnectError(err) {
 								clientDisconnected = true
 								closeStatus, closeReason := summarizeOpenAIWSReadCloseError(err)
@@ -1861,8 +1867,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					lease.MarkBroken()
 				}
 				firstTokenMsValue := -1
-				if firstTokenMs != nil {
-					firstTokenMsValue = *firstTokenMs
+				if timing.FirstTokenMs != nil {
+					firstTokenMsValue = *timing.FirstTokenMs
 				}
 				if debugEnabled {
 					logOpenAIWSModeDebug(
@@ -1899,7 +1905,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					UpstreamTerminalStatusCode:    openAIWSTerminalHealthStatus(upstreamMessage),
 					ResponseHeaders:               lease.HandshakeHeaders(),
 					Duration:                      time.Since(turnStart),
-					FirstTokenMs:                  firstTokenMs,
+					FirstTokenMs:                  timing.FirstTokenMs,
 				}
 				if isTerminalEvent {
 					replayInput := replayCollector.Items()
