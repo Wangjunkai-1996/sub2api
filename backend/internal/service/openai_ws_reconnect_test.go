@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -68,7 +69,7 @@ func TestWSReconnectInFlight(t *testing.T) {
 	require.NoError(t, a.claim(ctx, "native"))
 	require.ErrorIs(t, b.claim(ctx, "native"), ErrOpenAIWSReconnectRejected)
 	require.ErrorIs(t, read("2:8").claim(ctx, "native"), ErrOpenAIWSReconnectRejected)
-	require.NoError(t, a.beforeWrite(ctx, false))
+	require.NoError(t, a.beforeWrite(ctx, false, ""))
 	// A disconnect before the first response leaves no successful pair.
 	// Losing the owner must not turn this into a free cross-account retry.
 	svc.releaseOpenAIWSSessionPreemptOwner(ctx, key, a.current.Owner)
@@ -77,14 +78,14 @@ func TestWSReconnectInFlight(t *testing.T) {
 	a = read("1:7")
 	require.Empty(t, a.current.bindingID())
 	require.NoError(t, a.claim(ctx, "native"))
-	require.NoError(t, a.beforeWrite(ctx, false))
+	require.NoError(t, a.beforeWrite(ctx, false, ""))
 	require.NoError(t, a.complete(ctx, "socket-A", "state-A", ""))
 	svc.releaseOpenAIWSSessionPreemptOwner(ctx, key, a.current.Owner)
 	b = read("2:8")
 	require.NoError(t, b.claim(ctx, "native"))
 	require.ErrorIs(t, read("1:7").claim(ctx, "native"), ErrOpenAIWSReconnectRejected)
 	require.ErrorIs(t, read("2:8").claim(ctx, "native"), ErrOpenAIWSReconnectRejected)
-	require.NoError(t, b.beforeWrite(ctx, false))
+	require.NoError(t, b.beforeWrite(ctx, false, ""))
 	require.ErrorIs(t, a.complete(ctx, "stale", "stale", ""), ErrOpenAIWSReconnectRejected)
 	require.NoError(t, b.complete(ctx, "socket-B", "state-B", ""))
 	conn, state := read("2:8").localHints()
@@ -96,14 +97,14 @@ func TestWSReconnectInFlight(t *testing.T) {
 	require.Empty(t, state)
 	replacement := read("2:8")
 	require.NoError(t, replacement.claim(ctx, "native"))
-	require.ErrorIs(t, b.beforeWrite(ctx, false), ErrOpenAIWSReconnectRejected)
-	require.NoError(t, replacement.beforeWrite(ctx, false))
+	require.ErrorIs(t, b.beforeWrite(ctx, false, ""), ErrOpenAIWSReconnectRejected)
+	require.NoError(t, replacement.beforeWrite(ctx, false, ""))
 	svc.releaseOpenAIWSSessionPreemptOwner(ctx, key, replacement.current.Owner)
 	require.False(t, read("1:7").current.confirmed())
 	require.Equal(t, "2:8", read("2:8").current.bindingID())
 	recovered := read("2:8")
 	require.NoError(t, recovered.claim(ctx, "native"))
-	require.NoError(t, recovered.beforeWrite(ctx, false))
+	require.NoError(t, recovered.beforeWrite(ctx, false, ""))
 	require.NoError(t, recovered.complete(ctx, "fresh", "ok", ""))
 	svc.releaseOpenAIWSSessionPreemptOwner(ctx, key, recovered.current.Owner)
 	require.True(t, read("1:7").current.confirmed())
@@ -473,6 +474,16 @@ func TestWSReconnectNative(t *testing.T) {
 			_ = client.CloseNow()
 			select {
 			case err = <-done:
+				var refusal *OpenAIWSClientCloseError
+				switch tc.name {
+				case "route":
+					require.ErrorAs(t, err, &refusal)
+					require.Equal(t, 1, refusal.NotSentTurn, "confirmed previous completion, incompatible route before first write")
+				case "retry", "unversioned", "unknown", "owner busy", "missing response socket", "lost text", "lost tool", "wrong ID", "wrong stream":
+					if errors.As(err, &refusal) {
+						require.Zero(t, refusal.NotSentTurn, "an ambiguous attempt cannot release the gateway claim")
+					}
+				}
 				if closeOnly {
 					require.Error(t, err)
 					if tc.name == "disabled" {

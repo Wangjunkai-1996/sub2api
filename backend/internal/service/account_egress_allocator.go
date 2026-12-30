@@ -1140,6 +1140,23 @@ func (l *AccountEgressLease) RefreshWithinSafetyWindow(ctx context.Context) erro
 	return l.allocator.refreshOne(ctx, l, true)
 }
 
+// A successful queue poll outlives its admission deadline. Transfer the
+// cancellation callback under the same lock as Release, before the temporary
+// poll context is cancelled. Never revive a lost or already released lease.
+func (l *AccountEgressLease) bindAfterWait(request context.Context) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if request.Err() != nil || l.phase != accountEgressLeasePhaseActive || !l.owner ||
+		l.requestStop == nil || !l.requestStop() {
+		return false
+	}
+	l.requestStop = context.AfterFunc(request, l.Release)
+	return true
+}
+
 // Detach atomically transfers request ownership to a long-lived operation (for
 // example an OpenAI Live call). The lease context is independent from the
 // request from creation time, so detaching only has to win the cancellation

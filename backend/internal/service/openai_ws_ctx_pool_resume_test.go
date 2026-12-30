@@ -36,6 +36,12 @@ func TestOpenAIWSCtxPoolLaterTurnFailover(t *testing.T) {
 			transport: "eof",
 		},
 		{
+			name:       "codex_retries_at_gateway_only",
+			second:     `{"type":"response.create","model":"gpt-5.1","store":true,"client_metadata":{"turn_id":"turn-2"},"input":[{"role":"user","content":"second"}]}`,
+			transport:  "codex_eof",
+			noFailover: true,
+		},
+		{
 			name:      "read_reset_retries_same_account_once_then_stops",
 			second:    `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
 			transport: "reset",
@@ -112,6 +118,8 @@ func TestOpenAIWSCtxPoolLaterTurnFailover(t *testing.T) {
 					&openAIWSResumeErrorConn{openAIWSCaptureConn: accountAConn, endErr: endErr},
 					&openAIWSResumeErrorConn{openAIWSCaptureConn: retryAConn, endErr: endErr},
 				}
+			case "codex_eof":
+				accountAConn.events = accountAConn.events[:1]
 			case "timeout", "canceled":
 				cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 1
 				accountAConn.readDelays = []time.Duration{0, 4 * time.Second}

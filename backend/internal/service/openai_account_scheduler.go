@@ -780,7 +780,19 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		)
 		return nil, true, nil
 	}
-	result, acquireErr := s.service.tryAcquireAccountSlot(ctx, account, req.RequestedModel, req.RequireCompact)
+	var result *AcquireResult
+	var acquireErr error
+	if route := pinnedOpenAIWSReconnect(ctx); route != nil {
+		if !accountUsesEnforcedEgressPool(ctx, s.service.settingService, account) || account.ID != route.pin.AccountID {
+			return nil, false, ErrAccountEgressConfigStale
+		}
+		if err := route.releaseIdleReader(); err != nil {
+			return nil, false, err
+		}
+		result, acquireErr = s.service.acquirePreviousResponseAccountSlot(ctx, account, true, req.RequestedModel, req.RequireCompact)
+	} else {
+		result, acquireErr = s.service.tryAcquireAccountSlot(ctx, account, req.RequestedModel, req.RequireCompact)
+	}
 	if acquireErr != nil && req.DisableStickyEscape {
 		return nil, false, acquireErr
 	}
@@ -2465,6 +2477,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if account == nil {
 		return false, "account_nil"
 	}
+	if s != nil && !s.service.openAIWSReconnectTransportAllowed(ctx, account) {
+		return false, "transport_mismatch"
+	}
 	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
 		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !CompositeAccountMeetsClaimTier(ctx, account, publicModel) {
 			return false, "account_model_not_owned"
@@ -2883,6 +2898,24 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 	if len(platformOverride) > 0 {
 		platform = platformOverride[0]
 	}
+	if route := openAIWSReconnectFromContext(ctx); route != nil && route.pin.bindingID() != "" &&
+		requiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress && platform == PlatformOpenAI && previousResponseID == "" {
+		pinned := WithRequiredAccountEgressBinding(ctx, route.pin.bindingID())
+		selection, decision, err := s.selectAccountWithScheduler(pinned, groupID, "", "", requestedModel, excludedIDs, requiredTransport, requiredCapability, "", requireCompact, platform, false, useUpstreamTokenCost)
+		if !route.canFallback(ctx, err) {
+			return selection, decision, err
+		}
+		// One alternate selection, before the proxy sees the client frame.
+		// Do not change a shared sticky preference on a speculative move.
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=alternate_selection")
+		excluded := make(map[int64]struct{}, len(excludedIDs)+1)
+		for id := range excludedIDs {
+			excluded[id] = struct{}{}
+		}
+		excluded[route.pin.AccountID] = struct{}{}
+		selection, decision, err = s.selectAccountWithScheduler(ctx, groupID, "", "", requestedModel, excluded, requiredTransport, requiredCapability, "", requireCompact, platform, false, useUpstreamTokenCost)
+		return markPreserveStickyBinding(selection, true), decision, err
+	}
 	return s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, "", requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 }
 
@@ -3289,6 +3322,12 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	}
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	ctx = s.withOpenAIAdvancedSchedulerRequestSettings(ctx, groupID, platform)
+	if route := pinnedOpenAIWSReconnect(ctx); route != nil {
+		return s.selectOpenAIWSReconnect(ctx, route, OpenAIAccountScheduleRequest{
+			GroupID: groupID, Platform: platform, RequestedModel: requestedModel, ExcludedIDs: excludedIDs,
+			RequiredTransport: requiredTransport, RequiredCapability: requiredCapability, RequireCompact: requireCompact,
+		})
+	}
 	if selection, decision, handled, err := s.selectBoundOpenAIResponseEgress(
 		ctx,
 		groupID,
@@ -3383,7 +3422,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			if selection == nil || selection.Account == nil {
 				return selection, decision, nil
 			}
-			if s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) &&
+			if s.openAIWSReconnectTransportAllowed(ctx, selection.Account) && s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) &&
 				accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) {
 				applyLegacySelectionDecision(&decision, selection)
 				return selection, decision, nil

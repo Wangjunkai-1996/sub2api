@@ -88,6 +88,10 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 			if err != nil || claims.UserID <= 0 {
 				continue
 			}
+			if request.Method == http.MethodGet && strings.HasSuffix(path, "/responses") {
+				nonce := request.Header.Get(kkaiattribution.NonceHeader)
+				c.Set(wsNotSentKey, func(turn int) string { return verifier.WSNotSent(nonce, turn) })
+			}
 			ctx := context.WithValue(c.Request.Context(), ctxkey.NewAPIUserID, int64(claims.UserID))
 			ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, int64(claims.TokenID))
 			ctx = context.WithValue(ctx, ctxkey.NewAPIOrigin, origin.String())
@@ -106,4 +110,20 @@ func stripNewAPIAttributionHeaders(headers http.Header) {
 			delete(headers, name)
 		}
 	}
+}
+
+const wsNotSentKey = "kkai.verified_ws_not_sent"
+
+// NewAPIWSNotSentReason is used only at the downstream close boundary.
+// Unsigned clients receive the original public reason.
+func NewAPIWSNotSentReason(c *gin.Context, turn int, fallback string) string {
+	if turn > 0 {
+		value, _ := c.Get(wsNotSentKey)
+		if sign, ok := value.(func(int) string); ok {
+			if proof := sign(turn); proof != "" {
+				return proof
+			}
+		}
+	}
+	return fallback
 }

@@ -216,11 +216,19 @@ func TestOpenAIResponsesWebSocket_NativeReconnect(t *testing.T) {
 	require.NoError(t, err, "the rejected reconnect must leave the old turn alive")
 	endA()
 	require.Equal(t, "resp_a", gjson.GetBytes(event, "response.id").String(), string(event))
+	// A changed scheduler preference alone now preserves the confirmed
+	// egress. Make A unavailable to exercise a real migration to B.
+	repo.accounts[0].Schedulable = false
 	event = turn(two, "main", b.ID, history)
+	repo.accounts[0].Schedulable = true
 	require.Equal(t, "resp_b", gjson.GetBytes(event, "response.id").String(), string(event))
-	// Prove B became the committed route. A dependent frame must not move back to A.
-	event = turn(one, "main", a.ID, `[{"type":"item_reference","id":"msg_old"}]`)
-	require.Equal(t, "full_input_required", gjson.GetBytes(event, "error.code").String(), string(event))
+	// A dependent frame must not move back to A when B is unavailable.
+	repo.accounts[1].Schedulable = false
+	dependent, endDependent := begin(one, "main", a.ID, `[{"type":"item_reference","id":"msg_old"}]`)
+	_, _, err = dependent.Read(ctx)
+	endDependent()
+	require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err))
+	repo.accounts[1].Schedulable = true
 	require.EqualValues(t, 1, callsA.Load())
 	require.EqualValues(t, 1, callsB.Load())
 	require.Len(t, logs.created, 2)
@@ -260,12 +268,17 @@ func TestOpenAIResponsesWebSocket_NativeReconnect(t *testing.T) {
 		require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err))
 	}
 	require.Equal(t, "resp_a", gjson.GetBytes(turn(compat, "handoff", a.ID, first), "response.id").Str)
+	repo.accounts[0].Schedulable = false
 	rejected(two, b.ID)
+	repo.accounts[0].Schedulable = true
 	require.Equal(t, "resp_a", gjson.GetBytes(turn(one, "handoff", a.ID, history), "response.id").Str)
 	rejected(compat, b.ID)
+	repo.accounts[0].Schedulable = false
 	require.Equal(t, "resp_b", gjson.GetBytes(turn(two, "handoff", b.ID, history), "response.id").Str)
 	// Rollback can keep serving B but must stop issuing migration confirmations.
 	require.Equal(t, "resp_b", gjson.GetBytes(turn(compat, "handoff", b.ID, history), "response.id").Str)
+	repo.accounts[0].Schedulable = true
+	repo.accounts[1].Schedulable = false
 	rejected(one, a.ID)
 	require.EqualValues(t, 4, callsA.Load())
 	require.EqualValues(t, 3, callsB.Load())

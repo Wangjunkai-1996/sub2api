@@ -2,6 +2,9 @@ package handler
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,13 +14,18 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+const wsSlotTestSecret = "0123456789abcdef0123456789abcdef"
 
 // newOpenAIWSUserSlotTestServer starts a WebSocket gateway in front of one
 // upstream account. userSlotFree decides every user slot acquisition attempt;
@@ -115,13 +123,20 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 		Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
 	}
 	router := gin.New()
-	router.Use(func(c *gin.Context) {
+	server := httptest.NewUnstartedServer(router)
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	verified, err := middleware.NewAPIAttribution(config.NewAPIAttributionConfig{
+		Origins: []string{"http://" + server.Listener.Addr().String()}, Secret: wsSlotTestSecret,
+	}, rdb)
+	require.NoError(t, err)
+	router.Use(verified, func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	server := httptest.NewServer(router)
+	server.Start()
 	t.Cleanup(server.Close)
 
 	return "ws" + strings.TrimPrefix(server.URL, "http") + "/openai/v1/responses", &upstreamMessages
@@ -177,4 +192,41 @@ func TestOpenAIResponsesWebSocket_RejectsBusyFirstTurn(t *testing.T) {
 	require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err), "got %v", err)
 	require.ErrorContains(t, err, "too many concurrent requests")
 	require.Zero(t, upstreamMessages.Load(), "a turn without a user slot must not reach the upstream")
+}
+
+func TestOpenAIResponsesWebSocket_SignedBusyBeforeDispatch(t *testing.T) {
+	for _, busy := range []int{1, 2} {
+		t.Run(fmt.Sprintf("turn-%d", busy), func(t *testing.T) {
+			url, sent := newOpenAIWSUserSlotTestServer(t, func(attempt int32) bool { return int(attempt) < busy })
+			target := "http" + strings.TrimPrefix(url, "ws")
+			origin := strings.TrimSuffix(target, "/openai/v1/responses")
+			signer, err := kkaiattribution.NewSigner([]string{origin}, wsSlotTestSecret)
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, target, nil)
+			require.NoError(t, err)
+			applied, err := signer.ApplyRequest(req, kkaiattribution.Claims{RequestID: "fixture", UserID: 42, TokenID: 1, ChannelID: 18, Model: "gpt-5.1", Source: "new-api"})
+			require.NoError(t, err)
+			require.True(t, applied)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			conn, _, err := coderws.Dial(ctx, url, &coderws.DialOptions{HTTPHeader: req.Header})
+			require.NoError(t, err)
+			defer conn.CloseNow()
+			const msg = `{"type":"response.create","model":"gpt-5.1","input":[{"role":"user","content":"fixture"}]}`
+			if busy == 2 {
+				writeOpenAIWSUserSlotTestMessage(t, conn, msg)
+				_, err = readOpenAIWSUserSlotTestEvent(conn)
+				require.NoError(t, err)
+			}
+			writeOpenAIWSUserSlotTestMessage(t, conn, msg)
+			_, err = readOpenAIWSUserSlotTestEvent(conn)
+			var closeErr coderws.CloseError
+			require.True(t, errors.As(err, &closeErr))
+			require.Equal(t, coderws.StatusTryAgainLater, closeErr.Code)
+			mac := hmac.New(sha256.New, []byte(wsSlotTestSecret))
+			fmt.Fprintf(mac, "kkai.ws.not-sent.v1\n%s\n%d", req.Header.Get(kkaiattribution.NonceHeader), busy)
+			require.Equal(t, fmt.Sprintf("kkai.ws.not-sent.v1:%x", mac.Sum(nil)), closeErr.Reason)
+			require.EqualValues(t, busy-1, sent.Load())
+		})
+	}
 }

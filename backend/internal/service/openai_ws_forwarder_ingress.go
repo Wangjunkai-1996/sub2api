@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	coderws "github.com/coder/websocket"
@@ -129,6 +130,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
+	reconnect := openAIWSReconnectFromContext(ctx)
+	pinned := reconnect != nil && reconnect.pin.bindingID() != ""
+	if pinned && (account.Type != AccountTypeOAuth || account.Platform != PlatformOpenAI || account.SelectedEgress == nil ||
+		(hooks != nil && hooks.RetryAttempt)) {
+		return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "session routing unavailable; please retry later", ErrOpenAIWSReconnectRejected)
+	}
 	forceHTTPBridge := account.Platform == PlatformGrok ||
 		(s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account))
 	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
@@ -144,6 +151,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		switch ingressMode {
 		case OpenAIWSIngressModePassthrough:
+			if pinned {
+				return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "session routing unavailable; please retry later", ErrOpenAIWSReconnectRejected)
+			}
 			if wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
 				return fmt.Errorf("websocket ingress requires ws_v2 transport, got=%s", wsDecision.Transport)
 			}
@@ -543,10 +553,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return clientConn.Write(writeCtx, coderws.MessageText, message)
 	}
 
-	readClientMessage := func() ([]byte, error) {
+	readClientMessage := func(readCtx context.Context) ([]byte, error) {
 		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
 		msgType, payload, readErr := ReadOpenAIWSClientMessage(
-			ctx,
+			readCtx,
 			clientConn,
 			idleTimeout,
 			coderws.StatusNormalClosure,
@@ -680,32 +690,89 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		_ = clientConn.Write(writeCtx, coderws.MessageText, event)
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "full_input_required", ErrOpenAIWSReconnectRejected)
 	}
-	routeUnavailable := func() error {
+	turn, lastWriteTurn := 1, 0
+	// First-attempt local admission only. A failover may be replaying a
+	// different turn, and an attempted WriteJSON may already have succeeded.
+	markNotSent := func(refusal *OpenAIWSClientCloseError) {
+		if lastWriteTurn < turn && (hooks == nil || !hooks.RetryAttempt) &&
+			ctx.Err() == nil && !isOpenAIWSSessionPreempted(ctx) {
+			refusal.NotSentTurn = turn
+		}
+	}
+	routeUnavailable := func(uncontested bool) error {
 		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=route_unavailable")
-		return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "session routing unavailable; please retry later", ErrOpenAIWSReconnectRejected)
+		refusal := &OpenAIWSClientCloseError{statusCode: coderws.StatusTryAgainLater, reason: "session routing unavailable; please retry later", err: ErrOpenAIWSReconnectRejected}
+		if uncontested {
+			markNotSent(refusal)
+		}
+		return refusal
 	}
 	// Only managed native OAuth can change accounts. All other transports
 	// retain their fence, including legacy admissions with a real binding.
-	if store := s.nativeReconnectStore(account, groupID, apiKeyID, threadID); store != nil && !useHTTPBridge {
+	store := s.nativeReconnectStore(account, groupID, apiKeyID, threadID)
+	sessionOnly := reconnect != nil && reconnect.sessionOnly && threadID == "" && account.Type == AccountTypeOAuth &&
+		account.Platform == PlatformOpenAI && ingressMode == OpenAIWSIngressModeCtxPool && storeDisabled && requiredBindingID != ""
+	if sessionOnly || pinned {
+		store = reconnect.store
+	}
+	if pinned && (requiredBindingID == "" || (useHTTPBridge && requiredBindingID != reconnect.pin.bindingID())) {
+		return routeUnavailable(false)
+	}
+	ownerParent := ctx
+	var releaseOwner func()
+	trackOwner := func(guard *openAIWSRouteGuard) {
+		if releaseOwner != nil {
+			releaseOwner()
+		}
+		ctx, releaseOwner, _ = s.trackOpenAIWSOwner(ownerParent, guard.key, guard.current.Owner, true, func() {
+			_ = clientConn.Close(coderws.StatusTryAgainLater, openAIWSSessionPreemptedCloseReason)
+		})
+	}
+	if store != nil && (!useHTTPBridge || pinned) {
 		key := openAIWSSessionPreemptKey{groupID: groupID, apiKeyID: apiKeyID, sessionHash: executionScope}
 		target := openAIWSRequestBindingID(openAIWSAcquireRequest{Account: account})
 		guard, readErr := s.readNativeWSRoute(ctx, store, key, target)
 		if readErr != nil {
-			return routeUnavailable()
+			return routeUnavailable(false)
 		}
+		if reconnect != nil && !reconnect.matches(key, guard.current, target) {
+			return routeUnavailable(false)
+		}
+		// A legacy binding without a completion revision is not evidence
+		// that the preceding generation finished.
+		uncontested := guard.current.Owner == "" && guard.current.confirmed()
 		mode := "strict"
-		if account.Type == AccountTypeOAuth && ingressMode == OpenAIWSIngressModeCtxPool && storeDisabled && requiredBindingID != "" &&
+		if useHTTPBridge {
+			// A large first frame may use the bridge on its existing route.
+			// Keep strict ownership and never pass it native replay state.
+			if guard.current.Owner != "" || guard.migrating {
+				return routeUnavailable(false)
+			}
+		} else if sessionOnly {
+			// A session ID is enough to keep its path, never to move its
+			// history to another account or replace a running reader.
+			if guard.migrating || guard.current.Owner != "" {
+				return routeUnavailable(false)
+			}
+			mode, guard.compat, routeGuard = "session", true, guard
+		} else if account.Type == AccountTypeOAuth && ingressMode == OpenAIWSIngressModeCtxPool && storeDisabled && requiredBindingID != "" &&
 			openAIWSReconnectThreadMatches(c, firstPayload.rawForHash, threadID) {
 			if a, _, ok := parseStableAccountEgressBindingID(target); !ok || a != account.ID {
-				return routeUnavailable()
+				return routeUnavailable(uncontested)
 			}
 			mode = "native"
 			routeGuard = guard
 		}
+		if reconnect != nil && reconnect.freshTurn {
+			if routeGuard == nil || mode != "native" || guard.current.Owner != "" || guard.migrating ||
+				(hooks != nil && hooks.RetryAttempt) || !prepareReconnect(&firstPayload) {
+				return routeUnavailable(false)
+			}
+		}
 		if guard.migrating {
 			if routeGuard == nil || guard.current.Owner != "" || !guard.current.confirmed() || guard.current.AccountID == account.ID ||
 				firstPayload.previousResponseID != "" || (hooks != nil && hooks.RetryAttempt) {
-				return routeUnavailable()
+				return routeUnavailable(uncontested)
 			}
 			if !prepareReconnect(&firstPayload) {
 				return rejectReconnect(firstPayload.rawForHash)
@@ -714,30 +781,27 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		replacing := guard.current.Owner != ""
 		if account.Type == AccountTypeOAuth {
 			if replacing && storeDisabled && firstPayload.previousResponseID != "" && preferredConnID == "" {
-				return routeUnavailable()
+				return routeUnavailable(false)
 			}
 			if target == "" {
 				mode = fmt.Sprintf("unbound/%d", account.ID)
 			}
 			if err := guard.claim(ctx, mode); err != nil {
-				return routeUnavailable()
+				return routeUnavailable(false)
 			}
-			preemptCtx, cleanup, _ := s.trackOpenAIWSOwner(ctx, key, guard.current.Owner, true, func() {
-				_ = clientConn.Close(coderws.StatusTryAgainLater, openAIWSSessionPreemptedCloseReason)
-			})
-			ctx = preemptCtx
-			defer cleanup()
+			trackOwner(guard)
 			defer func() {
 				if isOpenAIWSSessionPreempted(ctx) {
 					returnErr = errOpenAIWSSessionPreempted
 				}
+				releaseOwner()
 			}()
 		} else if replacing {
-			return routeUnavailable()
+			return routeUnavailable(false)
 		}
 		if routeGuard != nil {
 			conn, saved := guard.localHints()
-			if replacing {
+			if replacing || (sessionOnly && gjson.GetBytes(firstPayload.rawForHash, "generate").Type == gjson.False) {
 				conn, saved = "", ""
 			}
 			if firstPayload.previousResponseID == "" {
@@ -746,7 +810,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			// After A -> B a client can still send A's handshake header on
 			// a reconnect to B. Only reuse state from the confirmed revision.
 			turnState = saved
-			if !replacing && guard.current.Revision == "" {
+			if !replacing && !sessionOnly && guard.current.Revision == "" {
 				turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 			}
 		}
@@ -755,7 +819,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return NewOpenAIWSClientCloseError(
 				coderws.StatusPolicyViolation,
 				"upstream session egress changed; please restart the conversation",
-				fmt.Errorf("%w: session binding %q does not match selected binding %q", ErrAccountEgressConfigStale, bindingID, requiredBindingID),
+				fmt.Errorf("%w: %w: session binding %q does not match selected binding %q", ErrOpenAIWSReconnectRejected, ErrAccountEgressConfigStale, bindingID, requiredBindingID),
 			)
 		}
 	}
@@ -1076,7 +1140,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				ttl := s.openAIWSSessionStickyTTL()
 				logOpenAIWSBindSessionEgressWarn(groupID, account.ID, sessionHash, requiredBindingID, bindOpenAIWSSessionEgress(stateStore, ctx, groupID, sessionHash, requiredBindingID, ttl))
 			}
-			nextClientMessage, readErr := readClientMessage()
+			nextClientMessage, readErr := readClientMessage(ctx)
 			if readErr != nil {
 				if isOpenAIWSSessionPreempted(ctx) {
 					return errOpenAIWSSessionPreempted
@@ -1200,7 +1264,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		req.ForcePreferredConn = forcePreferredConn
 		// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文；
 		// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
-		req.ForceNewConn = dedicatedMode || forceNewConn || (routeGuard != nil && routeGuard.migrating)
+		req.ForceNewConn = dedicatedMode || forceNewConn || (routeGuard != nil && routeGuard.migrating) || (turn == 1 && reconnect != nil && reconnect.freshTurn)
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
 		lease, acquireErr := pool.Acquire(acquireCtx, req)
 		acquireCancel()
@@ -1337,11 +1401,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				_, reconnectBatch, _ = strings.Cut(routeGuard.current.Revision, "/tools/")
 			}
 			warmup := gjson.GetBytes(payload, "generate").Type == gjson.False
-			if lease.BindingID() != routeGuard.target || (warmupID != "" && lease.ConnID() != warmupConn) || routeGuard.beforeWrite(ctx, warmup) != nil {
-				return nil, routeUnavailable()
+			if lease.BindingID() != routeGuard.target || (warmupID != "" && lease.ConnID() != warmupConn) {
+				return nil, routeUnavailable(true)
+			}
+			if routeGuard.beforeWrite(ctx, warmup, openAIWSReconnectTurnID(currentClientPayload)) != nil {
+				// A failed ownership check may mean a competing live owner.
+				return nil, routeUnavailable(false)
 			}
 			attemptedWrite = true
 		}
+		lastWriteTurn = turn
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
@@ -1426,8 +1495,21 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					_ = writeClientMessage(openAIWSBlockedToolEvent(responseID, originalModel, turnStreamID, nil, usage))
 					return nil, blockedToolClose
 				}
+				// A stale pooled socket can die before the first event. Allow
+				// one new socket on this account for standalone text turns.
+				// NewAPI owns its own HTTP fallback, never stack the retries.
+				stage := "read_upstream"
+				if routeGuard == nil && !pinned && !wroteDownstream && eventCount == 0 &&
+					(turn > 1 || lease.Reused()) && ctx.Err() == nil && !clientDisconnected &&
+					turnPreviousResponseID == "" && imageBillingModel == "" &&
+					!openAIWSRawPayloadHasToolCallOutput(payload) &&
+					c.Request != nil && c.Request.Context().Value(ctxkey.NewAPIUserID) == nil &&
+					!gjson.GetBytes(currentClientPayload, "client_metadata.turn_id").Exists() &&
+					(hooks == nil || !hooks.RetryAttempt) {
+					stage = "read_reused_upstream"
+				}
 				return nil, wrapOpenAIWSIngressTurnError(
-					"read_upstream",
+					stage,
 					fmt.Errorf("read upstream websocket event: %w", readErr),
 					wroteDownstream,
 				)
@@ -1906,7 +1988,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 	defer releaseSessionLease()
 
-	turn := 1
 	defer func() {
 		var failoverErr *UpstreamFailoverError
 		if (turn > 1 || attemptedWrite) && errors.As(returnErr, &failoverErr) {
@@ -2048,6 +2129,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		if !skipBeforeTurn && hooks != nil && hooks.BeforeTurn != nil {
 			if err := hooks.BeforeTurn(turn); err != nil {
+				if refusal, ok := err.(*OpenAIWSClientCloseError); ok && refusal.StatusCode() == coderws.StatusTryAgainLater && refusal.Unwrap() == nil {
+					markNotSent(refusal)
+				}
 				return err
 			}
 		}
@@ -2061,7 +2145,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		if contextWindowBoundary.Changed {
 			if warmupID != "" {
-				return routeUnavailable()
+				return routeUnavailable(true)
 			}
 			if contextWindowBoundary.PreviousResponseIDRemoved {
 				responsesLite := isOpenAIResponsesLiteWebSocketPayload(boundaryPayload)
@@ -2284,7 +2368,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		if account.IsOpenAIOAuthLike() && sessionLease.initializedWithoutWebSearch() && openAIWSWebSearchDeclared(currentPayload) {
 			if warmupID != "" {
-				return routeUnavailable()
+				return routeUnavailable(true)
 			}
 			fullPayload, safe, err := buildOpenAIWSCurrentTurnRetryPayload(currentPayload, currentTurnReplayInput, currentTurnReplayInputExists, "")
 			if err != nil {
@@ -2317,7 +2401,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if pingErr := sessionLease.PingWithTimeout(openAIWSProbePingTO); pingErr != nil {
 				if warmupID != "" {
 					sessionLease.MarkBroken()
-					return routeUnavailable()
+					return routeUnavailable(true)
 				}
 				logOpenAIWSModeInfo(
 					"ingress_ws_upstream_preflight_ping_fail account_id=%d turn=%d conn_id=%s cause=%s",
@@ -2471,7 +2555,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				finalErr = wrapped.cause
 			}
 			clientActive := ctx.Err() == nil && (c.Request == nil || c.Request.Context().Err() == nil)
-			if clientActive && !attemptedWrite && isOpenAIWSIngressTurnRetryable(relayErr) {
+			// Later turns carry a nil failover payload. Report exhausted
+			// transport failures without replaying the first request.
+			var transport *openAIWSIngressTurnError
+			reusedRead := errors.As(relayErr, &transport) && transport.stage == "read_reused_upstream"
+			if clientActive && !attemptedWrite && ((turn > 1 && reusedRead) || (!reusedRead && isOpenAIWSIngressTurnRetryable(relayErr))) {
 				finalErr = s.handleOpenAIUpstreamTransportError(ctx, c, account, finalErr, true)
 			}
 			if hooks != nil && hooks.AfterTurn != nil {
@@ -2535,7 +2623,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if routeGuard.migrating {
 					warmupID, warmupConn = responseID, connID
 				}
-			} else if routeCompleted && storeDisabled && openAIWSReconnectThreadMatches(c, currentClientPayload, threadID) {
+			} else if routeCompleted && storeDisabled && (sessionOnly || openAIWSReconnectThreadMatches(c, currentClientPayload, threadID)) {
 				moved := routeGuard.migrating
 				if err := routeGuard.complete(ctx, connID, turnState, completedBatch); err != nil {
 					// The success is already visible. Never invite a replay.
@@ -2559,7 +2647,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			preferredConnID = connID
 		}
 
-		nextClientMessage, readErr := readClientMessage()
+		nextClientMessage, readErr := routeGuard.readNext(ctx, readClientMessage)
 		if readErr != nil {
 			if isOpenAIWSSessionPreempted(ctx) {
 				return errOpenAIWSSessionPreempted
@@ -2586,9 +2674,21 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return validateErr
 		}
 		if routeGuard != nil {
-			scope, _ := resolveOpenAIWSExecutionScope(c, nextPayload.rawForHash, apiKeyID)
+			scope, nextThread := resolveOpenAIWSExecutionScope(c, nextPayload.rawForHash, apiKeyID)
 			if scope != "" && scope != executionScope {
-				return routeUnavailable()
+				// Codex may send the first thread ID on the business frame.
+				// Only an empty prewarm can change scope, on its exact egress.
+				if !sessionOnly || turn != 1 || !routeCompleted || nextThread == "" ||
+					!s.isOpenAIWSStoreDisabledInRequestRaw(nextPayload.payloadRaw, account) {
+					return routeUnavailable(false)
+				}
+				nextGuard, err := s.claimOpenAIWSWarmThread(ctx, c, routeGuard, scope, nextThread, currentClientPayload, nextPayload.rawForHash, lastTurnResponseID)
+				if err != nil {
+					return routeUnavailable(false)
+				}
+				trackOwner(nextGuard)
+				routeGuard, sessionOnly = nextGuard, false
+				executionScope, sessionHash, threadID = scope, scope, nextThread
 			}
 			if routeGuard.migrating && (warmupID == "" || !s.isOpenAIWSStoreDisabledInRequestRaw(nextPayload.payloadRaw, account) ||
 				!openAIWSReconnectThreadMatches(c, nextPayload.rawForHash, threadID) || !prepareReconnect(&nextPayload)) {
