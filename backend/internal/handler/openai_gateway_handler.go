@@ -3905,7 +3905,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		ctx, err = h.gatewayService.WithOpenAIWSReconnectRoute(ctx, c, firstMessage)
 		if err != nil {
 			reqLog.Warn("openai.websocket_reconnect_route_unavailable")
-			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "session routing unavailable; please retry later")
+			const reason = "session routing unavailable; please retry later"
+			if errors.Is(err, service.ErrOpenAIWSFreshTurnNotSent) {
+				closeBeforeProxy(reason)
+				return
+			}
+			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, reason)
 			return
 		}
 	}

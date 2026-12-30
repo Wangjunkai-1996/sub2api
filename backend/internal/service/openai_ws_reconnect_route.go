@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,10 @@ import (
 )
 
 const openAIWSReconnectWait = 2 * time.Second
+
+// The old turn remains unresolved. Only the new, distinct create was
+// refused before selection, so its caller may retry over HTTP.
+var ErrOpenAIWSFreshTurnNotSent = fmt.Errorf("%w: new turn not sent", ErrOpenAIWSReconnectRejected)
 
 type openAIWSReconnectRouteKey struct{}
 type openAIWSBridgeSelectionKey struct{}
@@ -64,30 +69,39 @@ func openAIWSRouteTurnDigest(id string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// An interrupted generation must not lock a thread until route expiry.
-// A distinct task with independent input may open a clean socket on the
-// exact attempted binding. No migration, old socket or turn state is safe.
-func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, thread string) bool {
-	cur := r.observed
+// Check identity independently of whether the input is portable to a
+// native socket. A previous HTTP tool result is often not portable.
+func (cur OpenAIWSSessionRoute) distinctTurnBinding(c *gin.Context, frame []byte, thread string) (OpenAIWSSessionRoute, bool) {
 	if cur.Owner != "" || !openAIWSReconnectThreadMatches(c, frame, thread) ||
 		gjson.GetBytes(frame, "generate").Type == gjson.False || gjson.GetBytes(frame, "store").Type != gjson.False {
-		return false
+		return OpenAIWSSessionRoute{}, false
 	}
 	turn := openAIWSReconnectTurnID(frame)
 	parts := strings.Split(cur.Revision, "/")
 	if turn == "" || len(parts) != 5 || parts[0] != "unconfirmed" || parts[2] == "" ||
 		(parts[3] != "turn" && parts[3] != "interrupted") ||
 		len(parts[4]) != 2*sha256.Size || openAIWSRouteTurnDigest(turn) == parts[4] {
-		return false
+		return OpenAIWSSessionRoute{}, false
 	}
 	if _, err := hex.DecodeString(parts[4]); err != nil {
-		return false
+		return OpenAIWSSessionRoute{}, false
 	}
 	account, route, ok := parseStableAccountEgressBindingID(parts[1])
-	if !ok || (cur.bindingID() != "" && cur.bindingID() != parts[1]) || !openAIWSReconnectInput(frame, "", "", parts[3] == "interrupted") {
+	if !ok || (cur.bindingID() != "" && cur.bindingID() != parts[1]) ||
+		(cur.bindingID() == "" && (cur.AccountID != 0 || cur.RouteID != 0)) {
+		return OpenAIWSSessionRoute{}, false
+	}
+	return OpenAIWSSessionRoute{AccountID: account, RouteID: route}, true
+}
+
+// A distinct task with independent input may open a clean socket on the
+// exact attempted binding. No migration, old socket or turn state is safe.
+func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, thread string) bool {
+	pin, ok := r.observed.distinctTurnBinding(c, frame, thread)
+	if !ok || !openAIWSReconnectInput(frame, "", "", strings.Contains(r.observed.Revision, "/interrupted/")) {
 		return false
 	}
-	r.pin = OpenAIWSSessionRoute{AccountID: account, RouteID: route}
+	r.pin = pin
 	r.freshTurn = true
 	return true
 }
@@ -138,9 +152,9 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 	// unwinding. Preview eligibility only. Never evict the old owner or use
 	// the preview for routing: admission below requires the exact readback.
 	if strings.HasPrefix(current.Revision, "unconfirmed/") && strings.HasPrefix(current.Owner, "native/") {
-		preview := openAIWSReconnectRoute{observed: current}
-		preview.observed.Owner = ""
-		if preview.admitFreshTurn(c, frame, thread) && strings.HasPrefix(current.Owner, "native/"+preview.pin.bindingID()+"/") {
+		preview := current
+		preview.Owner = ""
+		if pin, ok := preview.distinctTurnBinding(c, frame, thread); ok && strings.HasPrefix(current.Owner, "native/"+pin.bindingID()+"/") {
 			released := route.waitForRelease(ctx)
 			if released == nil {
 				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_unavailable attempt=%s", attempt)
@@ -152,6 +166,10 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 	}
 	if (route.pin.RouteID != 0 && route.pin.bindingID() == "") ||
 		(strings.HasPrefix(current.Revision, "unconfirmed/") && !route.admitFreshTurn(c, frame, thread)) {
+		if _, distinct := current.distinctTurnBinding(c, frame, thread); distinct && ctx.Err() == nil {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s", route.attempt)
+			return ctx, ErrOpenAIWSFreshTurnNotSent
+		}
 		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed attempt=%s", route.attempt)
 		return ctx, ErrOpenAIWSReconnectRejected
 	}

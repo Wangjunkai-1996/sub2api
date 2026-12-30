@@ -38,6 +38,11 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 
 func newOpenAIWSUserSlotTestPeer(t *testing.T, userSlotFree func(attempt int32) bool, serve func(*coderws.Conn, *http.Request, *atomic.Int32)) (string, *atomic.Int32) {
 	t.Helper()
+	return newOpenAIWSUserSlotGateway(t, userSlotFree, serve, nil)
+}
+
+func newOpenAIWSUserSlotGateway(t *testing.T, userSlotFree func(int32) bool, serve func(*coderws.Conn, *http.Request, *atomic.Int32), routes service.GatewayCache) (string, *atomic.Int32) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	var upstreamMessages atomic.Int32
@@ -91,6 +96,7 @@ func newOpenAIWSUserSlotTestPeer(t *testing.T, userSlotFree func(attempt int32) 
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = routes != nil
 	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
 	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
@@ -103,7 +109,7 @@ func newOpenAIWSUserSlotTestPeer(t *testing.T, userSlotFree func(attempt int32) 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+		accountRepo, nil, nil, nil, nil, nil, routes, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc, nil,
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
@@ -236,6 +242,58 @@ func TestOpenAIResponsesWebSocket_SignedBusyBeforeDispatch(t *testing.T) {
 			fmt.Fprintf(mac, "kkai.ws.not-sent.v1\n%s\n%d", req.Header.Get(kkaiattribution.NonceHeader), busy)
 			require.Equal(t, fmt.Sprintf("kkai.ws.not-sent.v1:%x", mac.Sum(nil)), closeErr.Reason)
 			require.EqualValues(t, busy-1, sent.Load())
+		})
+	}
+}
+
+type wsPreviousTurnCache struct {
+	service.GatewayCache
+	service.OpenAIWSSessionRouteCache
+}
+
+func (*wsPreviousTurnCache) ReadOpenAIWSSessionRoute(context.Context, int64, service.OpenAIWSSessionRouteKeys) (service.OpenAIWSSessionRoute, error) {
+	return service.OpenAIWSSessionRoute{
+		AccountID: 901, RouteID: 42,
+		Revision: fmt.Sprintf("unconfirmed/901:42/lost/turn/%x", sha256.Sum256([]byte("previous"))),
+	}, nil
+}
+
+func TestOpenAIResponsesWebSocket_SignedFreshToolTurn(t *testing.T) {
+	url, sent := newOpenAIWSUserSlotGateway(t, func(int32) bool { return true }, nil, &wsPreviousTurnCache{})
+	target := "http" + strings.TrimPrefix(url, "ws")
+	origin := strings.TrimSuffix(target, "/openai/v1/responses")
+	signer, err := kkaiattribution.NewSigner([]string{origin}, wsSlotTestSecret)
+	require.NoError(t, err)
+	for _, name := range []string{"new", "previous", "unsigned"} {
+		t.Run(name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, target, nil)
+			require.NoError(t, err)
+			req.Header.Set("Thread-Id", "thread")
+			req.Header.Set("Session-Id", "session")
+			if name != "unsigned" {
+				applied, err := signer.ApplyRequest(req, kkaiattribution.Claims{RequestID: "fixture", UserID: 42, TokenID: 1, ChannelID: 18, Model: "gpt-5.1", Source: "new-api"})
+				require.NoError(t, err)
+				require.True(t, applied)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			conn, _, err := coderws.Dial(ctx, url, &coderws.DialOptions{HTTPHeader: req.Header})
+			require.NoError(t, err)
+			defer conn.CloseNow()
+			frame := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.1","store":false,"client_metadata":{"turn_id":"%s","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"%s\"}"},"input":[{"role":"user","content":"read"},{"type":"function_call","name":"read","call_id":"x","arguments":"{}"},{"type":"function_call_output","call_id":"x","output":"done"}]}`, name, name)
+			require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(frame)))
+			_, _, err = conn.Read(ctx)
+			var closed coderws.CloseError
+			require.ErrorAs(t, err, &closed)
+			require.Equal(t, coderws.StatusTryAgainLater, closed.Code)
+			if name == "new" {
+				mac := hmac.New(sha256.New, []byte(wsSlotTestSecret))
+				fmt.Fprintf(mac, "kkai.ws.not-sent.v1\n%s\n1", req.Header.Get(kkaiattribution.NonceHeader))
+				require.Equal(t, fmt.Sprintf("kkai.ws.not-sent.v1:%x", mac.Sum(nil)), closed.Reason)
+			} else {
+				require.Contains(t, closed.Reason, "session routing unavailable")
+			}
+			require.Zero(t, sent.Load())
 		})
 	}
 }

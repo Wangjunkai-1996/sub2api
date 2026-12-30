@@ -491,7 +491,7 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 	cfg := newWSFailLoudTestConfig()
 	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
 	newTask := strings.Replace(wsResumeFull, `"input"`, `"client_metadata":{"turn_id":"second","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input"`, 1)
-	for _, name := range []string{"released", "first turn interrupted", "held", "changed owner", "changed revision", "changed binding", "read error", "cancelled", "same turn", "no prior turn", "wrong owner", "warmup", "tool result", "private reference", "parent delta"} {
+	for _, name := range []string{"released", "first turn interrupted", "held", "changed owner", "changed revision", "changed binding", "read error", "cancelled", "same turn", "no prior turn", "wrong owner", "warmup", "tool result", "same turn tool", "busy tool", "idle tool", "private reference", "parent delta"} {
 		t.Run(name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest("GET", "/", nil)
@@ -514,8 +514,14 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 				old.Owner = "native/901:43/active"
 			case "warmup":
 				frame = strings.Replace(frame, `"input":`, `"generate":false,"input":`, 1)
-			case "tool result":
-				frame = strings.Replace(frame, `{"role":"user","content":"next"}`, `{"type":"function_call_output","call_id":"call_x","output":"ok"}`, 1)
+			case "tool result", "same turn tool", "busy tool", "idle tool":
+				frame = strings.Replace(frame, `{"role":"user","content":"next"}`, `{"role":"user","content":"next"},{"type":"function_call","name":"lookup","call_id":"call_x","arguments":"{}"},{"type":"function_call_output","call_id":"call_x","output":"ok"}`, 1)
+				if name == "same turn tool" {
+					frame = strings.ReplaceAll(frame, "second", "first")
+				}
+				if name == "idle tool" {
+					old.Owner = ""
+				}
 			case "private reference":
 				frame = strings.Replace(frame, `"input":[`, `"input":[{"type":"item_reference","id":"private"},`, 1)
 			case "parent delta":
@@ -524,7 +530,7 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 			next := old
 			next.Owner = ""
 			switch name {
-			case "held":
+			case "held", "busy tool":
 				next = old
 			case "changed owner":
 				next.Owner = "native/901:42/other"
@@ -548,6 +554,11 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 			}
 			if name != "released" && name != "first turn interrupted" {
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				if name == "tool result" || name == "idle tool" || name == "private reference" {
+					require.ErrorIs(t, err, ErrOpenAIWSFreshTurnNotSent)
+				} else {
+					require.NotErrorIs(t, err, ErrOpenAIWSFreshTurnNotSent)
+				}
 				require.Nil(t, r)
 				require.Empty(t, cache.owners)
 				return
