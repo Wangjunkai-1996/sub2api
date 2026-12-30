@@ -174,6 +174,18 @@ func (g *openAIWSRouteGuard) retainPrevious(ctx context.Context, stoppedBatch st
 	return g.swap(ctx, next)
 }
 
+// A bridged response has no native socket or reusable native tool proof.
+func (g *openAIWSRouteGuard) completeBridge(ctx context.Context) error {
+	next := g.current
+	next.AccountID, next.RouteID, _ = parseStableAccountEgressBindingID(g.target)
+	next.Revision = "bridge/" + g.target + "/" + uuid.NewString()
+	if err := g.swap(ctx, next); err != nil {
+		return err
+	}
+	g.migrating = false
+	return nil
+}
+
 func (g *openAIWSRouteGuard) complete(ctx context.Context, conn, state, toolBatch string) error {
 	next := g.current
 	next.AccountID, next.RouteID, _ = parseStableAccountEgressBindingID(g.target)

@@ -34,6 +34,10 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 		{"busy thread after warmup", false, true, ""},
 		{"wait for original", true, false, AccountEgressStatusFull},
 		{"migrate", true, false, AccountEgressStatusRequiredBindingUnavailable},
+		{"migrate idle disabled", true, false, ""},
+		{"migrate idle unavailable", true, false, AccountEgressStatusRequiredBindingUnavailable},
+		{"migrate declarations", true, false, AccountEgressStatusRequiredBindingUnavailable},
+		{"migrate declarations after warmup", true, true, AccountEgressStatusRequiredBindingUnavailable},
 		{"migrate after warmup", true, true, AccountEgressStatusRequiredBindingUnavailable},
 		{"migrate after wait", true, false, AccountEgressStatusFull},
 		{"session cannot migrate", false, false, AccountEgressStatusRequiredBindingUnavailable},
@@ -48,6 +52,9 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			defer cancel()
 			group := int64(7)
 			a := openAISessionEgressAffinityTestAccount()
+			if tc.name == "migrate idle disabled" {
+				a.Status = "disabled"
+			}
 			b := openAILegacyNonBatchFailoverTestAccount(902, 43, group, 0)
 			for _, acc := range []*Account{a, b} {
 				acc.GroupIDs = []int64{group}
@@ -109,7 +116,11 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			if tc.thread {
 				c.Request.Header.Set("thread-id", "thread1")
 			}
-			frames := []string{wsResumeFull}
+			full := wsResumeFull
+			if strings.Contains(tc.name, "declarations") {
+				full = strings.Replace(full, `"input":[`, `"input":[`+wsReconnectDeclaration+`,`, 1)
+			}
+			frames := []string{full}
 			if tc.name == "new task after interruption" || tc.name == "lost terminal" {
 				newTask := strings.Replace(wsResumeFull, `"input"`, `"client_metadata":{"turn_id":"second","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input"`, 1)
 				frames[0] = strings.ReplaceAll(newTask, "second", "first")
@@ -124,7 +135,7 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				frames[0] = `{"type":"response.create","model":"gpt-5.1","input":[{"role":"user","content":"next"}]}`
 			}
 			if tc.prewarm {
-				frames = []string{warm, strings.Replace(wsResumeFull, `"input"`, `"previous_response_id":"resp_warm","input"`, 1)}
+				frames = []string{warm, strings.Replace(full, `"input"`, `"previous_response_id":"resp_warm","input"`, 1)}
 				if strings.HasSuffix(tc.name, "thread after warmup") {
 					frames[1] = strings.Replace(frames[1], `"input"`, `"client_metadata":{"thread_id":"real-thread"},"input"`, 1)
 					if tc.name == "busy thread after warmup" {
@@ -139,6 +150,27 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				up.events = append(up.events, []byte(`{"type":"response.output_text.delta","delta":"hello"}`))
 			} else {
 				up.events = append(up.events, []byte(completed))
+			}
+			if strings.HasPrefix(tc.name, "migrate idle") {
+				scope, _ := resolveOpenAIWSExecutionScope(c, []byte(full), 15)
+				key := openAIWSSessionPreemptKey{group, 15, scope}
+				store := svc.getOpenAIWSStateStore().(*defaultOpenAIWSStateStore)
+				old, e := svc.readNativeWSRoute(ctx, store, key, "901:42")
+				require.NoError(t, e)
+				require.NoError(t, old.claim(ctx, "native"))
+				ready := make(chan struct{})
+				done := make(chan error, 1)
+				go func() {
+					_, e := old.readNext(ctx, func(read context.Context) ([]byte, error) {
+						close(ready)
+						<-read.Done()
+						return nil, read.Err()
+					})
+					svc.releaseOpenAIWSSessionPreemptOwner(ctx, key, old.current.Owner)
+					done <- e
+				}()
+				<-ready
+				t.Cleanup(func() { require.ErrorIs(t, <-done, errOpenAIWSSessionPreempted) })
 			}
 			prepared, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frames[0]))
 			require.NoError(t, err)
@@ -158,7 +190,11 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			binding := "901:42"
 			if strings.HasPrefix(tc.name, "migrate") {
 				binding = "902:43"
-				require.Equal(t, []string{"901:42", ""}, attempts)
+				if tc.name == "migrate idle disabled" {
+					require.Equal(t, []string{""}, attempts)
+				} else {
+					require.Equal(t, []string{"901:42", ""}, attempts)
+				}
 			} else if tc.status == AccountEgressStatusFull {
 				require.Equal(t, []string{"901:42", "901:42"}, attempts)
 				require.Equal(t, 1, slots.waitIncrements)
@@ -167,6 +203,12 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				require.Equal(t, []string{"901:42"}, attempts)
 			}
 			require.Equal(t, binding, selected.Account.SelectedEgress.BindingID)
+			if tc.name == "migrate declarations" {
+				repeated, _, e := svc.SelectAccountWithSchedulerForCapability(prepared, &group, "", "shared", "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
+				require.ErrorIs(t, e, ErrOpenAIWSReconnectRejected)
+				require.Nil(t, repeated)
+				require.Equal(t, []string{"901:42", ""}, attempts)
+			}
 			if tc.name == "changed while waiting" {
 				cache.route.Revision = "native/901:42/newer"
 			}
@@ -239,7 +281,7 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				require.NoError(t, err)
 				original := openAIWSReconnectFromContext(fresh)
 				require.Equal(t, binding, original.pin.bindingID())
-				require.False(t, original.canMove)
+				require.False(t, original.canMove())
 				return
 			}
 			require.NoError(t, proxyErr)
@@ -253,7 +295,7 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			require.NotEqual(t, false, up.lastWrite["generate"])
 			got, e := marshalOpenAIUpstreamJSON(up.lastWrite["input"])
 			require.NoError(t, e)
-			require.JSONEq(t, gjson.Get(wsResumeFull, "input").Raw, string(got))
+			require.JSONEq(t, gjson.Get(strings.Replace(full, wsReconnectLabel, "", 1), "input").Raw, string(got))
 			require.Equal(t, []OpenAIUsage{{InputTokens: 5, OutputTokens: 1}}, charges)
 			require.Equal(t, binding, cache.route.bindingID())
 			require.Equal(t, tc.thread || tc.name == "thread after warmup", cache.route.confirmed())
@@ -326,7 +368,7 @@ func TestWSReconnectIdleHandoff(t *testing.T) {
 	right, err := prepare()
 	require.NoError(t, err)
 	one, two := openAIWSReconnectFromContext(left), openAIWSReconnectFromContext(right)
-	require.False(t, one.canMove)
+	require.False(t, one.canMove())
 	require.NoError(t, one.releaseIdleReader())
 	require.ErrorIs(t, two.releaseIdleReader(), ErrOpenAIWSReconnectRejected)
 	select {
@@ -340,6 +382,75 @@ func TestWSReconnectIdleHandoff(t *testing.T) {
 }
 
 type wsUnavailableRouteCache struct{ wsRouteTestCache }
+
+// Simulate a second slot observing the owner while the old slot drains.
+// No local idle-reader registration or process-local preemption is shared.
+type wsDrainingRouteCache struct {
+	wsRouteTestCache
+	first OpenAIWSSessionRoute
+	next  OpenAIWSSessionRoute
+	fail  bool
+}
+
+func (c *wsDrainingRouteCache) ReadOpenAIWSSessionRoute(_ context.Context, _ int64, _ OpenAIWSSessionRouteKeys) (OpenAIWSSessionRoute, error) {
+	if c.first.Owner != "" {
+		initial := c.first
+		c.first = OpenAIWSSessionRoute{}
+		return initial, nil
+	}
+	if c.fail {
+		return OpenAIWSSessionRoute{}, errors.New("lost route cache")
+	}
+	return c.next, nil
+}
+
+func TestWSReconnectRemoteHandoff(t *testing.T) {
+	group := int64(7)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/", nil)
+	c.Set("api_key", &APIKey{ID: 15, GroupID: &group})
+	c.Request.Header.Set("thread-id", "main")
+	cfg := newWSFailLoudTestConfig()
+	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
+	for _, name := range []string{"clean release", "new owner", "new revision", "write started", "lost cache", "expired", "canceled", "pending tools"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			old := OpenAIWSSessionRoute{AccountID: 901, RouteID: 42, Revision: "native/901:42/done", Owner: "native/901:42/old"}
+			next := old
+			next.Owner = ""
+			switch name {
+			case "new owner":
+				next.Owner = "native/901:42/other"
+			case "new revision":
+				next.Revision = "native/901:42/new"
+			case "write started":
+				next.Revision = "unconfirmed/901:42/write"
+			case "expired":
+				next = OpenAIWSSessionRoute{}
+			case "canceled":
+				cancel()
+			case "pending tools":
+				old.Revision += "/tools/turn/batch"
+				next.Revision = old.Revision
+			}
+			cache := &wsDrainingRouteCache{first: old, next: next, fail: name == "lost cache"}
+			svc := &OpenAIGatewayService{cfg: cfg, cache: cache}
+			prepared, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(wsResumeFull))
+			if name != "clean release" {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Nil(t, openAIWSReconnectFromContext(prepared))
+				return
+			}
+			require.NoError(t, err)
+			route := openAIWSReconnectFromContext(prepared)
+			require.True(t, route.canFallback(ctx, ErrAccountEgressNoRoute))
+			require.True(t, route.matches(route.key, next, "902:43"))
+			require.False(t, route.matches(route.key, old, "902:43"))
+			require.False(t, route.canFallback(ctx, ErrAccountEgressConfigStale))
+		})
+	}
+}
 
 func (*wsUnavailableRouteCache) ReadOpenAIWSSessionRoute(context.Context, int64, OpenAIWSSessionRouteKeys) (OpenAIWSSessionRoute, error) {
 	return OpenAIWSSessionRoute{}, errors.New("cache unavailable")

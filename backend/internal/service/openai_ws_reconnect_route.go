@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -15,17 +16,21 @@ import (
 const openAIWSReconnectWait = 2 * time.Second
 
 type openAIWSReconnectRouteKey struct{}
+type openAIWSBridgeSelectionKey struct{}
 
 // Keep the observed revision until proxy admission. A scheduler preference
 // (including a shared parent session) is never a completion certificate.
 type openAIWSReconnectRoute struct {
-	key         openAIWSSessionPreemptKey
-	store       *defaultOpenAIWSStateStore
-	observed    OpenAIWSSessionRoute
-	pin         OpenAIWSSessionRoute
-	sessionOnly bool
-	canMove     bool
-	freshTurn   bool
+	key             openAIWSSessionPreemptKey
+	store           *defaultOpenAIWSStateStore
+	observed        OpenAIWSSessionRoute
+	pin             OpenAIWSSessionRoute
+	sessionOnly     bool
+	portable        bool
+	bridgeCandidate bool
+	released        atomic.Bool
+	alternate       atomic.Bool
+	freshTurn       bool
 }
 
 func openAIWSReconnectFromContext(ctx context.Context) *openAIWSReconnectRoute {
@@ -127,20 +132,56 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed")
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
+	verified := current.confirmed() && openAIWSReconnectThreadMatches(c, frame, thread)
+	if verified {
+		_, batch, _ := strings.Cut(current.Revision, "/tools/")
+		route.portable = openAIWSIndependentFrame(frame, "", batch)
+		route.bridgeCandidate = route.portable && batch == "" && s.openAIWSHTTPBridgeEnabled() &&
+			s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled && s.httpUpstream != nil && openAIWSBridgeResumeInput(frame)
+		if !route.portable {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s", openAIWSReconnectBlockReason(frame, batch))
+		}
+	} else if route.pin.bindingID() != "" {
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unverified_history")
+	}
 	if current.Owner != "" {
-		// An occupied route is never eligible for migration. Only a known
-		// idle reader on this process can be asked to leave its slot.
-		if !current.confirmed() || !openAIWSReconnectThreadMatches(c, frame, thread) {
+		if !verified || !strings.HasPrefix(current.Owner, "native/"+current.bindingID()+"/") {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_conflict")
 			return ctx, ErrOpenAIWSReconnectRejected
 		}
 		if _, idle := store.idleReaders.Load(openAIWSIdleReader{key, current}); !idle {
-			return ctx, ErrOpenAIWSReconnectRejected
+			// A different slot may already be draining the old socket.
+			// Never cancel that owner, or accept a different revision.
+			if !route.portable || !route.waitForRelease(ctx) {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_unavailable")
+				return ctx, ErrOpenAIWSReconnectRejected
+			}
 		}
-	} else if current.confirmed() && openAIWSReconnectThreadMatches(c, frame, thread) {
-		_, batch, _ := strings.Cut(current.Revision, "/tools/")
-		route.canMove = openAIWSIndependentFrame(frame, "", batch)
 	}
 	return context.WithValue(ctx, openAIWSReconnectRouteKey{}, route), nil
+}
+
+// Keep these categories independent of user text, IDs and tool names.
+func openAIWSReconnectBlockReason(frame []byte, batch string) string {
+	reason := "incomplete_or_unsupported"
+	if batch != "" {
+		reason = "unverified_tool_batch"
+	}
+	root := parseRawJSONView(frame)
+	root.Get("input").ForEach(func(index, item gjson.Result) bool {
+		switch item.Get("type").Str {
+		case "reasoning", "compaction", "item_reference", "input_file":
+			reason = "private_or_referenced"
+			return false
+		case "additional_tools":
+			if index.Int() != 0 || !openAIWSInlineDeclaration(item, root.Get("tools")) {
+				reason = "invalid_declaration"
+				return false
+			}
+		}
+		return true
+	})
+	return reason
 }
 
 // Only publish the reader after the terminal event, usage callback and route
@@ -178,12 +219,44 @@ func (r *openAIWSReconnectRoute) releaseIdleReader() error {
 	return nil
 }
 
+// Cancellation only stops a local reader. Wait for the owner to actually
+// leave the shared store; neither a timeout nor a cache miss proves release.
+func (r *openAIWSReconnectRoute) waitForRelease(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	expected := r.observed
+	expected.Owner = ""
+	for delay := 10 * time.Millisecond; ctx.Err() == nil; delay = min(delay*2, 80*time.Millisecond) {
+		cur, err := r.store.readReconnectRoute(ctx, r.key)
+		if err != nil || ctx.Err() != nil {
+			return false
+		}
+		if cur == expected {
+			r.released.Store(true)
+			return true
+		}
+		if cur != r.observed {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(delay):
+		}
+	}
+	return false
+}
+
+func (r *openAIWSReconnectRoute) canMove() bool {
+	return r.portable && (r.observed.Owner == "" || r.released.Load())
+}
+
 func (r *openAIWSReconnectRoute) matches(key openAIWSSessionPreemptKey, cur OpenAIWSSessionRoute, target string) bool {
 	if r.key != key {
 		return false
 	}
 	expected := r.observed
-	if cur.Owner == "" {
+	if cur.Owner == "" || r.released.Load() {
 		expected.Owner = "" // idle reader exited during admission
 	}
 	if cur != expected {
@@ -193,7 +266,7 @@ func (r *openAIWSReconnectRoute) matches(key openAIWSSessionPreemptKey, cur Open
 		return true
 	}
 	id, _, ok := parseStableAccountEgressBindingID(target)
-	return ok && r.canMove && id != r.pin.AccountID
+	return ok && r.canMove() && id != r.pin.AccountID
 }
 
 // Run through the normal sticky account checks on both scheduler variants.
@@ -203,6 +276,15 @@ func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, rout
 	if s.checkChannelPricingRestriction(ctx, req.GroupID, req.RequestedModel) {
 		return nil, decision, ErrOpenAIWSReconnectRejected
 	}
+	// A disabled account can exit sticky selection before slot acquisition.
+	// Win the idle read first even in that case, then require durable release.
+	if route.portable && route.observed.Owner != "" && !route.released.Load() {
+		if ctx.Err() != nil || route.releaseIdleReader() != nil || !route.waitForRelease(ctx) {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=handoff_conflict")
+			return nil, decision, ErrOpenAIWSReconnectRejected
+		}
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=idle_released")
+	}
 	req.StickyAccountID = route.pin.AccountID
 	req.SessionHash = route.key.sessionHash
 	req.DisableStickyEscape = true
@@ -211,6 +293,14 @@ func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, rout
 	scheduler := defaultOpenAIAccountScheduler{service: s}
 	selected, _, err := scheduler.selectBySessionHash(ctx, req)
 	if err != nil {
+		switch {
+		case errors.Is(err, ErrAccountEgressCapacityFull):
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=capacity_full")
+		case errors.Is(err, ErrAccountEgressNoRoute):
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=egress_unavailable")
+		default:
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=selection_error")
+		}
 		return nil, decision, err
 	}
 	if selected == nil || !selected.Acquired || selected.Account == nil ||
@@ -219,6 +309,11 @@ func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, rout
 		s.isOpenAIProxyStreamQuarantined(ctx, selected.Account) {
 		if selected != nil && selected.ReleaseFunc != nil {
 			selected.ReleaseFunc()
+		}
+		if selected == nil || selected.Account == nil {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=original_unavailable")
+		} else {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=binding_unavailable")
 		}
 		return nil, decision, ErrAccountEgressNoRoute
 	}
@@ -229,19 +324,44 @@ func (s *OpenAIGatewayService) selectOpenAIWSReconnect(ctx context.Context, rout
 }
 
 func (r *openAIWSReconnectRoute) canFallback(ctx context.Context, err error) bool {
-	return r.canMove && ctx.Err() == nil &&
+	return r.canMove() && ctx.Err() == nil &&
 		(errors.Is(err, ErrAccountEgressNoRoute) || errors.Is(err, ErrAccountEgressCapacityFull))
 }
 
-// Migration is supported only by native OAuth context pools. Skip
-// incompatible alternate candidates before choosing a transport.
+// The bridge can resume a full new question, never an empty prewarm or a
+// tool continuation. Native WS owns command replay protection across moves.
+func openAIWSBridgeResumeInput(raw []byte) bool {
+	if gjson.GetBytes(raw, "generate").Type == gjson.False || openAIWSReconnectTurnID(raw) == "" ||
+		!ResponsesWSBridgeReplayInputFits(raw, ResponsesWSBridgeHistoryLimit) {
+		return false
+	}
+	ok := true
+	parseRawJSONView(raw).Get("input").ForEach(func(_, item gjson.Result) bool {
+		switch item.Get("type").Str {
+		case "", "message", "additional_tools":
+		default:
+			ok = false
+		}
+		return ok
+	})
+	return ok
+}
+
+// Exhaust native candidates before considering explicitly configured
+// HTTP bridges. Never turn a disabled, passthrough or API-key route into one.
 func (s *OpenAIGatewayService) openAIWSReconnectTransportAllowed(ctx context.Context, account *Account) bool {
 	r := openAIWSReconnectFromContext(ctx)
 	if r == nil || r.pin.AccountID == 0 || account.ID == r.pin.AccountID {
 		return true
 	}
-	return r.canMove && accountSupportsEgressPoolRuntime(account) && account.EgressMode == EgressModePool &&
-		(!s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled || account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault) == OpenAIWSIngressModeCtxPool)
+	if !r.canMove() || !accountSupportsEgressPoolRuntime(account) || account.EgressMode != EgressModePool {
+		return false
+	}
+	mode := account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
+	if ctx.Value(openAIWSBridgeSelectionKey{}) == true {
+		return r.bridgeCandidate && mode == OpenAIWSIngressModeHTTPBridge
+	}
+	return !s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled || mode == OpenAIWSIngressModeCtxPool
 }
 
 // A session-only prewarm owns no business history. If the actual thread

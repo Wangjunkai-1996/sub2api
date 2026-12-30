@@ -786,8 +786,10 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		if !accountUsesEnforcedEgressPool(ctx, s.service.settingService, account) || account.ID != route.pin.AccountID {
 			return nil, false, ErrAccountEgressConfigStale
 		}
-		if err := route.releaseIdleReader(); err != nil {
-			return nil, false, err
+		if !route.released.Load() {
+			if err := route.releaseIdleReader(); err != nil {
+				return nil, false, err
+			}
 		}
 		result, acquireErr = s.service.acquirePreviousResponseAccountSlot(ctx, account, true, req.RequestedModel, req.RequireCompact)
 	} else {
@@ -2900,6 +2902,9 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 	}
 	if route := openAIWSReconnectFromContext(ctx); route != nil && route.pin.bindingID() != "" &&
 		requiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress && platform == PlatformOpenAI && previousResponseID == "" {
+		if route.alternate.Load() {
+			return nil, OpenAIAccountScheduleDecision{}, ErrOpenAIWSReconnectRejected
+		}
 		pinned := WithRequiredAccountEgressBinding(ctx, route.pin.bindingID())
 		selection, decision, err := s.selectAccountWithScheduler(pinned, groupID, "", "", requestedModel, excludedIDs, requiredTransport, requiredCapability, "", requireCompact, platform, false, useUpstreamTokenCost)
 		if !route.canFallback(ctx, err) {
@@ -2907,6 +2912,9 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 		}
 		// One alternate selection, before the proxy sees the client frame.
 		// Do not change a shared sticky preference on a speculative move.
+		if !route.alternate.CompareAndSwap(false, true) {
+			return nil, decision, ErrOpenAIWSReconnectRejected
+		}
 		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=alternate_selection")
 		excluded := make(map[int64]struct{}, len(excludedIDs)+1)
 		for id := range excludedIDs {
@@ -2914,6 +2922,15 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 		}
 		excluded[route.pin.AccountID] = struct{}{}
 		selection, decision, err = s.selectAccountWithScheduler(ctx, groupID, "", "", requestedModel, excluded, requiredTransport, requiredCapability, "", requireCompact, platform, false, useUpstreamTokenCost)
+		if route.bridgeCandidate && selection == nil && ctx.Err() == nil && (err == nil || errors.Is(err, ErrNoAvailableAccounts)) {
+			// Only expand the candidate set before any dispatch. Reuse the
+			// original lease, pricing and capability checks for the HTTP leg.
+			bridge := context.WithValue(ctx, openAIWSBridgeSelectionKey{}, true)
+			selection, decision, err = s.selectAccountWithScheduler(bridge, groupID, "", "", requestedModel, excluded, requiredTransport, requiredCapability, "", requireCompact, platform, false, useUpstreamTokenCost)
+		}
+		if err != nil || selection == nil || selection.Account == nil {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=no_alternate")
+		}
 		return markPreserveStickyBinding(selection, true), decision, err
 	}
 	return s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, "", requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
