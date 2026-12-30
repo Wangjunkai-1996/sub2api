@@ -10,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/wsttft"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 )
@@ -90,6 +91,9 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 			}
 			if request.Method == http.MethodGet && strings.HasSuffix(path, "/responses") {
 				nonce := request.Header.Get(kkaiattribution.NonceHeader)
+				if request.Header.Get(wsttft.Header) == "1" {
+					c.Set(wsttft.Header, wsttft.Field(nonce))
+				}
 				c.Set(wsNotSentKey, func(turn int) string { return verifier.WSNotSent(nonce, turn) })
 			}
 			ctx := context.WithValue(c.Request.Context(), ctxkey.NewAPIUserID, int64(claims.UserID))
