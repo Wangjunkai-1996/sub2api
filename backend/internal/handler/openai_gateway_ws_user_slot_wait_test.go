@@ -33,6 +33,11 @@ const wsSlotTestSecret = "0123456789abcdef0123456789abcdef"
 // messages reached the upstream.
 func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32) bool) (string, *atomic.Int32) {
 	t.Helper()
+	return newOpenAIWSUserSlotTestPeer(t, userSlotFree, nil)
+}
+
+func newOpenAIWSUserSlotTestPeer(t *testing.T, userSlotFree func(attempt int32) bool, serve func(*coderws.Conn, *http.Request, *atomic.Int32)) (string, *atomic.Int32) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	var upstreamMessages atomic.Int32
@@ -42,6 +47,10 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 			return
 		}
 		defer func() { _ = conn.CloseNow() }()
+		if serve != nil {
+			serve(conn, r, &upstreamMessages)
+			return
+		}
 		for {
 			_, _, err := conn.Read(r.Context())
 			if err != nil {
