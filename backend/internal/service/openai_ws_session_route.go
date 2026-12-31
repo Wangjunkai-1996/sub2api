@@ -186,6 +186,19 @@ func (g *openAIWSRouteGuard) completeBridge(ctx context.Context) error {
 	return nil
 }
 
+// beforeWrite assigns a fresh nonce to every business write. Retain that
+// nonce only for its confirmed tool batch. The full revision still changes
+// atomically. Old writers using an unrelated completion UUID cannot match.
+func (r OpenAIWSSessionRoute) nativeWriteNonce(turnDigest string) string {
+	parts := strings.Split(r.Revision, "/")
+	if len(parts) != 5 || parts[0] != "unconfirmed" || r.bindingID() == "" || parts[1] != r.bindingID() ||
+		parts[3] != "turn" || parts[4] != turnDigest || len(parts[2]) != 36 || uuid.Validate(parts[2]) != nil ||
+		!strings.HasPrefix(r.Owner, "native/"+r.bindingID()+"/") {
+		return ""
+	}
+	return parts[2]
+}
+
 func (g *openAIWSRouteGuard) complete(ctx context.Context, conn, state, toolBatch string) error {
 	next := g.current
 	next.AccountID, next.RouteID, _ = parseStableAccountEgressBindingID(g.target)
@@ -197,6 +210,10 @@ func (g *openAIWSRouteGuard) complete(ctx context.Context, conn, state, toolBatc
 		next.Revision = "native/" + g.target + "/" + uuid.NewString()
 	}
 	if !g.compat && toolBatch != "" {
+		digest, _, _ := strings.Cut(toolBatch, "/")
+		if nonce := g.current.nativeWriteNonce(digest); nonce != "" && !g.migrating && g.current.bindingID() == g.target {
+			next.Revision = "native/" + g.target + "/" + nonce
+		}
 		next.Revision += "/tools/" + toolBatch
 	}
 	if err := g.swap(ctx, next); err != nil {

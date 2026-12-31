@@ -104,10 +104,38 @@ var openAIWSDeclarationID = regexp.MustCompile(`^at_[0-9a-f]{8}-[0-9a-f]{4}-[0-9
 // Codex labels inline items. Drop only the direct item ID on an account
 // change. The call_id linking each invocation to its output must survive.
 func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
-	return normalizeOpenAIWSReconnectItems(body, false)
+	return new(openAIWSHistoryCheck).normalize(body)
 }
 
-func normalizeOpenAIWSReconnectItems(body []byte, afterStop bool) []byte {
+// An interrupted turn and a closed transcript have different requirements.
+// Neither validation copy nor inline reasoning ever authorizes a move.
+type openAIWSHistoryCheck struct {
+	afterStop bool
+	pinned    bool
+	inline    bool
+	invalid   string
+}
+
+var openAIWSReasoningID = regexp.MustCompile("^rs_[a-zA-Z0-9_-]{1,125}$")
+
+func openAIWSInlineReasoning(item gjson.Result) bool {
+	id, status, summary := item.Get("id"), item.Get("status"), item.Get("summary")
+	if !openAIWSOnlyFields(item, "type", "id", "status", "summary", "encrypted_content", "content") ||
+		hasDuplicateJSONObjectKeys(item) || strings.TrimSpace(item.Get("encrypted_content").Str) == "" ||
+		(id.Exists() && !openAIWSReasoningID.MatchString(id.Str)) || item.Get("content").Type != gjson.Null ||
+		(status.Type != gjson.Null && status.Str != "completed") || !summary.IsArray() {
+		return false
+	}
+	valid := true
+	summary.ForEach(func(_, part gjson.Result) bool {
+		valid = part.Get("type").Str == "summary_text" && part.Get("text").Type == gjson.String &&
+			openAIWSOnlyFields(part, "type", "text") && !hasDuplicateJSONObjectKeys(part)
+		return valid
+	})
+	return valid
+}
+
+func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body
@@ -120,7 +148,21 @@ func normalizeOpenAIWSReconnectItems(body []byte, afterStop bool) []byte {
 			return false
 		}
 		raw := item.Raw
-		if afterStop && item.Get("type").Str == "reasoning" {
+		kind := item.Get("type").Str
+		switch kind {
+		case "compaction", "item_reference", "input_file":
+			check.invalid = kind
+			valid = false
+			return false
+		}
+		if check.pinned && kind == "reasoning" {
+			if !openAIWSInlineReasoning(item) {
+				check.invalid, valid = "invalid_inline_reasoning", false
+				return false
+			}
+			check.inline = true
+			raw, changed = `{"type":"reasoning"}`, true
+		} else if check.afterStop && kind == "reasoning" {
 			// Only the validation copy may omit inline encrypted reasoning.
 			// Never treat a reference to an upstream item as inline history.
 			id, status, summary := item.Get("id"), item.Get("status"), item.Get("summary")
@@ -134,7 +176,6 @@ func normalizeOpenAIWSReconnectItems(body []byte, afterStop bool) []byte {
 			raw, changed = `{"type":"reasoning"}`, true
 		} else if id := item.Get("id"); id.Exists() {
 			prefix, _, _ := strings.Cut(id.Str, "_")
-			kind := item.Get("type").Str
 			matches := kind == "message" && prefix == "msg" ||
 				kind == "function_call" && prefix == "fc" ||
 				kind == "function_call_output" && prefix == "fco"
@@ -143,6 +184,7 @@ func normalizeOpenAIWSReconnectItems(body []byte, afterStop bool) []byte {
 				local = openAIWSDeclarationID.MatchString(id.Str)
 			}
 			if !local || hasDuplicateJSONObjectKeys(item) {
+				check.invalid = "invalid_item_id"
 				valid = false
 				return false
 			}
@@ -170,13 +212,16 @@ func normalizeOpenAIWSReconnectItems(body []byte, afterStop bool) []byte {
 // already removed an encrypted item by the time the upstream payload is built.
 // The gateway cannot reconstruct omitted history or verify its semantics.
 func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
-	return openAIWSReconnectInputRejection(raw, warmupID, expectedBatch, false) == ""
+	return new(openAIWSHistoryCheck).rejection(raw, warmupID, expectedBatch) == ""
 }
 
 // An empty reason means the input passed. A complete tool batch alone
 // cannot attest to delivery on the previous connection.
-func openAIWSReconnectInputRejection(raw []byte, warmupID, expectedBatch string, afterStop bool) string {
-	root := parseRawJSONView(normalizeOpenAIWSReconnectItems(raw, afterStop))
+func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch string) string {
+	root := parseRawJSONView(check.normalize(raw))
+	if check.invalid != "" {
+		return check.invalid
+	}
 	if !root.IsObject() || !openAIWSIndependentFields(root, 0) {
 		return "invalid_fields"
 	}
@@ -217,7 +262,12 @@ func openAIWSReconnectInputRejection(raw []byte, warmupID, expectedBatch string,
 		kind := item.Get("type").String()
 		switch kind {
 		case "reasoning":
-			return afterStop && user && pending == 0
+			if check.inline {
+				// Unlike an acknowledged stop, an unresolved turn still needs
+				// a final assistant reply before a distinct user task.
+				reply, awaitingReply = false, true
+			}
+			return (check.afterStop || check.inline) && user && pending == 0
 		case "additional_tools":
 			// A declaration is neither history nor a tool result. Accept the
 			// Codex prefix only. Never splice declarations into a pending turn.
@@ -232,7 +282,7 @@ func openAIWSReconnectInputRejection(raw []byte, warmupID, expectedBatch string,
 				if pending != 0 || (awaitingReply && !afterResult) {
 					return false
 				}
-				current, followup = (reply || afterStop) && !awaitingReply, afterResult
+				current, followup = (reply || check.afterStop) && !awaitingReply, afterResult
 				user = true
 			case "assistant":
 				if !user || pending != 0 {

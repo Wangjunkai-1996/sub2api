@@ -47,6 +47,10 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 		{"changed while waiting", true, false, AccountEgressStatusFull},
 		{"lost terminal", true, false, ""},
 		{"new task after interruption", true, false, ""},
+		{"pinned inline history", true, false, ""},
+		{"late inline tool", true, false, ""},
+		{"late inline release", true, false, ""},
+		{"pinned inline repeated tool", true, false, ""},
 		{"confirmed stop with inline history", true, false, ""},
 		{"confirmed stop repeated tool", true, false, ""},
 		{"cancel waiting", true, false, AccountEgressStatusFull},
@@ -147,6 +151,32 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				full = strings.Replace(full, `{"role":"user","content":"next"}`, call+`,{"type":"function_call_output","call_id":"old","output":"saved"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}`, 1)
 				up.events = append(up.events, []byte(`{"type":"response.output_item.done","item":`+call+`}`))
 			}
+			if strings.HasPrefix(tc.name, "pinned inline") {
+				cache.route.Revision = "unconfirmed/901:42/lost/turn/" + openAIWSRouteTurnDigest("first")
+				full = wsPinnedHistoryFrame
+				if tc.name == "pinned inline repeated tool" {
+					up.events = append(up.events, []byte(`{"type":"response.output_item.done","item":`+wsPinnedTool+`}`))
+				}
+			}
+			if strings.HasPrefix(tc.name, "late inline ") {
+				full = strings.Split(wsPinnedHistoryFrame, ","+wsPinnedFinal)[0] + "]}"
+				var delivered openAIWSToolDelivery
+				require.True(t, delivered.add(gjson.Parse(wsPinnedReason)))
+				require.True(t, delivered.add(gjson.Parse(wsPinnedTool)))
+				proof := delivered.confirm("second", gjson.Parse("["+wsPinnedReason+","+wsPinnedTool+"]"))
+				require.NotEmpty(t, proof)
+				const nonce = "f81d4fae-7dec-4fce-8101-506800000001"
+				cache.route.Revision = "native/901:42/" + nonce + "/tools/" + proof
+				active := cache.route
+				active.Revision = "unconfirmed/901:42/" + nonce + "/turn/" + openAIWSRouteTurnDigest("second")
+				if tc.name == "late inline release" {
+					active.Revision = cache.route.Revision
+				}
+				active.Owner = "native/901:42/old"
+				c.Request.Header.Set(openAIWSTurnStateHeader, "old-opaque-state")
+				store := svc.getOpenAIWSStateStore().(*defaultOpenAIWSStateStore)
+				store.routes = &wsDrainingRouteCache{first: active, next: cache.route}
+			}
 			frames := []string{full}
 			if tc.name == "new task after interruption" || tc.name == "lost terminal" {
 				newTask := strings.Replace(wsResumeFull, `"input"`, `"client_metadata":{"turn_id":"second","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input"`, 1)
@@ -201,6 +231,11 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			}
 			prepared, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frames[0]))
 			require.NoError(t, err)
+			if strings.HasPrefix(tc.name, "late inline ") {
+				store := svc.getOpenAIWSStateStore().(*defaultOpenAIWSStateStore)
+				store.routes = cache
+				require.False(t, openAIWSReconnectFromContext(prepared).canMove())
+			}
 			selected, _, err := svc.SelectAccountWithSchedulerForCapability(prepared, &group, "", "shared", "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
 			if tc.name == "session cannot migrate" || tc.name == "delta cannot migrate" || tc.name == "cancel waiting" || tc.name == "cooling account mismatched tool" {
 				require.Error(t, err)
@@ -294,7 +329,7 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 				return
 			}
 			require.Empty(t, cache.owners)
-			if tc.name == "confirmed stop repeated tool" {
+			if tc.name == "confirmed stop repeated tool" || tc.name == "pinned inline repeated tool" {
 				require.ErrorIs(t, proxyErr, ErrOpenAIWSReconnectRejected)
 				require.Equal(t, "tool_replay_blocked", gjson.GetBytes(event, "response.incomplete_details.reason").Str)
 				require.NotContains(t, string(event), "call_id")
@@ -320,6 +355,9 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			}
 			require.NoError(t, proxyErr)
 			require.NoError(t, err)
+			if strings.HasPrefix(tc.name, "late inline ") {
+				require.Empty(t, c.GetHeader(openAIWSTurnStateHeader))
+			}
 			require.Equal(t, "resp_final", gjson.GetBytes(event, "response.id").Str)
 			require.Len(t, up.writes, len(frames))
 			require.Equal(t, 1, dialer.DialCount())
@@ -562,7 +600,7 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 			}
 			if name != "released" && name != "first turn interrupted" {
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-				reasons := map[string]string{"tool result": "unverified_tool_batch", "idle tool": "unverified_tool_batch", "private reference": "private_or_referenced", "tool followup": "tool_followup_unverified", "missing output": "incomplete_tool_batch"}
+				reasons := map[string]string{"tool result": "unverified_tool_batch", "idle tool": "unverified_tool_batch", "private reference": "item_reference", "tool followup": "tool_followup_unverified", "missing output": "incomplete_tool_batch"}
 				if want, ok := reasons[name]; ok {
 					preview := openAIWSReconnectRoute{observed: next}
 					require.False(t, preview.admitFreshTurn(c, []byte(frame), "thread1"))
@@ -614,4 +652,79 @@ func TestWSReconnectRouteEvidence(t *testing.T) {
 	plain, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(`{"previous_response_id":"resp_1"}`))
 	require.NoError(t, err)
 	require.Nil(t, openAIWSReconnectFromContext(plain), "strict continuation must use its own binding")
+}
+
+// A legacy route can be used on its original binding after the reader exits.
+// A change to anything other than that owner's departure fences the create.
+func TestWSReconnectPinnedRelease(t *testing.T) {
+	group := int64(7)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/", nil)
+	c.Set("api_key", &APIKey{ID: 15, GroupID: &group})
+	c.Request.Header.Set("thread-id", "main")
+	cfg := newWSFailLoudTestConfig()
+	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
+	for _, name := range []string{"released", "bridge released", "strict writer", "empty revision", "ambiguous owner", "owner changed", "legacy changed", "new write", "wrong binding", "no revision", "cancel", "lost cache", "incomplete", "expired"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			frame := wsResumeFull
+			old := OpenAIWSSessionRoute{AccountID: 901, RouteID: 42, Revision: "legacy/one", Owner: "native/901:42/old"}
+			if name == "bridge released" {
+				old.Revision = "bridge/901:42/one"
+				old.Owner = "bridge/901:42/old"
+			}
+			if name == "wrong binding" {
+				old.Owner = "native/901:43/other"
+			}
+			if name == "strict writer" {
+				old.Owner = "strict/901:42/old"
+			}
+			if name == "empty revision" {
+				old.Revision = "legacy/"
+			}
+			if name == "ambiguous owner" {
+				old.Owner = "native/901:42/"
+			}
+			if name == "no revision" {
+				old.Revision = ""
+			}
+			next := old
+			next.Owner = ""
+			switch name {
+			case "owner changed":
+				next.Owner = "native/901:42/other"
+			case "legacy changed":
+				next.Revision = "legacy/two"
+			case "new write":
+				next.Revision = "unconfirmed/901:42/other"
+			case "cancel":
+				cancel()
+			case "expired":
+				next = OpenAIWSSessionRoute{}
+			case "incomplete":
+				frame = strings.Replace(frame, `{"role":"assistant","content":"done"},`, "", 1)
+			}
+			cache := &wsDrainingRouteCache{first: old, next: next, fail: name == "lost cache"}
+			cache.route = next
+			svc := &OpenAIGatewayService{cfg: cfg, cache: cache}
+			prepared, err := svc.WithOpenAIWSReconnectRoute(ctx, c, []byte(frame))
+			r := openAIWSReconnectFromContext(prepared)
+			if name != "released" && name != "bridge released" {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Nil(t, r)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, r)
+			require.True(t, r.matches(r.key, next, "901:42"))
+			require.False(t, r.matches(r.key, old, "901:42"))
+			require.False(t, r.matches(r.key, next, "902:43"))
+			require.False(t, r.canFallback(ctx, ErrAccountEgressNoRoute))
+			guard, err := svc.readNativeWSRoute(prepared, r.store, r.key, "901:42")
+			require.NoError(t, err)
+			require.NoError(t, guard.claim(prepared, "native"))
+			require.NoError(t, guard.beforeWrite(prepared, false, "new"))
+		})
+	}
 }
