@@ -901,6 +901,36 @@ func historyInputDigest(scope string, raw []byte, limit int, public bool) respon
 	return p
 }
 
+// Codex assigns a local msg_<UUIDv7> to a commentary item delivered
+// without an ID. Check only the last prefix item, after validating the
+// complete batch. Every other field must still match the stored digest.
+// Never drop a provider ID from the receipt or change the forwarded input.
+var codexCommentaryID = regexp.MustCompile(`^msg_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func (h *responsesHistory) matchToolPrefix(scope string, frame []byte, version string, count int) bool {
+	if count <= 0 {
+		return false
+	}
+	if h.match(scope, frame, version, count) {
+		return true
+	}
+	path := fmt.Sprintf("input.%d", count-1)
+	item := gjson.GetBytes(frame, path)
+	if item.Get("type").Str != "message" || item.Get("role").Str != "assistant" ||
+		item.Get("phase").Str != "commentary" || !codexCommentaryID.MatchString(item.Get("id").Str) ||
+		hasDuplicateJSONObjectKeys(item) || !openAIWSIndependentContent(item.Get("content")) {
+		return false
+	}
+	check, err := sjson.DeleteBytes(frame, path+".id")
+	if err != nil || !h.match(scope, check, version, count) {
+		return false
+	}
+	// A client-generated label is never evidence for migration.
+	h.pinnedOnly = true
+	logOpenAIWSModeInfo("ingress_ws_reconnect outcome=commentary_id_verified")
+	return true
+}
+
 // The client keeps the original transcript. Remove only the proven closed
 // prefix's account-local data, including on subsequent tool continuations.
 type responsesHistory struct {

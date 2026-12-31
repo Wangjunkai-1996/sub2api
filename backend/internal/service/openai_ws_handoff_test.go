@@ -283,6 +283,63 @@ func TestHTTPToolReceiptScope(t *testing.T) {
 	require.Nil(t, sel)
 }
 
+func TestResponsesCommentaryID(t *testing.T) {
+	const note = `{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"checking"}]}`
+	const id = "msg_019deaaa-1b42-7bee-bc2b-d4aba0c00293"
+	labeled := strings.Replace(note, "{", `{"id":"`+id+`",`, 1)
+	for _, providerID := range []bool{false, true} {
+		t.Run(map[bool]string{false: "client_label", true: "provider_label"}[providerID], func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.cache.route = OpenAIWSSessionRoute{}
+			f.exhaust()
+			delivered := note
+			if providerID {
+				delivered = strings.Replace(labeled, id, "msg_source", 1)
+			}
+			events := handoffToolEvents(false)
+			events[1] = strings.Replace(events[1], wsPinnedTool, delivered+","+wsPinnedTool, 1)
+			events = append([]string{`{"type":"response.output_item.done","item":` + delivered + `}`}, events...)
+			f.post(t, handoffPost, events)
+			before := f.cache.route
+			require.Contains(t, before.Revision, "/tools/")
+			body := handoffPrefix + handoffQuestion + "," + labeled + "," + wsPinnedTool + "," + handoffResult + `]}`
+			for _, bad := range []string{
+				strings.Replace(body, "checking", "other", 1),
+				strings.Replace(body, "edit", "changed", 1),
+				strings.Replace(body, id, "msg_unknown", 1),
+				strings.Replace(body, `"arguments":"{}"`, `"arguments":"[]"`, 1),
+				strings.Replace(body, `"id":`, `"id":"msg_other","id":`, 1),
+				strings.Replace(body, "step", "different", 1),
+			} {
+				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(bad))
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Equal(t, before, f.cache.route)
+				require.Empty(t, f.cache.owners)
+			}
+			ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			if providerID {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				return
+			}
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.False(t, r.canMove())
+			require.True(t, r.post.verifiedPinned)
+			require.True(t, RequiresOpenAIResponsesBinding(ctx))
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			done()
+			require.Equal(t, before, f.cache.route)
+			ws, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(body))
+			require.NoError(t, err)
+			require.False(t, openAIWSReconnectFromContext(ws).canMove())
+			f.post(t, body, []string{handoffFinal})
+			require.True(t, f.cache.route.pinnedHistory())
+			require.Empty(t, f.cache.owners)
+		})
+	}
+}
+
 func TestHTTPToolReceiptDelivery(t *testing.T) {
 	for _, name := range []string{"missing_done", "synthesized_output", "mismatch", "duplicate", "comment_mismatch"} {
 		t.Run(name, func(t *testing.T) {
