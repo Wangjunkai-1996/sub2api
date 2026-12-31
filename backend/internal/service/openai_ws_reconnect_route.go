@@ -34,6 +34,7 @@ type openAIWSReconnectRoute struct {
 	observed        OpenAIWSSessionRoute
 	pin             OpenAIWSSessionRoute
 	sessionOnly     bool
+	legacyReceipts  bool
 	portable        bool
 	post            *openAIHTTPExecution
 	history         responsesHistory
@@ -174,6 +175,7 @@ func (s *OpenAIGatewayService) BeginOpenAIHTTPResponses(ctx context.Context, c *
 	// or a different revision invalidates the entire admission.
 	g.current.Owner = ""
 	if err := g.claim(ctx, "responses"); err != nil {
+		logOpenAIWSModeInfo("responses_route outcome=claim_conflict")
 		return ctx, nil, err
 	}
 	ctx, finish, _ := s.trackOpenAIWSOwner(ctx, r.key, g.current.Owner, true, nil)
@@ -221,6 +223,15 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, err
 	}
 	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	// During the reader rollout the previous fleet cannot interpret a
+	// Responses receipt. Keep legacy producers on their old wire format.
+	// An owner or receipt from the next fleet always needs the new guard,
+	// including after a rollback to this reader.
+	route.legacyReceipts = s.cfg.Gateway.OpenAIWS.NativeRouteManaged &&
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/")
+	if post && route.legacyReceipts {
+		return ctx, nil
+	}
 	if post {
 		route.post = &openAIHTTPExecution{
 			openAIWSRouteGuard: openAIWSRouteGuard{store: store, key: key, keys: key.routeKeys(), current: current, ttl: s.openAIWSSessionStickyTTL()},
@@ -231,6 +242,7 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		}
 		if current != (OpenAIWSSessionRoute{}) && !current.confirmed() {
 			if current.Owner != "" || strings.HasSuffix(current.Revision, "/turn/"+openAIWSRouteTurnDigest(turn)) {
+				logOpenAIWSModeInfo("responses_route outcome=unresolved_write active=%t", current.Owner != "")
 				return ctx, ErrOpenAIWSReconnectRejected
 			}
 			// An interrupted or legacy write cannot authorize sending private
@@ -240,6 +252,7 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 			invalid := check.rejection(frame, "", "") != ""
 			if current.bindingID() != "" && (invalid || check.stripHistory || check.publicDecorated ||
 				(current.managedHistory() && !independentResponsesQuestion(frame))) {
+				logOpenAIWSModeInfo("responses_route outcome=unconfirmed_history")
 				return ctx, ErrOpenAIWSReconnectRejected
 			}
 			route.pin = OpenAIWSSessionRoute{}
@@ -319,10 +332,12 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 	verified := current.confirmed() && (post || openAIWSReconnectThreadMatches(c, frame, thread))
 	version, batch, _ := strings.Cut(current.Revision, "/tools/")
 	if batch != "" && (post || current.stateless()) && (!verified || !stateless || !verifiedResponsesClient(c, frame, turn)) {
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=batch_metadata_rejected post=%t receipt=%t", post, current.stateless())
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
 	if verified {
 		if err := route.checkHistory(frame, version, batch); err != nil {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=history_rejected post=%t receipt=%t tools=%t pinned=%t", post, current.stateless(), batch != "", current.pinnedHistory())
 			return ctx, err
 		}
 		route.bridgeCandidate = !post && route.portable && batch == "" && s.openAIWSHTTPBridgeEnabled() &&
@@ -418,7 +433,8 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 					return ErrOpenAIWSReconnectRejected
 				}
 			}
-		} else if prefix <= 0 || !r.history.match(r.key.sessionHash, frame, version, prefix) {
+		} else if !r.history.matchToolPrefix(r.key.sessionHash, frame, version, prefix) {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=prefix_rejected")
 			return ErrOpenAIWSReconnectRejected
 		}
 	}
