@@ -883,6 +883,23 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	}
 }
 
+func TestLoadNativeWSQuotaCheck(t *testing.T) {
+	for _, mode := range []string{"", "observe", "enforce", "typo"} {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_OPENAI_WS_NATIVE_QUOTA_CHECK", mode)
+		cfg, err := Load()
+		if mode == "typo" {
+			require.ErrorContains(t, err, "native_quota_check")
+			continue
+		}
+		require.NoError(t, err)
+		if mode == "" {
+			mode = "off"
+		}
+		require.Equal(t, mode, cfg.Gateway.OpenAIWS.NativeQuotaCheck)
+	}
+}
+
 func TestLoadOpenAIWSNativeReconnectOverrides(t *testing.T) {
 	for _, tc := range []struct {
 		name, fileValue, envValue string

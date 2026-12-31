@@ -170,29 +170,34 @@ func normalizeOpenAIWSReconnectItems(body []byte, afterStop bool) []byte {
 // already removed an encrypted item by the time the upstream payload is built.
 // The gateway cannot reconstruct omitted history or verify its semantics.
 func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
-	return openAIWSReconnectInput(raw, warmupID, expectedBatch, false)
+	return openAIWSReconnectInputRejection(raw, warmupID, expectedBatch, false) == ""
 }
 
-func openAIWSReconnectInput(raw []byte, warmupID, expectedBatch string, afterStop bool) bool {
+// An empty reason means the input passed. A complete tool batch alone
+// cannot attest to delivery on the previous connection.
+func openAIWSReconnectInputRejection(raw []byte, warmupID, expectedBatch string, afterStop bool) string {
 	root := parseRawJSONView(normalizeOpenAIWSReconnectItems(raw, afterStop))
 	if !root.IsObject() || !openAIWSIndependentFields(root, 0) {
-		return false
+		return "invalid_fields"
 	}
 	prev := root.Get("previous_response_id")
 	if prev.Exists() && prev.Type != gjson.Null && (warmupID == "" || prev.Type != gjson.String || prev.Str != warmupID) {
-		return false
+		return "incomplete_or_unsupported"
 	}
 	generate := root.Get("generate")
 	if generate.Exists() && generate.Type != gjson.True && generate.Type != gjson.False {
-		return false
+		return "incomplete_or_unsupported"
 	}
 	input := root.Get("input")
 	if generate.Type == gjson.False {
 		// A nonempty prewarm could be the missing prefix of a later delta.
-		return warmupID == "" && (!input.Exists() || (input.IsArray() && !input.Get("0").Exists()))
+		if warmupID == "" && (!input.Exists() || (input.IsArray() && !input.Get("0").Exists())) {
+			return ""
+		}
+		return "warmup"
 	}
 	if !input.IsArray() {
-		return false
+		return "incomplete_or_unsupported"
 	}
 	// A result may resume an unfinished user turn only if the complete
 	// last batch matches the calls delivered on the previous connection.
@@ -276,21 +281,27 @@ func openAIWSReconnectInput(raw []byte, warmupID, expectedBatch string, afterSto
 		return true
 	})
 	if pending != 0 {
-		return false
+		return "incomplete_tool_batch"
 	}
 	if !toolTail && !followup {
 		// A newer question cannot erase a pending, attested batch by
 		// omitting its calls and presenting an older completed answer.
-		return current && expectedBatch == ""
+		if current && expectedBatch == "" {
+			return ""
+		}
+		return "incomplete_or_unsupported"
 	}
 	turnID := openAIWSReconnectTurnID(raw)
+	if expectedBatch == "" && followup {
+		return "tool_followup_unverified"
+	}
 	if expectedBatch == "" || turnID == "" {
-		return false
+		return "unverified_tool_batch"
 	}
 	batch := make(openAIWSReconnectBatch, len(lastBatch))
 	for _, item := range lastBatch {
 		if !batch.add(item) {
-			return false
+			return "unverified_tool_batch"
 		}
 	}
 	digest := batch.digest(turnID)
@@ -300,9 +311,13 @@ func openAIWSReconnectInput(raw []byte, warmupID, expectedBatch string, afterSto
 		previous, stopped := strings.CutPrefix(expectedBatch, "stopped/")
 		oldTurn, oldCalls, ok := strings.Cut(previous, "/")
 		newTurn, newCalls, _ := strings.Cut(digest, "/")
-		return stopped && ok && oldTurn != "" && oldTurn != newTurn && oldCalls == newCalls
+		if !stopped || !ok || oldTurn == "" || oldTurn == newTurn || oldCalls != newCalls {
+			return "unverified_tool_batch"
+		}
+	} else if digest != expectedBatch {
+		return "unverified_tool_batch"
 	}
-	return digest == expectedBatch
+	return ""
 }
 
 // Check the original location and namespace of every inline definition.
