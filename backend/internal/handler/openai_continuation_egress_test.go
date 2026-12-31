@@ -45,10 +45,16 @@ func (u *continuationTestUpstream) Do(req *http.Request, _ string, accountID int
 
 func continuationTestGateway(t *testing.T, account service.Account, upstream *continuationTestUpstream, cache *redis.Client) (*OpenAIGatewayHandler, *gin.Engine) {
 	t.Helper()
+	return continuationGatewayWithRepo(t, &openAIWSUsageHandlerAccountRepoStub{account: account}, upstream, cache, false)
+}
+
+func continuationGatewayWithRepo(t *testing.T, repo service.AccountRepository, upstream service.HTTPUpstream, cache *redis.Client, reconnect bool) (*OpenAIGatewayHandler, *gin.Engine) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
 	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = reconnect
 	cfg.Gateway.OpenAIWS.OAuthEnabled = true
 	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
@@ -60,7 +66,6 @@ func continuationTestGateway(t *testing.T, account service.Account, upstream *co
 	concurrency := service.NewConcurrencyService(repository.NewConcurrencyCache(cache, 15, 120))
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
-	repo := &openAIWSUsageHandlerAccountRepoStub{account: account}
 	logs := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 4)}
 	gateway := service.NewOpenAIGatewayService(repo, logs, nil, nil, nil, nil, repository.NewGatewayCache(cache),
 		cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{},

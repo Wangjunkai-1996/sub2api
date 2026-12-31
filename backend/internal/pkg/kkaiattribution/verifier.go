@@ -91,6 +91,20 @@ func (v *Verifier) verify(ctx context.Context, headers http.Header, method strin
 	return claims, nil
 }
 
+const ResponsesRefusalHeader = "X-Kkai-Responses-Refusal"
+const ResponsesRefusalBody = `{"error":{"type":"continuation_error","code":"continuation_requires_original_binding","message":"Keep your tool results and resume the original session later. Do not rerun tools."}}`
+
+// ResponsesRefusal attests only the exact, pre-dispatch routing refusal for
+// the verified request. Never use this proof for a provider response.
+func (v *Verifier) ResponsesRefusal(nonce string) string {
+	if v == nil || !validNonce(nonce) {
+		return ""
+	}
+	mac := hmac.New(sha256.New, v.secret)
+	fmt.Fprintf(mac, "kkai.responses.refusal.v1\n%s\n400\n%s", nonce, ResponsesRefusalBody)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // WSNotSent binds a negative dispatch acknowledgement to one authenticated
 // socket and one response.create ordinal, including non-generating warmups.
 func (v *Verifier) WSNotSent(nonce string, turn int) string {

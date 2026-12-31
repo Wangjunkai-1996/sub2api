@@ -389,6 +389,9 @@ func openAICompositePoolAllowsAccount(ctx context.Context, account *Account) boo
 // 单平台请求保持原 NormalizeOpenAICompatiblePlatform 相等语义；
 // 池请求改为候选池成员校验（池 immutable，选号/重试不塌缩）。
 func openAISchedulingPlatformMatchesAccount(ctx context.Context, account *Account, platform string) bool {
+	if !isBoundResponsesCandidate(ctx, account) {
+		return false
+	}
 	if openAICompositePoolActive(ctx) {
 		return openAICompositePoolAllowsAccount(ctx, account)
 	}

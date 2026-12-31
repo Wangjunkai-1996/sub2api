@@ -35,7 +35,7 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(original *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	return withOpenAIUpstreamLease(original, account, func(request *http.Request) (*http.Response, error) {
+	return withOpenAIUpstreamLease(original, account, func(request *http.Request) (resp *http.Response, err error) {
 		defer func() {
 			// Inspect the final request, including any network trace context clone.
 			if request.GetBody == nil {
@@ -44,6 +44,18 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(original *http.Request, proxyURL
 		}()
 		if err := takeOpenAIModelDispatch(request.Context(), account.ID); err != nil {
 			return nil, err
+		}
+		if route := openAIHTTPRoute(request.Context()); route != nil {
+			if err := route.post.dispatch(request.Context()); err != nil {
+				return nil, err
+			}
+			var sent *openAIPreSendState
+			request, sent = trackOpenAIUpstreamSend(request)
+			defer func() {
+				if explicitHTTPRefusal(resp) || (resp == nil && sent.mayFailover(request.Context(), nil, err)) {
+					route.post.refused(request.Context())
+				}
+			}()
 		}
 		if s.pluginManager != nil {
 			response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
@@ -54,7 +66,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(original *http.Request, proxyURL
 		// Plugin dispatch reads the original payload. Compress only normal HTTP
 		// transport after the plugin has declined the request.
 		if err := applyCodexRequestCompression(request, account); err != nil {
-			return nil, err
+			return nil, MarkHTTPUpstreamRequestNotSent(err)
 		}
 		var networkTrace *openAINetworkTrace
 		if s.cfg != nil && s.cfg.Gateway.OpenAINetworkTraceEnabled {

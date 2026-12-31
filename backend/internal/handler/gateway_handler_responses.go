@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -166,6 +167,40 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	defer cleanupNonStreamDrain()
 	requestCtx = c.Request.Context() // 后续转发沿用 requestCtx，需带上续跑策略
 
+	groupPlatform := effectiveAPIKeyPlatform(c, apiKey)
+	// composite 账号池请求状态（B2：generic Responses 循环池化）。池激活判定与
+	// generic 调度器共用同一谓词（ctx 携带候选池且无 resolved 平台）；非池请求
+	// poolDenials 恒为空、attempt 策略与委派分支不生效，整条路径零变化。
+	isPoolRequest := service.GenericCompositePoolActive(requestCtx)
+	if isPoolRequest {
+		// 续链只能由 OpenAI 兼容族归属账号服务（路由层已把这类请求收窄后交 OpenAI
+		// handler）；到达这里说明候选池无法承接，明确拒绝而不是静默丢弃上下文。
+		if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+			h.responsesStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error",
+				"previous_response_id is not supported for this composite model; resend the full conversation without previous_response_id", streamStarted)
+			return
+		}
+	}
+	if h.rejectGatewayCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
+		return
+	}
+	if reqStream && h.openAIGatewayService != nil && compositeOrPoolDispatchActive(isPoolRequest, apiKey) {
+		if (groupPlatform == service.PlatformOpenAI || (isPoolRequest && slices.Contains(service.CompositeCandidatePlatformsFromContext(requestCtx), service.PlatformOpenAI))) &&
+			!service.IsExplicitImageGenerationIntentValidated("/v1/responses", reqModel, body) {
+			turnCtx, finish, routeErr := h.openAIGatewayService.BeginOpenAIHTTPResponses(requestCtx, c, body)
+			if routeErr != nil {
+				responsesRouteError(c, routeErr, streamStarted, h.responsesStreamingAwareError)
+				return
+			}
+			defer finish()
+			requestCtx = turnCtx
+			c.Request = c.Request.WithContext(turnCtx)
+		} else if routeErr := h.openAIGatewayService.CheckForeignResponsesRoute(requestCtx, c, body); routeErr != nil {
+			responsesRouteError(c, routeErr, streamStarted, h.responsesStreamingAwareError)
+			return
+		}
+	}
+	boundResponses := service.RequiresOpenAIResponsesBinding(requestCtx)
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.responses.user_slot_acquire_failed", zap.Error(err))
@@ -215,7 +250,6 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		APIKeyID:  apiKey.ID,
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
-	groupPlatform := effectiveAPIKeyPlatform(c, apiKey)
 	selectionSessionHash := sessionHash
 	if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
 		selectionSessionHash = "gemini:" + selectionSessionHash
@@ -227,22 +261,6 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	// 记录下游归属，供 Gemini Responses previous_response_id 租户隔离及池委派 OpenAI 续链复用。
 	service.SetOpenAIHTTPResponseOwner(c, subject.UserID, apiKey.ID)
 
-	// composite 账号池请求状态（B2：generic Responses 循环池化）。池激活判定与
-	// generic 调度器共用同一谓词（ctx 携带候选池且无 resolved 平台）；非池请求
-	// poolDenials 恒为空、attempt 策略与委派分支不生效，整条路径零变化。
-	isPoolRequest := service.GenericCompositePoolActive(requestCtx)
-	if isPoolRequest {
-		// 续链只能由 OpenAI 兼容族归属账号服务（路由层已把这类请求收窄后交 OpenAI
-		// handler）；到达这里说明候选池无法承接，明确拒绝而不是静默丢弃上下文。
-		if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
-			h.responsesStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error",
-				"previous_response_id is not supported for this composite model; resend the full conversation without previous_response_id", streamStarted)
-			return
-		}
-	}
-	if h.rejectGatewayCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
-		return
-	}
 	poolDenials := newCompositePoolPlatformDenials()
 
 	// 3. Account selection + failover loop
@@ -268,15 +286,37 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				selectCtx = maskedCtx
 			}
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0))
+		var selection *service.AccountSelectionResult
+		if boundResponses {
+			selection, err = h.gatewayService.SelectBoundResponsesForPool(selectCtx, h.openAIGatewayService, schedAPIKey.GroupID, schedReqModel, fs.FailedAccountIDs)
+		} else {
+			selection, err = h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0))
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if boundResponses {
+				if service.WriteResponsesBindingRefusal(requestCtx, c, err, streamStarted) {
+					return
+				}
+				if errors.Is(err, service.ErrOpenAIWSReconnectRejected) {
+					responsesRouteError(c, err, streamStarted, h.responsesStreamingAwareError)
+					return
+				}
+			}
 			if len(fs.FailedAccountIDs) == 0 {
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, effectiveAPIKeyPlatform(c, apiKey))
 				cls = classifySelectionFailureError(err, cls)
+				// Keep the same structured admission error as the dedicated
+				// endpoint. A bare rate_limit_error code drops Retry-After at
+				// the next gateway and the client abandons a recoverable turn.
+				if boundResponses && h.openAIHandler != nil && cls.Status == http.StatusTooManyRequests &&
+					!streamStarted && !c.Writer.Written() && !securityAuditStreamCommitted(c) {
+					h.openAIHandler.handleSelectionFailure(c, cls, false)
+					return
+				}
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
@@ -326,6 +366,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		var switchedGroup bool
 		schedAPIKey, requestCtx, schedChannelMapping, schedReqModel, isPoolRequest, poolDenials, switchedGroup = h.syncSelectionEffectiveGroup(
 			c, apiKey, schedAPIKey, requestCtx, schedChannelMapping, reqModel, schedReqModel, isPoolRequest, poolDenials, selection)
+		if boundResponses && (switchedGroup || !service.RequiresOpenAIResponsesBinding(requestCtx)) {
+			releaseCompositePoolSelection(selection)
+			responsesRouteError(c, service.ErrOpenAIWSReconnectRejected, streamStarted, h.responsesStreamingAwareError)
+			return
+		}
 		if switchedGroup && compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) {
 			// 跨组降级进入 composite 组（单目标或账号池）前从未做过 previous_response_id 租户校验，
 			// 绝不允许把未校验的 previous_response_id 委派到共享 OpenAI 账号。
@@ -388,9 +433,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		// 配额预检与渠道映射/限制（准入 CheckBillingEligibility 时池没有 resolved
 		// 平台、这两个维度被跳过；不得只后扣不预检）。检查为纯读，不写 RPM/计数，
 		// 放在槽位获取前：deny 不占并发槽。generic Responses 循环无
-		// previous_response_id，无 pinned 分支；deny 记入 poolDenials 后按 masked
-		// 候选池整平台重选，候选全部被业务限制时按原语义终止，不误报 model
-		// unsupported。
+		// previous_response_id。已确认的 OpenAI 工具续接不能通过重选切到其他平台。
 		attemptPolicy := compositePoolAttemptPolicy{AttemptCtx: requestCtx, Mapping: schedChannelMapping}
 		isPoolAttempt := false
 		if isPoolRequest && compositePoolAttemptPolicyApplies(c, schedAPIKey) {
@@ -400,14 +443,16 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			if attemptPolicy.Failure.denied() {
 				releaseCompositePoolSelection(selection)
 				// 选号链可能已为该账号注册会话槽：排除前释放（镜像 Messages 池分支）。
-				h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+				if !boundResponses {
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+				}
 				if attemptPolicy.Failure.deniesPlatform() {
 					poolDenials.deny(account.Platform)
 				}
 				lastPolicyFailure = attemptPolicy.Failure
 				fs.FailedAccountIDs[account.ID] = struct{}{}
 				// 候选全部被业务限制：按 deny 原因明确终止（后续重选不再尝试）。
-				if _, ok := compositePoolSelectionRetryContext(requestCtx, poolDenials); !ok {
+				if _, ok := compositePoolSelectionRetryContext(requestCtx, poolDenials); !ok || (boundResponses && attemptPolicy.Failure.deniesPlatform()) {
 					streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
 						if streamStarted {
 							h.handleStreamingAwareError(cc, status, code, message, true)
@@ -461,9 +506,22 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 			continue
 		}
-		account = latest
-		selection.Account = latest
-		if selection.ProfitGateActive() {
+		if boundResponses {
+			// The scheduler owns both the slot and the egress lease, including
+			// the bounded wait. Refresh against that same admission after policy.
+			if err := h.openAIGatewayService.RecheckBoundResponsesForPool(admissionCtx, schedAPIKey.GroupID, schedReqModel, selection, latest); err != nil {
+				releaseCompositePoolSelection(selection)
+				if !service.WriteResponsesBindingRefusal(requestCtx, c, err, streamStarted) {
+					responsesRouteError(c, err, streamStarted, h.responsesStreamingAwareError)
+				}
+				return
+			}
+			accountReleaseFunc = selection.ReleaseFunc
+		} else {
+			selection.Account = latest
+		}
+		account = selection.Account
+		if selection.ProfitGateActive() && !boundResponses {
 			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID)
 			if err != nil {
 				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -493,7 +551,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
 				}
-				h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+				if !boundResponses {
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+				}
 				streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
 					if streamStarted {
 						h.handleStreamingAwareError(cc, status, code, message, true)
@@ -521,6 +581,15 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			attemptCtx = compositePoolAttemptContext(attemptCtx, account)
 		}
 		attemptCtx = compositePoolReasoningEffortContext(attemptCtx, c, schedAPIKey, account, body, false)
+		delegateOpenAI := compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) && compositePoolAccountDelegatesResponsesToOpenAI(account)
+		if boundResponses && (!delegateOpenAI || !account.IsOpenAIOAuth() || !service.RequiresOpenAIResponsesBinding(attemptCtx)) {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			responsesRouteError(c, service.ErrOpenAIWSReconnectRejected, streamStarted, h.responsesStreamingAwareError)
+			return
+		}
+		service.MarkResponsesForwardStarted(requestCtx)
 		if account.Platform == service.PlatformGemini {
 			if h.geminiCompatService == nil {
 				h.responsesStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured", streamStarted)
@@ -540,7 +609,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
 			result, err = h.antigravityGatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
-		} else if compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) && compositePoolAccountDelegatesResponsesToOpenAI(account) {
+		} else if delegateOpenAI {
 			// 纯 OpenAI 族 / 原生 Responses 账号在池激活时委派 OpenAI 网关 Responses
 			// 链：入站同族优先（零或近零转换），响应写回与 failover 错误信封都由该
 			// 链完成，错误信封已是 OpenAI Responses 风格，不再二次包装。
@@ -558,6 +627,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
+		}
+		if errors.Is(err, service.ErrOpenAIWSReconnectRejected) {
+			responsesRouteError(c, err, streamStarted, h.responsesStreamingAwareError)
+			return
 		}
 		if delegated {
 			h.recordDelegatedCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && delegatedResult == nil, err, body, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))

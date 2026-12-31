@@ -663,7 +663,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return nil, fmt.Errorf("normalize websocket http bridge rejected field retry: %w", retryErr)
 		}
 		reconnect := openAIWSReconnectFromContext(ctx)
-		if changed && (reconnect == nil || !reconnect.alternate.Load()) && rejectedFieldRetryState.Allow(retryBody) {
+		if changed && (reconnect == nil || reconnect.alternate.Load() == 0) && rejectedFieldRetryState.Allow(retryBody) {
 			logOpenAIWSModeInfo(
 				"ingress_ws_http_bridge_rejected_field_retry account_id=%d turn=%d reason=%s",
 				account.ID,

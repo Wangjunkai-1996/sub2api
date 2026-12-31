@@ -702,16 +702,22 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return !preview.inlineHistory || parseRawJSONView(p.rawForHash).Get("input").Raw == parseRawJSONView(p.payloadRaw).Get("input").Raw
 		}
 		_, reconnectBatch, _ = strings.Cut(routeGuard.current.Revision, "/tools/")
-		if reconnect != nil && reconnect.lateBatch {
-			return openAIWSPinnedToolFrame(p.rawForHash, reconnectBatch) &&
-				parseRawJSONView(p.rawForHash).Get("input").Raw == parseRawJSONView(p.payloadRaw).Get("input").Raw
+		if reconnect != nil && reconnect.pinnedBatch != "" {
+			reconnectBatch = reconnect.pinnedBatch
+			if !reconnect.checked(p.rawForHash) || parseRawJSONView(p.rawForHash).Get("input").Raw != parseRawJSONView(p.payloadRaw).Get("input").Raw {
+				return false
+			}
+		} else if warmupID != "" || !reconnect.checked(p.rawForHash) {
+			if (reconnect != nil && reconnect.portable && warmupID == "") || !openAIWSIndependentFrame(p.rawForHash, warmupID, reconnectBatch) {
+				return false
+			}
 		}
-		if !openAIWSIndependentFrame(p.rawForHash, warmupID, reconnectBatch) {
-			return false
+		// Keep the client frame for hooks. Apply the same verified cut as POST.
+		if reconnect != nil && (reconnect.pinnedBatch != "" || reconnect.history.boundary(true) > 0 || reconnect.history.publicClean > 0 || reconnect.history.publicThrough > 0) {
+			p.payloadRaw = reconnect.history.body(p.payloadRaw, routeGuard.migrating)
+		} else {
+			p.payloadRaw = stripOpenAIWSReconnectItemIDs(p.payloadRaw)
 		}
-		// Preserve the original frame for hooks and hashing. Only the new
-		// account's upstream payload and replay history lose item IDs.
-		p.payloadRaw = stripOpenAIWSReconnectItemIDs(p.payloadRaw)
 		p.payloadBytes = len(p.payloadRaw)
 		return p.payloadRaw != nil
 	}
@@ -775,7 +781,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if readErr != nil {
 			return routeUnavailable(false)
 		}
-		if reconnect != nil && !reconnect.matches(key, guard.current, target) {
+		if reconnect != nil && (!reconnect.matches(key, guard.current, target) || (guard.migrating && reconnect.alternate.Load() != account.ID)) {
 			return routeUnavailable(false)
 		}
 		// A legacy binding without a completion revision is not evidence
@@ -785,7 +791,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if useHTTPBridge && guard.migrating {
 			// A client WS can stay open over an explicitly enabled bridge.
 			// Keep the same route CAS and never inherit A's handshake state.
-			if !pinned || !reconnect.alternate.Load() || !reconnect.bridgeCandidate ||
+			if !pinned || !reconnect.bridgeCandidate ||
 				ingressMode != OpenAIWSIngressModeHTTPBridge || !storeDisabled ||
 				!accountSupportsEgressPoolRuntime(account) || account.EgressMode != EgressModePool ||
 				!openAIWSReconnectThreadMatches(c, firstPayload.rawForHash, threadID) ||
@@ -824,20 +830,26 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			mode = "native"
 			routeGuard = guard
 		}
-		if reconnect.needsCleanSocket() {
-			if routeGuard == nil || mode != "native" || guard.current.Owner != "" || guard.migrating ||
-				(hooks != nil && hooks.RetryAttempt) || !prepareReconnect(&firstPayload) {
-				return routeUnavailable(false)
-			}
-		}
-		if guard.migrating {
-			if routeGuard == nil || guard.current.Owner != "" || !guard.current.confirmed() || guard.current.AccountID == account.ID ||
-				firstPayload.previousResponseID != "" || (hooks != nil && hooks.RetryAttempt) {
-				return routeUnavailable(uncontested)
+		if reconnect.needsCleanSocket() || guard.migrating {
+			if routeGuard == nil || guard.current.Owner != "" || firstPayload.previousResponseID != "" ||
+				(hooks != nil && hooks.RetryAttempt) || (reconnect.needsCleanSocket() && mode != "native" && mode != "bridge") ||
+				(guard.migrating && (!guard.current.confirmed() || guard.current.AccountID == account.ID)) {
+				return routeUnavailable(uncontested && !reconnect.needsCleanSocket())
 			}
 			if !prepareReconnect(&firstPayload) {
+				if reconnect.needsCleanSocket() {
+					return routeUnavailable(false)
+				}
 				return rejectReconnect(firstPayload.rawForHash)
 			}
+		}
+		// A same-binding reconnect may not need a new socket. The client
+		// can still be resending the pre-migration copy of its transcript.
+		if !guard.migrating && !reconnect.needsCleanSocket() {
+			if !guard.cleanReplay(&firstPayload.payloadRaw, firstPayload.rawForHash) {
+				return routeUnavailable(false)
+			}
+			firstPayload.payloadBytes = len(firstPayload.payloadRaw)
 		}
 		replacing := guard.current.Owner != ""
 		if account.Type == AccountTypeOAuth {
@@ -870,7 +882,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			// After A -> B a client can still send A's handshake header on
 			// a reconnect to B. Only reuse state from the confirmed revision.
-			if reconnect.needsCleanSocket() {
+			if guard.migrating || reconnect.needsCleanSocket() {
 				c.Request.Header.Del(openAIWSTurnStateHeader)
 			}
 			turnState = saved
@@ -2923,6 +2935,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				routeGuard, sessionOnly = nextGuard, false
 				executionScope, sessionHash, threadID = scope, scope, nextThread
 			}
+			if !routeGuard.migrating && !routeGuard.cleanReplay(&nextPayload.payloadRaw, nextPayload.rawForHash) {
+				return routeUnavailable(false)
+			}
+			nextPayload.payloadBytes = len(nextPayload.payloadRaw)
 			if routeGuard.migrating && (warmupID == "" || !s.isOpenAIWSStoreDisabledInRequestRaw(nextPayload.payloadRaw, account) ||
 				!openAIWSReconnectThreadMatches(c, nextPayload.rawForHash, threadID) || !prepareReconnect(&nextPayload)) {
 				return rejectReconnect(nextPayload.rawForHash)

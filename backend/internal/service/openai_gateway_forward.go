@@ -20,9 +20,21 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (forwarded *OpenAIForwardResult, forwardErr error) {
+	MarkResponsesForwardStarted(ctx)
 	if openaivideo.File(ctx) != nil {
 		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
+	}
+	if route := openAIHTTPRoute(ctx); route != nil {
+		body = route.attemptBody(account, body)
+		if body == nil {
+			return nil, ErrOpenAIWSReconnectRejected
+		}
+		defer func() {
+			if forwardErr != nil {
+				route.post.failure(ctx, c, forwardErr)
+			}
+		}()
 	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -77,6 +89,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	// 仅允许 WS 入站请求走 WS 上游，避免出现 HTTP -> WS 协议混用。
 	wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
+	if r := openAIHTTPRoute(ctx); r != nil && (r.history.pinnedOnly || r.history.publicThrough > 0 || r.history.publicClean > 0) &&
+		(wsDecision.Transport != OpenAIUpstreamTransportHTTPSSE || shouldForwardOpenAIResponsesViaRawChatCompletions(account) || gjson.GetBytes(body, "stream").Type != gjson.True) {
+		return nil, ErrOpenAIWSReconnectRejected
+	}
 	// 执行作用域必须取自客户端原始身份：后面的账号 namespace 改写与指纹收敛会改掉
 	// 请求体里的 client_metadata / prompt_cache_key，用改写后的值取键会让不同会话
 	// 落到同一个键，也会与 WS 接入路径按原始报文算出的键对不上。
@@ -889,7 +905,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		lineageSessionHash = s.GenerateSessionHash(c, canonicalImageIntentBody)
 		return lineageSessionHash
 	}
-	if stateStore := s.getOpenAIWSStateStore(); stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
+	if stateStore := s.getOpenAIWSStateStore(); !requiresPrivateResponsesHistory(ctx) && stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
 		if invalidDigests := s.invalidEncryptedContentDigestsForAccount(lineageGroupID, resolveLineageSessionHash(), apiKeyID, account.ID); len(invalidDigests) > 0 {
 			strippedBody, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
 				body, invalidDigests, "invalid_encrypted_lineage_strip", account.ID, 0,
@@ -1306,7 +1322,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
-		if IsOpenAIModelDispatchStop(err) {
+		if IsOpenAIModelDispatchStop(err) || errors.Is(err, ErrOpenAIWSReconnectRejected) {
 			if headerGuard != nil {
 				headerGuard.close()
 			}
@@ -1421,7 +1437,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				if len(invalidDigests) > 0 {
 					s.markOpenAIWSInvalidEncryptedContentLineageForAccount(lineageGroupID, resolveLineageSessionHash(), apiKeyID, account.ID, invalidDigests, targeted)
 				}
-				if !httpInvalidEncryptedFullRetried {
+				if !requiresPrivateResponsesHistory(ctx) && !httpInvalidEncryptedFullRetried {
 					decoded, decodeErr := ensureReqBody()
 					if decodeErr != nil {
 						return nil, decodeErr

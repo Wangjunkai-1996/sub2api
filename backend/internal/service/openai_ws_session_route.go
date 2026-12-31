@@ -7,10 +7,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
 
 // A missing owner is not evidence that a previous business request completed.
-// Only a native success revision allows a future move to another account.
+// Only a confirmed Responses turn can authorize a move to another account.
 const OpenAIWSRouteOwnerTTL = 20 * time.Second
 
 var ErrOpenAIWSReconnectRejected = errors.New("websocket reconnect not admitted")
@@ -31,8 +32,55 @@ func (r OpenAIWSSessionRoute) bindingID() string {
 	return StableAccountEgressBindingID(r.AccountID, r.RouteID)
 }
 
+func (r OpenAIWSSessionRoute) stateless() bool {
+	return strings.HasPrefix(r.Revision, "responses/"+r.bindingID()+"/")
+}
+
 func (r OpenAIWSSessionRoute) confirmed() bool {
-	return r.bindingID() != "" && strings.HasPrefix(r.Revision, "native/"+r.bindingID()+"/")
+	binding := r.bindingID()
+	return binding != "" && (strings.HasPrefix(r.Revision, "native/"+binding+"/") ||
+		r.stateless())
+}
+
+// Keep a binding restriction across HTTP, native writes, late commits
+// and duplicate stops. A nonce remains unique even when its policy changes.
+func (r OpenAIWSSessionRoute) pinnedHistory() bool {
+	return strings.Contains(r.Revision, "/v2:true:") || strings.Contains(r.Revision, "/pinned-")
+}
+
+func (r OpenAIWSSessionRoute) managedHistory() bool {
+	return r.pinnedHistory() || strings.Contains(r.Revision, "/v2:") || strings.Contains(r.Revision, "~v2:")
+}
+
+// A client can replay the original transcript long after changing from
+// HTTP to WS. Carry one immutable prefix proof, never a chain of receipts.
+// It only authorizes the original cleanup. It cannot authorize migration.
+func (r OpenAIWSSessionRoute) cleanupReceipt() string {
+	version, _, _ := strings.Cut(r.Revision, "/tools/")
+	if _, receipt, ok := strings.Cut(version, "~"); ok {
+		receipt, _, _ = strings.Cut(receipt, "/")
+		return receipt
+	}
+	if !r.stateless() {
+		return ""
+	}
+	payload := version[strings.LastIndexByte(version, '/')+1:]
+	parts := strings.SplitN(payload, ":", 6)
+	if len(parts) == 6 && parts[0] == "v2" && (parts[2] != "0" || parts[4] != "0") {
+		return payload
+	}
+	return ""
+}
+
+func (r OpenAIWSSessionRoute) nonce(pinned bool) string {
+	id := uuid.NewString()
+	if pinned || r.pinnedHistory() {
+		id = "pinned-" + id
+	}
+	if receipt := r.cleanupReceipt(); receipt != "" {
+		id += "~" + receipt
+	}
+	return id
 }
 
 type OpenAIWSSessionRouteCache interface {
@@ -58,6 +106,11 @@ func (s *defaultOpenAIWSStateStore) updateSharedSessionRoute(ctx context.Context
 	cur, err := s.routes.ReadOpenAIWSSessionRoute(cacheCtx, group, keys)
 	if err != nil || (owner > 0 && cur.AccountID != owner) {
 		return err
+	}
+	// Legacy affinity changes cannot invalidate a managed receipt, even
+	// when the numeric target happens to match.
+	if cur.managedHistory() {
+		return ErrOpenAIWSReconnectRejected
 	}
 	var next OpenAIWSSessionRoute
 	if target != "" {
@@ -108,9 +161,16 @@ func (g *openAIWSRouteGuard) swap(ctx context.Context, next OpenAIWSSessionRoute
 // The live target matters even before the first success. If B is moving
 // away from A, neither an A reconnect nor a competing B may evict it.
 func (g *openAIWSRouteGuard) claim(ctx context.Context, mode string) error {
-	prefix := mode + "/" + g.target + "/"
+	prefix := mode + "/"
+	if g.target != "" {
+		prefix += g.target + "/"
+	}
 	next := g.current
-	if next.Owner != "" && (g.migrating || !strings.HasPrefix(next.Owner, prefix)) {
+	if next.Owner != "" && (g.target == "" || g.migrating || !strings.HasPrefix(next.Owner, prefix)) {
+		return ErrOpenAIWSReconnectRejected
+	}
+	if next.managedHistory() && (mode != "responses" && (mode != "native" || g.compat) ||
+		next.pinnedHistory() && g.migrating) {
 		return ErrOpenAIWSReconnectRejected
 	}
 	if mode == "strict" && next.confirmed() {
@@ -130,7 +190,8 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 		if next.AccountID == 0 {
 			next.RouteID = 0
 		}
-		next.Revision = "unconfirmed/" + g.target + "/" + uuid.NewString()
+		r := openAIWSReconnectFromContext(ctx)
+		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly)
 		if turnID != "" && !g.compat {
 			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
 		}
@@ -167,7 +228,7 @@ func (g *openAIWSRouteGuard) retainPrevious(ctx context.Context, stoppedBatch st
 		return ErrOpenAIWSReconnectRejected
 	}
 	next := g.current
-	next.Revision = "native/" + next.bindingID() + "/" + uuid.NewString()
+	next.Revision = "native/" + next.bindingID() + "/" + next.nonce(false)
 	if stoppedBatch != "" {
 		next.Revision += "/tools/stopped/" + stoppedBatch
 	}
@@ -192,22 +253,32 @@ func (g *openAIWSRouteGuard) completeBridge(ctx context.Context) error {
 func (r OpenAIWSSessionRoute) nativeWriteNonce(turnDigest string) string {
 	parts := strings.Split(r.Revision, "/")
 	if len(parts) != 5 || parts[0] != "unconfirmed" || r.bindingID() == "" || parts[1] != r.bindingID() ||
-		parts[3] != "turn" || parts[4] != turnDigest || len(parts[2]) != 36 || uuid.Validate(parts[2]) != nil ||
+		parts[3] != "turn" || parts[4] != turnDigest ||
 		!strings.HasPrefix(r.Owner, "native/"+r.bindingID()+"/") {
+		return ""
+	}
+	// A late-join proof only verifies the current tool batch. A separate
+	// protected prefix requires ordinary admission after the writer exits.
+	nonce := strings.TrimPrefix(parts[2], "pinned-")
+	if len(nonce) != 36 || uuid.Validate(nonce) != nil {
 		return ""
 	}
 	return parts[2]
 }
 
-func (g *openAIWSRouteGuard) complete(ctx context.Context, conn, state, toolBatch string) error {
+// Both transports publish through the same owner-checked commit. A
+// stateless response has a verified input digest and no reusable socket.
+func (g *openAIWSRouteGuard) commit(ctx context.Context, toolBatch, inputDigest string) error {
 	next := g.current
 	next.AccountID, next.RouteID, _ = parseStableAccountEgressBindingID(g.target)
 	// A legacy writer may have reused the same numeric route during rollout.
 	// Keep local hints, but never certify that history for another account.
 	if g.compat {
 		next.Revision = "compat/" + g.target + "/" + uuid.NewString()
+	} else if inputDigest != "" {
+		next.Revision = "responses/" + g.target + "/" + uuid.NewString() + "/" + inputDigest
 	} else {
-		next.Revision = "native/" + g.target + "/" + uuid.NewString()
+		next.Revision = "native/" + g.target + "/" + next.nonce(false)
 	}
 	if !g.compat && toolBatch != "" {
 		digest, _, _ := strings.Cut(toolBatch, "/")
@@ -220,6 +291,14 @@ func (g *openAIWSRouteGuard) complete(ctx context.Context, conn, state, toolBatc
 		return err
 	}
 	g.migrating = false
+	return nil
+}
+
+func (g *openAIWSRouteGuard) complete(ctx context.Context, conn, state, toolBatch string) error {
+	if err := g.commit(ctx, toolBatch, ""); err != nil {
+		return err
+	}
+	next := g.current
 	s := g.store
 	s.maybeCleanup()
 	key := openAIWSSessionTurnStateKey(g.key.groupID, g.key.sessionHash)
@@ -249,8 +328,7 @@ func (s *OpenAIGatewayService) nativeReconnectStore(account *Account, group, api
 }
 
 func (s *OpenAIGatewayService) readNativeWSRoute(ctx context.Context, store *defaultOpenAIWSStateStore, key openAIWSSessionPreemptKey, target string) (*openAIWSRouteGuard, error) {
-	keys := openAIWSRouteKeys(key.sessionHash)
-	keys.OwnerWindow = openAIWSSessionPreemptCacheHash(key.apiKeyID, key.sessionHash)
+	keys := key.routeKeys()
 	cacheCtx, cancel := withOpenAIWSStateStoreRedisTimeout(ctx)
 	defer cancel()
 	cur, err := store.routes.ReadOpenAIWSSessionRoute(cacheCtx, key.groupID, keys)
@@ -269,4 +347,23 @@ func (s *OpenAIGatewayService) readNativeWSRoute(ctx context.Context, store *def
 		store: store, key: key, keys: keys, target: target, current: cur, ttl: s.openAIWSSessionStickyTTL(),
 		migrating: migrating, compat: compat,
 	}, nil
+}
+
+// Only a full transcript replays the old prefix. A parent delta has
+// no such prefix and is handled by the existing socket affinity checks.
+func (g *openAIWSRouteGuard) cleanReplay(payload *[]byte, raw []byte) bool {
+	receipt := g.current.cleanupReceipt()
+	if receipt == "" || gjson.GetBytes(raw, "generate").Type == gjson.False || independentResponsesQuestion(raw) {
+		return true
+	}
+	var h responsesHistory
+	if !h.match(g.key.sessionHash, raw, receipt, -1) {
+		return gjson.GetBytes(raw, "previous_response_id").Str != "" &&
+			!gjson.GetBytes(raw, `input.#(type=="reasoning")`).Exists()
+	}
+	if parseRawJSONView(raw).Get("input").Raw != parseRawJSONView(*payload).Get("input").Raw {
+		return false
+	}
+	*payload = h.body(*payload, false)
+	return *payload != nil
 }

@@ -423,7 +423,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				startTime, reqModel, "", s.openAITextFirstOutputTimeout(), "response_headers", nil)
 		}
 		if err != nil {
-			if IsOpenAIModelDispatchStop(err) {
+			if IsOpenAIModelDispatchStop(err) || errors.Is(err, ErrOpenAIWSReconnectRejected) {
 				return nil, err
 			}
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
@@ -2671,7 +2671,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	originalModel string,
 	mappedModel string,
 	textGuards ...*openAITextFirstOutputGuard,
-) (*openaiStreamingResultPassthrough, error) {
+) (out *openaiStreamingResultPassthrough, streamErr error) {
 	var textGuard *openAITextFirstOutputGuard
 	if len(textGuards) > 0 {
 		textGuard = textGuards[0]
@@ -2707,8 +2707,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		c.Header("X-Accel-Buffering", "no")
 	}
 
-	w := c.Writer
-	flusher, ok := w.(http.Flusher)
+	delivery := newResponsesStreamDelivery(ctx)
+	w, toolGuard := responsesOutput(ctx, c.Writer, resp.Body, &delivery)
+	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
@@ -2730,6 +2731,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
 	}
 	clientDisconnected := false
+	if toolGuard != nil {
+		defer func() {
+			if err := toolGuard.finish(c, responseID, originalModel, *usage, clientDisconnected); err != nil {
+				streamErr = err
+			}
+		}()
+	}
 	sawDone := false
 	sawTerminalEvent := false
 	sawFailedEvent := false
@@ -3118,6 +3126,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if !clientOutputStarted && !forceFlushFailedEvent {
 				lineStartsClientOutput = openAIHTTPStreamDataStartsClientOutput(trimmedData, eventType, pendingSSEEventType)
 			}
+			lineStartsClientOutput = lineStartsClientOutput || toolGuard.startsTool(eventType, dataBytes)
 			if lineStartsClientOutput && !suppressCurrentEvent {
 				replayBoundary.observe(trimmedData, eventType)
 			}
@@ -3136,6 +3145,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if firstTokenMs == nil && openAIStreamDataStartsTTFT(trimmedData, eventType, forceFlushFailedEvent, ttftMode) {
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
+			}
+			if !clientDisconnected && !failureDelivered && !suppressCurrentEvent {
+				toolGuard.observeTerminal(eventType, dataBytes)
+				delivery.observe(eventType, dataBytes)
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 		}
@@ -3280,7 +3293,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		s.clearOpenAIProxyStreamDisconnect(account)
 	}
 	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
-
+	if toolGuard.ready() && !clientDisconnected && !failureDelivered && documentScanner.Text() == "" {
+		delivery.commit(ctx)
+	}
 	return resultWithUsage(), nil
 }
 

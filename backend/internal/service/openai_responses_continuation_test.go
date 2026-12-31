@@ -1,0 +1,362 @@
+//go:build unit
+
+package service
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+const priorSummary = `{"type":"reasoning","summary":[{"type":"summary_text","text":"read"}]}`
+const priorDecorated = `{"type":"reasoning","id":"rs_opaque","content":null,"encrypted_content":null,"summary":[{"type":"summary_text","text":"read"}]}`
+
+func startResponsesContinuation(t *testing.T, prior string) (*handoffFixture, string) {
+	t.Helper()
+	f := newHandoffFixture(t)
+	batch := make(openAIWSReconnectBatch)
+	require.True(t, batch.add(gjson.Parse(wsPinnedTool)))
+	f.cache.route.Revision += "/tools/" + batch.digest("step")
+	body := handoffPrefix + strings.Replace(handoffPrior, priorSummary, prior, 1) + handoffQuestion + "," + wsPinnedTool + "," + handoffResult + `]}`
+	return f, body
+}
+
+// Record a real second batch, including the actual input written to A.
+func continueOnOriginal(t *testing.T, f *handoffFixture, body string) string {
+	t.Helper()
+	next := strings.ReplaceAll(wsPinnedTool, "old", "next")
+	frames := handoffToolEvents(false)
+	stream := "data: " + strings.ReplaceAll(strings.Join(frames, "\n\ndata: "), wsPinnedTool, next) + "\n\n"
+	peer := &httpUpstreamSequenceRecorder{responses: []*http.Response{{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}}}
+	f.svc.httpUpstream = peer
+	ctx, c, acct, finish := f.selectHTTP(t, body)
+	defer finish()
+	require.EqualValues(t, 901, acct.ID)
+	// The routing layer must never rewrite the original binding's input.
+	require.Equal(t, body, string(openAIHTTPRoute(ctx).attemptBody(acct, []byte(body))))
+	_, err := f.svc.Forward(ctx, c, acct, []byte(body))
+	require.NoError(t, err)
+	require.Equal(t, 1, peer.callCount)
+	require.Contains(t, f.cache.route.Revision, "/tools/")
+	// Existing store=false OAuth normalization can discard item IDs.
+	// Verify the actual wire history and private payload independently.
+	wire := gjson.GetBytes(peer.bodies[0], "input.1")
+	require.Equal(t, gjson.Get(body, "input.1.summary.0.text").Str, wire.Get("summary.0.text").Str)
+	require.Equal(t, gjson.Get(body, "input.1.encrypted_content").Raw, wire.Get("encrypted_content").Raw)
+	return strings.TrimSuffix(body, "]}") + "," + next + "," + strings.ReplaceAll(handoffResult, "old", "next") + "]}"
+}
+
+func TestResponsesRollingReader(t *testing.T) {
+	f, body := startResponsesContinuation(t, wsPinnedReason)
+	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+	before := f.cache.route
+	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+	require.NoError(t, err)
+	require.Nil(t, openAIHTTPRoute(ctx))
+	done()
+	require.Equal(t, before, f.cache.route)
+
+	// Emulate the next producer, then return to the managed reader.
+	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
+	next := continueOnOriginal(t, f, body)
+	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+	require.True(t, f.cache.route.stateless())
+	require.True(t, f.cache.route.pinnedHistory())
+	ctx, done, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
+	require.NoError(t, err)
+	defer done()
+	require.NotNil(t, openAIHTTPRoute(ctx))
+	require.False(t, openAIHTTPRoute(ctx).canMove())
+	require.True(t, openAIHTTPRoute(ctx).history.pinnedOnly)
+	_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
+	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+}
+
+func TestResponsesContinuationPolicy(t *testing.T) {
+	for _, test := range []struct{ name, prior string }{
+		{"private", wsPinnedReason},
+		{"public", priorDecorated},
+		{"minimal", priorSummary},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, body := startResponsesContinuation(t, test.prior)
+			next := continueOnOriginal(t, f, body)
+			require.NotContains(t, f.cache.route.Revision, "opaque")
+			unchanged := f.cache.route
+			for _, shape := range []string{priorDecorated, strings.Replace(priorDecorated, `"id":"rs_opaque",`, "", 1), strings.Replace(priorDecorated, `"content":null,"encrypted_content":null,`, "", 1), priorSummary} {
+				input := strings.Replace(next, test.prior, shape, 1)
+				if test.prior == wsPinnedReason {
+					input = next
+				}
+				ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(input))
+				require.NoError(t, err)
+				route := openAIHTTPRoute(ctx)
+				require.Equal(t, test.prior != wsPinnedReason, route.canMove())
+				require.Equal(t, test.prior == wsPinnedReason, route.history.pinnedOnly)
+				finish()
+				require.Equal(t, unchanged, f.cache.route)
+				if test.prior == wsPinnedReason {
+					break
+				}
+			}
+			for _, bad := range []string{strings.Replace(next, `"saved"`, `"changed"`, 1), strings.Replace(next, `"read"`, `"other"`, 1), strings.Replace(next, test.prior, `{"type":"item_reference","id":"rs_a"}`, 1)} {
+				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(bad))
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			}
+			if test.prior == wsPinnedReason {
+				f.exhaust()
+				_, sel, err := f.selectWS(t, f.request("GET"), next)
+				require.Error(t, err)
+				require.Nil(t, sel)
+				require.Equal(t, unchanged, f.cache.route)
+			}
+		})
+	}
+	for name, item := range map[string]string{
+		"empty_cipher":   strings.Replace(priorDecorated, `"encrypted_content":null`, `"encrypted_content":""`, 1),
+		"non_null":       strings.Replace(priorDecorated, `"content":null`, `"content":[]`, 1),
+		"reference":      strings.Replace(priorDecorated, `"id":"rs_opaque"`, `"id":"rs_opaque","item_id":"rs_other"`, 1),
+		"status":         strings.Replace(priorDecorated, `"content":null`, `"status":"in_progress"`, 1),
+		"duplicate":      priorDecorated + "," + priorDecorated,
+		"unclosed":       wsPinnedReason,
+		"current":        wsPinnedReason,
+		"current_public": priorDecorated,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, body := startResponsesContinuation(t, item)
+			if name == "unclosed" {
+				body = strings.Replace(body, wsPinnedFinal+",", "", 1)
+			}
+			if strings.HasPrefix(name, "current") {
+				body = strings.Replace(body, item+",", "", 1)
+				body = strings.Replace(body, wsPinnedTool, item+","+wsPinnedTool, 1)
+			}
+			_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+		})
+	}
+	t.Run("legacy receipt is strict", func(t *testing.T) {
+		f, body := startResponsesContinuation(t, priorSummary)
+		ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+		require.NoError(t, err)
+		scope := openAIHTTPRoute(ctx).key.sessionHash
+		finish()
+		p := responsesInputDigest(scope, []byte(body), -1)
+		version := "responses/901:42/old/" + (responsesHistory{}).receipt(p, false)
+		var h responsesHistory
+		require.True(t, h.match(scope, []byte(body), version, p.count))
+		require.False(t, h.match(scope, []byte(strings.Replace(body, priorSummary, priorDecorated, 1)), version, p.count))
+	})
+}
+
+func TestResponsesRefusalBoundaries(t *testing.T) {
+	for _, mode := range []string{"cold", "lost_owner", "previous_attempt", "missing_proof", "busy", "short", "started", "unsigned_error"} {
+		t.Run(mode, func(t *testing.T) {
+			f, body := startResponsesContinuation(t, wsPinnedReason)
+			f.exhaust()
+			c := f.request("POST")
+			if mode != "missing_proof" {
+				c.Set(kkaiattribution.ResponsesRefusalHeader, func() string { return "verified" })
+			}
+			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, c, []byte(body))
+			require.NoError(t, err)
+			defer finish()
+			r := openAIHTTPRoute(ctx)
+			if mode == "short" {
+				until := time.Now().Add(time.Second)
+				f.accounts[0].RateLimitResetAt = &until
+			}
+			err = f.svc.boundResponsesFailure(ctx, r, ErrAccountEgressNoRoute)
+			if mode == "short" {
+				require.False(t, errors.Is(err, errResponsesBindingCooling))
+			}
+			switch mode {
+			case "lost_owner":
+				finish()
+			case "previous_attempt":
+				MarkResponsesForwardStarted(ctx)
+			case "unsigned_error":
+				err = ErrAccountEgressNoRoute
+			case "busy":
+				err = ErrAccountEgressCapacityFull
+			}
+			ok := WriteResponsesBindingRefusal(ctx, c, err, mode == "started")
+			require.Equal(t, mode == "cold", ok)
+			if ok {
+				require.Equal(t, http.StatusBadRequest, c.Writer.Status())
+				require.Equal(t, "verified", c.Writer.Header().Get(kkaiattribution.ResponsesRefusalHeader))
+				require.Empty(t, f.cache.owners)
+			} else {
+				require.Empty(t, c.Writer.Header().Get(kkaiattribution.ResponsesRefusalHeader))
+			}
+		})
+	}
+}
+
+func TestResponsesContinuationTransport(t *testing.T) {
+	for _, mode := range []string{"strict", "session", "bridge", "native", "interrupted", "stopped", "affinity", "different_egress"} {
+		t.Run(mode, func(t *testing.T) {
+			f, first := startResponsesContinuation(t, wsPinnedReason)
+			second := continueOnOriginal(t, f, first)
+			ctx, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(second))
+			require.NoError(t, err)
+			r := openAIWSReconnectFromContext(ctx)
+			require.False(t, r.canMove())
+			require.True(t, r.history.pinnedOnly)
+			old := f.cache.route
+			guard, err := f.svc.readNativeWSRoute(ctx, r.store, r.key, old.bindingID())
+			require.NoError(t, err)
+			require.True(t, old.pinnedHistory())
+			switch mode {
+			case "affinity":
+				require.ErrorIs(t, r.store.updateSharedSessionRoute(ctx, f.group, r.key.sessionHash, old.bindingID(), 0, time.Minute), ErrOpenAIWSReconnectRejected)
+			case "different_egress":
+				require.False(t, r.allowsTarget("901:43"))
+				require.False(t, r.allowsTarget("902:43"))
+			case "strict", "session", "bridge":
+				require.ErrorIs(t, guard.claim(ctx, mode), ErrOpenAIWSReconnectRejected)
+			default:
+				require.NoError(t, guard.claim(ctx, "native"))
+				require.NoError(t, guard.beforeWrite(ctx, false, "step"))
+				require.True(t, guard.current.pinnedHistory())
+				nonce := guard.current.nativeWriteNonce(openAIWSRouteTurnDigest("step"))
+				require.NotEmpty(t, nonce)
+				_, batch, _ := strings.Cut(old.Revision, "/tools/")
+				switch mode {
+				case "stopped":
+					require.NoError(t, guard.retainPrevious(ctx, batch))
+				case "native":
+					require.NoError(t, guard.commit(ctx, batch, ""))
+					require.Contains(t, guard.current.Revision, "/"+nonce+"/tools/")
+				}
+				require.True(t, guard.current.pinnedHistory())
+				_, err := r.store.routes.CompareAndDeleteOpenAIResponsesSessionWindow(ctx, f.group, guard.keys.OwnerWindow, []byte(guard.current.Owner))
+				require.NoError(t, err)
+				old = f.cache.route
+			}
+			require.Equal(t, old, f.cache.route)
+			f.exhaust()
+			if mode == "interrupted" || mode == "stopped" {
+				second = strings.Replace(second, "step", "next-turn", 1)
+				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(second))
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				return
+			}
+			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(second))
+			require.NoError(t, err)
+			defer finish()
+			r = openAIHTTPRoute(ctx)
+			require.True(t, r.history.pinnedOnly)
+			require.False(t, r.canMove())
+			require.False(t, r.allowsTarget("902:43"))
+		})
+	}
+}
+
+func TestResponsesPublicReplayAfterMigration(t *testing.T) {
+	f, body := startResponsesContinuation(t, priorDecorated)
+	f.exhaust()
+	f.post(t, body, []string{handoffFinal})
+	require.NotEmpty(t, f.cache.route.cleanupReceipt())
+	orig := f.cache.route.cleanupReceipt()
+	for i := 0; i < 2; i++ {
+		if i > 0 {
+			// Simulate a reconnect on a fresh pool with the same route store.
+			// The capture socket supplies only one turn's worth of events.
+			f.svc.openaiWSPool = newOpenAIWSConnPool(f.svc.cfg)
+			t.Cleanup(f.svc.openaiWSPool.Close)
+		}
+		body = strings.TrimSuffix(body, "]}") + "," + wsPinnedFinal + "," + handoffQuestion + "]}"
+		frame := strings.Replace(body, `{`, `{"type":"response.create",`, 1)
+		c := f.request("GET")
+		ctx, sel, err := f.selectWS(t, c, frame)
+		require.NoError(t, err)
+		require.EqualValues(t, 902, sel.Account.ID)
+		f.stream(t, ctx, c, sel.Account, frame, []string{handoffFinal}, false, strings.Replace(frame, priorDecorated, priorSummary, 1))
+		sel.ReleaseFunc()
+		require.Equal(t, orig, f.cache.route.cleanupReceipt())
+		require.Less(t, len(f.cache.route.Revision), 512)
+		require.Equal(t, 1, strings.Count(f.cache.route.Revision, "v2:"))
+	}
+	wrong := strings.Replace(body, `"text":"read"`, `"text":"changed"`, 1)
+	_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(wrong))
+	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+	f.post(t, body, []string{handoffFinal})
+	sent := f.svc.httpUpstream.(*httpUpstreamSequenceRecorder).bodies[0]
+	require.JSONEq(t, priorSummary, gjson.GetBytes(sent, "input.1").Raw)
+}
+
+func TestResponsesRefusalAdmission(t *testing.T) {
+	for _, mode := range []string{"shared_cooldown", "no_batch", "short", "capacity", "uncertain", "pool_refresh", "pool_selection"} {
+		t.Run(mode, func(t *testing.T) {
+			if strings.HasPrefix(mode, "pool_") {
+				f, ctx, c, slots, _ := newPoolResponsesTurn(t, "earlier")
+				if mode == "pool_selection" {
+					slots.coolingAccountID = 901
+				}
+				sel, err := (&GatewayService{}).SelectBoundResponsesForPool(ctx, f.svc, &f.group, "gpt-5.1", nil)
+				if mode == "pool_refresh" {
+					require.NoError(t, err)
+					f.exhaust()
+					err = f.svc.RecheckBoundResponsesForPool(ctx, &f.group, "gpt-5.1", sel, sel.Account)
+					sel.ReleaseFunc()
+				}
+				require.ErrorIs(t, err, errResponsesBindingCooling)
+				c.Set(kkaiattribution.ResponsesRefusalHeader, func() string { return "verified" })
+				require.True(t, WriteResponsesBindingRefusal(ctx, c, err, false))
+				require.Equal(t, 400, c.Writer.Status())
+				return
+			}
+			f, body := startResponsesContinuation(t, wsPinnedReason)
+			if mode == "no_batch" {
+				peer := &httpUpstreamSequenceRecorder{responses: []*http.Response{{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + handoffFinal + "\n\n"))}}}
+				f.svc.httpUpstream = peer
+				ctx, c, a, finish := f.selectHTTP(t, body)
+				_, err := f.svc.Forward(ctx, c, a, []byte(body))
+				require.NoError(t, err)
+				finish()
+				require.True(t, f.cache.route.pinnedHistory())
+				require.NotContains(t, f.cache.route.Revision, "/tools/")
+				body = strings.Replace(strings.TrimSuffix(body, "]}")+","+wsPinnedFinal+","+handoffQuestion+"]}", "step", "later", 1)
+				f.exhaust()
+			}
+			c := f.request("POST")
+			c.Set(kkaiattribution.ResponsesRefusalHeader, func() string { return "verified" })
+			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, c, []byte(body))
+			require.NoError(t, err)
+			defer finish()
+			r := openAIHTTPRoute(ctx)
+			require.True(t, r.post.verifiedPinned)
+			if mode == "no_batch" {
+				require.Empty(t, r.pinnedBatch)
+			}
+			switch mode {
+			case "shared_cooldown":
+				require.Nil(t, f.accounts[0].RateLimitResetAt)
+				f.svc.concurrencyService.cache.(*egressAffinityConcurrencyCache).coolingAccountID = 901
+				_, _, err = f.svc.SelectAccountWithSchedulerForCapability(ctx, &f.group, "", "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses, false, false, true, PlatformOpenAI)
+				var cooldown *OpenAI429CooldownError
+				require.ErrorAs(t, err, &cooldown)
+			case "short":
+				err = f.svc.boundResponsesFailure(ctx, r, &OpenAI429CooldownError{RetryAfter: 20 * time.Second})
+			case "uncertain":
+				f.exhaust()
+				err = f.svc.boundResponsesFailure(ctx, r, ErrOpenAI429RecoveryUnavailable)
+			case "capacity":
+				err = f.svc.boundResponsesFailure(ctx, r, ErrAccountEgressCapacityFull)
+			default:
+				err = f.svc.boundResponsesFailure(ctx, r, ErrAccountEgressNoRoute)
+			}
+			want := mode == "no_batch" || mode == "shared_cooldown"
+			require.Equal(t, want, errors.Is(err, errResponsesBindingCooling))
+			require.Equal(t, want, WriteResponsesBindingRefusal(ctx, c, err, false))
+		})
+	}
+}
