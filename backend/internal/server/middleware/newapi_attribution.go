@@ -56,6 +56,7 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 		}
 	}
 	return func(c *gin.Context) {
+		c.Request.Header.Del(kkaiattribution.ResponsesRefusalHeader)
 		present := len(c.Request.Header.Values(kkaiattribution.LegacyTokenNameHeader)) != 0
 		for _, name := range kkaiattribution.HeaderNames() {
 			present = present || len(c.Request.Header.Values(name)) != 0
@@ -88,6 +89,10 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 			claims, err := verifier.VerifyRequest(request.Context(), request)
 			if err != nil || claims.UserID <= 0 {
 				continue
+			}
+			if request.Method == http.MethodPost && path == "/v1/responses" {
+				nonce := request.Header.Get(kkaiattribution.NonceHeader)
+				c.Set(kkaiattribution.ResponsesRefusalHeader, func() string { return verifier.ResponsesRefusal(nonce) })
 			}
 			if request.Method == http.MethodGet && strings.HasSuffix(path, "/responses") {
 				nonce := request.Header.Get(kkaiattribution.NonceHeader)

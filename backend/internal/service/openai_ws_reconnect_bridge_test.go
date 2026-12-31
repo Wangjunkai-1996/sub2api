@@ -28,7 +28,7 @@ func TestWSReconnectBridge(t *testing.T) {
 	stream := func(event string) *http.Response {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + event + "\n\ndata: [DONE]\n\n"))}
 	}
-	for _, name := range []string{"tool continuation", "lost after send", "failed terminal", "retry attempt", "unverified turn", "bridge off", "empty prewarm", "private", "old tool history", "no alternate"} {
+	for _, name := range []string{"after HTTP", "tool continuation", "lost after send", "failed terminal", "retry attempt", "unverified turn", "bridge off", "empty prewarm", "private", "old tool history", "no alternate"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -44,6 +44,9 @@ func TestWSReconnectBridge(t *testing.T) {
 			cache := &wsRouteTestCache{
 				openAIWSSessionPreemptCacheStub: openAIWSSessionPreemptCacheStub{GatewayCache: &egressAffinityGatewayCache{}},
 				route:                           OpenAIWSSessionRoute{AccountID: 901, RouteID: 42, Revision: "native/901:42/confirmed"},
+			}
+			if name == "after HTTP" {
+				cache.route.Revision = "responses/901:42/confirmed/" + strings.Repeat("a", 64)
 			}
 			slots := &egressAffinityConcurrencyCache{accountEgressCacheStub: &accountEgressCacheStub{
 				acquireFn: func(_ context.Context, req AccountEgressCacheAcquireRequest, _ int) (AccountEgressAcquireResult, error) {
@@ -87,7 +90,7 @@ func TestWSReconnectBridge(t *testing.T) {
 			require.NoError(t, err)
 			selected, _, err := svc.SelectAccountWithSchedulerForCapability(prepared, &group, "", "shared", "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
 			switch name {
-			case "tool continuation", "lost after send", "failed terminal", "retry attempt":
+			case "after HTTP", "tool continuation", "lost after send", "failed terminal", "retry attempt":
 				require.NoError(t, err)
 			default:
 				require.Nil(t, selected)
@@ -118,7 +121,8 @@ func TestWSReconnectBridge(t *testing.T) {
 			client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
 			require.NoError(t, err)
 			defer client.CloseNow()
-			if name == "tool continuation" {
+			successful := name == "tool continuation" || name == "after HTTP"
+			if successful {
 				_, msg, e := client.Read(ctx)
 				require.NoError(t, e)
 				require.Equal(t, "resp_B", gjson.GetBytes(msg, "response.id").Str)
@@ -134,7 +138,7 @@ func TestWSReconnectBridge(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			require.Empty(t, cache.owners)
-			if name != "tool continuation" {
+			if !successful {
 				var failover *UpstreamFailoverError
 				require.False(t, errors.As(err, &failover))
 				var refusal *OpenAIWSClientCloseError

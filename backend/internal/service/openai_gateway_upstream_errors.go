@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -295,6 +296,74 @@ func isOpenAIStructuredStreamTransientError(payload []byte) bool {
 		}
 	}
 	return false
+}
+
+// One owner spans all dispatches in the existing HTTP retry loop. Only an
+// unsent request or an explicit refusal restores the preceding receipt.
+type openAIHTTPExecution struct {
+	openAIWSRouteGuard
+	turnID         string
+	inputDigest    responsesInputProof
+	replaySafe     bool
+	replayInput    []byte
+	forwardStarted bool
+	verifiedPinned bool
+	pending        *OpenAIWSSessionRoute
+}
+
+func (e *openAIHTTPExecution) dispatch(ctx context.Context) error {
+	if e.pending != nil && !e.replaySafe {
+		return ErrOpenAIWSReconnectRejected
+	}
+	before := e.current
+	if err := e.beforeWrite(ctx, false, e.turnID); err != nil {
+		return err
+	}
+	e.pending = &before
+	return nil
+}
+
+// Roll back only a proven non-execution. Gateway errors and a lost
+// response retain the write marker even when HTTP can retry safely.
+func (e *openAIHTTPExecution) refused(ctx context.Context) {
+	if e.swap(ctx, *e.pending) != nil {
+		logOpenAIWSModeInfo("responses_route outcome=restore_conflict")
+		return
+	}
+	e.pending = nil
+}
+
+func explicitHTTPRefusal(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
+
+func (e *openAIHTTPExecution) failure(ctx context.Context, c *gin.Context, err error) {
+	var failure *UpstreamFailoverError
+	if !errors.As(err, &failure) {
+		return
+	}
+	if IsResponseCommitted(c) {
+		failure.NextAccountAction = NextAccountStop
+		return
+	}
+	// A 200 stream can itself report a rejection. Require the provider's
+	// machine-readable refusal, not a status inferred from error prose.
+	if frame := failure.StreamFailedFrame; frame != nil && e.pending != nil && failure.StatusCode == http.StatusTooManyRequests {
+		response := gjson.GetBytes(frame.Payload, "response")
+		if response.Get("error.code").Str == "rate_limit_exceeded" && !response.Get("output.0").Exists() && !response.Get("usage").IsObject() {
+			e.refused(ctx)
+		}
+	}
+	if e.pending != nil && !e.replaySafe {
+		failure.NextAccountAction = NextAccountStop
+	}
 }
 
 // retryOpenAIResponsesPoolError applies the account's pool retry settings

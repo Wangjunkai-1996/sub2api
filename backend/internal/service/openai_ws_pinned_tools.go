@@ -88,11 +88,15 @@ func (d *openAIWSToolDelivery) confirm(turn string, output gjson.Result) string 
 // Never use this as evidence of portability. Rebuild the final batch from
 // the original frame, not the validation copy with opaque fields removed.
 func openAIWSPinnedToolFrame(raw []byte, batch string) bool {
+	return new(openAIWSHistoryCheck).pinnedTools(raw, batch)
+}
+
+func (check *openAIWSHistoryCheck) pinnedTools(raw []byte, batch string) bool {
 	base, _, inline := strings.Cut(batch, "/inline/")
 	if !inline {
 		return batch != "" && openAIWSIndependentFrame(raw, "", batch)
 	}
-	check := openAIWSHistoryCheck{pinned: true}
+	*check = openAIWSHistoryCheck{pinned: true}
 	if base == "" || check.rejection(raw, "", base) != "" || !check.inline {
 		return false
 	}

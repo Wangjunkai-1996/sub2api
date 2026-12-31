@@ -129,7 +129,7 @@ func openAIUpstreamReplayAllowed(
 	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
 }
 
-// Only client-executed functions are safe to repeat before any output. Hosted
+// Only client-executed tools are safe to repeat before any output. Hosted
 // tools may already have executed even if their result never reached the client.
 func openAIResetReplaySafeTools(body []byte) bool {
 	tools := gjson.GetBytes(body, "tools")
@@ -141,7 +141,8 @@ func openAIResetReplaySafeTools(body []byte) bool {
 	}
 	safe := true
 	tools.ForEach(func(_, tool gjson.Result) bool {
-		safe = tool.Get("type").String() == "function"
+		kind := tool.Get("type").Str
+		safe = !hasDuplicateJSONObjectKeys(tool) && (kind == "function" || (kind == "custom" && strings.TrimSpace(tool.Get("name").Str) != ""))
 		return safe
 	})
 	return safe

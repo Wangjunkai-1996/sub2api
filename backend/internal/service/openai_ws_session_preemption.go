@@ -269,7 +269,13 @@ func (s *OpenAIGatewayService) trackOpenAIWSOwner(ctx context.Context, key openA
 	}
 	stopWatch := func() {}
 	if ownerToken != "" {
-		stopWatch = s.watchOpenAIWSSessionPreemptOwner(preemptCtx, key, ownerToken, guarded, preempt)
+		watchCtx := preemptCtx
+		if route := openAIWSReconnectFromContext(ctx); guarded && route != nil && route.post != nil {
+			// The claim spans all attempts until handler cleanup, including the
+			// bounded billing drain after a downstream disconnect.
+			watchCtx = context.WithoutCancel(preemptCtx)
+		}
+		stopWatch = s.watchOpenAIWSSessionPreemptOwner(watchCtx, key, ownerToken, guarded, preempt)
 	}
 
 	return preemptCtx, func() {

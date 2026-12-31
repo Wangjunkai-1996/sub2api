@@ -308,6 +308,9 @@ func ContextWithSelectionProfitGate(ctx context.Context, sel *AccountSelectionRe
 }
 
 func preserveOpenAISelectionStickyBinding(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
 	preserve, _ := ctx.Value(openAISelectionPreserveStickyBindingCtxKey{}).(bool)
 	return preserve
 }

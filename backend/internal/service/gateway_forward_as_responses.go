@@ -56,6 +56,9 @@ func (s *GatewayService) ForwardAsResponses(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	if foreignResponsesBlocked(ctx, c) {
+		return nil, ErrOpenAIWSReconnectRejected
+	}
 	startTime := time.Now()
 	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
 		return nil, err

@@ -35,6 +35,12 @@ func acquireAccountSlotForSelectionWithBinding(
 	if settings != nil {
 		rollout = settings.GetAccountEgressPoolRolloutMode(ctx)
 	}
+	// Recheck at acquisition, including every required-binding wait poll.
+	// A rollout change may never downgrade a bound pool request to a legacy slot.
+	if ctx != nil && ctx.Value(boundResponsesPoolKey{}) != nil &&
+		(!isBoundResponsesCandidate(ctx, account) || rollout != AccountEgressPoolRolloutEnforce) {
+		return nil, ErrAccountEgressConfigStale
+	}
 	if !accountSupportsEgressPoolRuntime(account) || account.EgressMode != EgressModePool || rollout != AccountEgressPoolRolloutEnforce {
 		if concurrency == nil {
 			return &AcquireResult{Acquired: true, ReleaseFunc: func() {}, Account: account.CloneForRequest()}, nil

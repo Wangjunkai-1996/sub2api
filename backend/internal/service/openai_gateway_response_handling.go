@@ -32,6 +32,81 @@ import (
 // upstream account failure or fail over to another account.
 var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
 
+// Check the actual client-visible events. A synthetic terminal output
+// can finish a text response but cannot prove tool delivery.
+type responsesStreamDelivery struct {
+	route                   *openAIWSReconnectRoute
+	tools                   openAIWSToolDelivery
+	batch                   string
+	input                   responsesInputProof
+	completed, invalidBatch bool
+}
+
+func newResponsesStreamDelivery(ctx context.Context) responsesStreamDelivery {
+	if r := openAIHTTPRoute(ctx); r != nil {
+		return responsesStreamDelivery{route: r, input: r.post.inputDigest}
+	}
+	return responsesStreamDelivery{}
+}
+
+func (d *responsesStreamDelivery) observe(kind string, data []byte) {
+	if d.route == nil {
+		return
+	}
+	switch kind {
+	case "response.output_item.done":
+		event := parseRawJSONView(data)
+		item := event.Get("item")
+		if item.Get("type").Str == "message" && item.Get("phase").Str == "commentary" {
+			if d.tools.reasoning != "" || len(d.tools.calls) != 0 {
+				d.invalidBatch = true
+			}
+			d.input.add(item)
+		}
+		d.invalidBatch = d.invalidBatch || d.completed || len(d.tools.calls) >= 16 || hasDuplicateJSONObjectKeys(event) || !d.tools.add(item)
+	case "response.completed", "response.done":
+		event := parseRawJSONView(data)
+		response := event.Get("response")
+		d.completed = !d.completed && response.Get("status").Str == "completed" && response.Get("id").Str != "" &&
+			response.Get("error").Type == gjson.Null && !hasDuplicateJSONObjectKeys(event) && !hasDuplicateJSONObjectKeys(response)
+		if d.completed && !d.invalidBatch {
+			output := response.Get("output")
+			prefix := d.route.post.inputDigest
+			output.ForEach(func(_, item gjson.Result) bool {
+				if item.Get("type").Str != "message" || item.Get("phase").Str != "commentary" {
+					return false
+				}
+				prefix.add(item)
+				return true
+			})
+			if prefix == d.input {
+				d.batch = d.tools.confirm(d.route.post.turnID, output)
+			}
+		}
+	}
+}
+
+func (d *responsesStreamDelivery) commit(ctx context.Context) {
+	if !d.completed {
+		return
+	}
+	if d.invalidBatch {
+		d.batch = ""
+	}
+	e := d.route.post
+	var err error
+	if e.target == "" || e.inputDigest.count == 0 {
+		// An ordinary HTTP completion supersedes the old receipt, but
+		// cannot publish a native binding for an API key or a stored turn.
+		err = e.swap(ctx, OpenAIWSSessionRoute{Owner: e.current.Owner})
+	} else {
+		err = e.commit(ctx, d.batch, d.route.history.receipt(d.input, e.migrating))
+	}
+	if err != nil {
+		logOpenAIWSModeInfo("responses_route outcome=commit_conflict")
+	}
+}
+
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
 	usage            *OpenAIUsage
@@ -57,7 +132,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	return s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, mappedModel, "", imageIntent)
 }
 
-func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string, imageIntent bool) (*openaiStreamingResult, error) {
+func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string, imageIntent bool) (out *openaiStreamingResult, streamErr error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -128,8 +203,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		c.Header("X-Accel-Buffering", "no")
 	}
 
-	w := c.Writer
-	flusher, ok := w.(http.Flusher)
+	delivery := newResponsesStreamDelivery(ctx)
+	w, toolGuard := responsesOutput(ctx, c.Writer, resp.Body, &delivery)
+	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
@@ -308,7 +384,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	// 注意：OpenAI `/v1/responses` streaming 事件必须符合 OpenAI Responses schema；
 	// 否则下游 SDK（例如 OpenCode）会因为类型校验失败而报错。
 	errorEventSent := false
-	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage
+	clientDisconnected := false
+	if toolGuard != nil {
+		defer func() {
+			if err := toolGuard.finish(c, responseID, originalModel, *usage, clientDisconnected); err != nil {
+				streamErr = err
+			}
+		}()
+	} // 客户端断开后继续 drain 上游以收集 usage
 	sawTerminalEvent := false
 	sawFailedEvent := false
 	failedRequestScoped := false
@@ -606,6 +689,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 		}
 		logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
+		if toolGuard.ready() && !clientDisconnected && !failureDelivered && !eventInProgress && !errorEventSent {
+			delivery.commit(ctx)
+		}
 		return resultWithUsage(), nil
 	}
 	handleScanErr := func(scanErr error) (*openaiStreamingResult, error, bool) {
@@ -902,6 +988,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 			}
 			if normalizedData, normalized := normalizeResponsesStreamingTerminalOutput(dataBytes, streamOutputAccumulator, streamDoneItems, streamImageOutputs); normalized {
+				// Synthesized output cannot independently confirm a tool batch.
+				delivery.invalidBatch = true
 				dataBytes = normalizedData
 				data = string(normalizedData)
 				line = "data: " + data
@@ -970,6 +1058,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if stageBeforeClientOutput && !clientOutputStarted && !forceFlushFailedEvent {
 				startsClientOutput = openAIHTTPStreamDataStartsClientOutput(data, eventType, pendingSSEEventType)
 			}
+			startsClientOutput = startsClientOutput || toolGuard.startsTool(eventType, dataBytes)
 			if startsClientOutput && !suppressCurrentEvent {
 				replayBoundary.observe(data, eventType)
 			}
@@ -1054,6 +1143,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				} else if _, err := writePendingString("\n"); err != nil {
 					handlePendingWriteError(err)
 				} else {
+					toolGuard.observeTerminal(eventType, dataBytes)
+					delivery.observe(eventType, dataBytes)
 					eventInProgress = true
 				}
 			}

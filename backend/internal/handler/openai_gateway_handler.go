@@ -305,6 +305,14 @@ func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecord
 	}, done
 }
 
+func responsesRouteError(c *gin.Context, err error, started bool, write func(*gin.Context, int, string, string, bool)) {
+	status := http.StatusServiceUnavailable
+	if errors.Is(err, service.ErrOpenAIWSReconnectRejected) {
+		status = http.StatusConflict
+	}
+	write(c, status, "session_routing_unavailable", "Session routing unavailable", started)
+}
+
 func openAICompatibleRequestPlatform(ctx context.Context, apiKey *service.APIKey) string {
 	if platform, ok := service.ResolvedTargetPlatformFromContext(ctx); ok {
 		// 保留 grok 与国产供应商原值，其他归一为 openai（与调度器精确匹配语义一致）。
@@ -698,6 +706,23 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
+	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
+		return
+	}
+	if requestPlatform == service.PlatformOpenAI && reqStream && !imageIntent && !nativeV2 && !legacyCompact && !videoRead && previousResponseID == "" {
+		turnCtx, finish, routeErr := h.gatewayService.BeginOpenAIHTTPResponses(c.Request.Context(), c, body)
+		if routeErr != nil {
+			responsesRouteError(c, routeErr, streamStarted, h.handleStreamingAwareError)
+			return
+		}
+		defer finish()
+		c.Request = c.Request.WithContext(turnCtx)
+	} else if requestPlatform != service.PlatformOpenAI && reqStream && !imageIntent && !nativeV2 && !legacyCompact && !videoRead && previousResponseID == "" {
+		if routeErr := h.gatewayService.CheckForeignResponsesRoute(c.Request.Context(), c, body); routeErr != nil {
+			responsesRouteError(c, routeErr, streamStarted, h.handleStreamingAwareError)
+			return
+		}
+	}
 	userReleaseFunc, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted, reqLog)
 	if !acquired {
 		return
@@ -748,9 +773,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	// Generate session hash (header first; fallback to prompt_cache_key)
 	sessionHash := h.gatewayService.GenerateSessionHash(c, sessionHashBody)
-	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
-		return
-	}
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
@@ -858,6 +880,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai.account_select_aborted_client_disconnected", zap.Error(err))
+				return
+			}
+			if service.WriteResponsesBindingRefusal(c.Request.Context(), c, err, streamStarted) {
 				return
 			}
 			if waitForOpenAI429Selection(c, err, len(failedAccountIDs)) {
@@ -1159,7 +1184,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if isPoolAttempt {
 			attemptChannelBody = openAIModelMappedBody(poolPolicyBody, attemptPolicy.Mapping.Mapped, attemptPolicy.Mapping.MappedModel, h.gatewayService.ReplaceModelInBody)
 		}
-		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, attemptChannelBody, account, &passthroughFailoverState)
+		attemptBody := attemptChannelBody
+		if !service.ResponsesHistoryManaged(c.Request.Context()) {
+			attemptBody = h.deriveOpenAIForwardAttemptBody(reqLog, attemptChannelBody, account, &passthroughFailoverState)
+		}
 		var videoSlotErr error
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer releaseAccount()
@@ -1190,8 +1218,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				defer workingLease.ReleaseAll()
 				forwardCtx = openaivideo.WithWorkingLease(forwardCtx, workingLease)
 			}
+			service.MarkResponsesForwardStarted(c.Request.Context())
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
+		if errors.Is(err, service.ErrOpenAIWSReconnectRejected) {
+			responsesRouteError(c, err, streamStarted, h.handleStreamingAwareError)
+			return
+		}
 		if videoSlotErr != nil {
 			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "server_error", videoSlotErr.Error(), streamStarted)
 			return
@@ -3650,8 +3683,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "previous_response_id must be a response.id (resp_*), not a message id")
 		return
 	}
-	firstMessageToolCoverage := service.AnalyzeToolCallOutputContextCoverageBytes(firstMessage)
-	previousResponseCanMove := !firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs
 	reqLog = reqLog.With(
 		zap.Bool("ws_ingress", true),
 		zap.String("session_initial_model", reqModel),
@@ -3775,6 +3806,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(ctx, apiKey)
+	// Native OpenAI parents always require their original account.
+	// Without a parent, only the service's reconnect admission can authorize a move.
+	previousResponseCanMove := false
+	if requestPlatform != service.PlatformOpenAI && previousResponseID != "" {
+		coverage := service.AnalyzeToolCallOutputContextCoverageBytes(firstMessage)
+		previousResponseCanMove = !coverage.HasFunctionCallOutput || coverage.ContextCoversAllCallIDs
+	}
 	requiredTransport := service.OpenAIUpstreamTransportResponsesWebsocketV2Ingress
 	if requestPlatform == service.PlatformGrok {
 		requiredTransport = service.OpenAIUpstreamTransportHTTPSSE
@@ -3925,7 +3963,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// previousResponseID because the retry payload already carries the full
 		// input, so it must not be held to the original continuation chain.
 		strictPreviousResponseAffinity := previousResponseID != "" && requestPlatform == service.PlatformOpenAI
-		schedulePreviousResponseCanMove := previousResponseCanMove && !strictPreviousResponseAffinity
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
 			wsSelectionCtx,
@@ -3937,7 +3974,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			requiredTransport,
 			requiredCapability,
 			false,
-			schedulePreviousResponseCanMove,
+			previousResponseCanMove,
 			!imageIntent,
 			requestPlatform,
 		)

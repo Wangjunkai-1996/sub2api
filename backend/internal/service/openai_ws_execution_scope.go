@@ -148,15 +148,22 @@ func resolveOpenAIWSExecutionScope(c *gin.Context, body []byte, apiKeyID int64) 
 	if scope != "" && c != nil && c.Request != nil {
 		// A relay key can serve many end users. Only the verified attribution
 		// middleware sets these values. Never take them from client headers.
-		ctx := c.Request.Context()
-		user, _ := ctx.Value(ctxkey.NewAPIUserID).(int64)
-		token, _ := ctx.Value(ctxkey.NewAPITokenID).(int64)
-		origin, _ := ctx.Value(ctxkey.NewAPIOrigin).(string)
+		user, token, origin := openAIWSRelayIdentity(c)
 		if user > 0 && origin != "" {
 			scope, _ = deriveOpenAISessionHashes(fmt.Sprintf("ws-relay:%d:%s:%d:%d:%s", len(origin), origin, user, token, scope))
 		}
 	}
 	return scope, threadID
+}
+
+func openAIWSRelayIdentity(c *gin.Context) (user, token int64, origin string) {
+	if c != nil && c.Request != nil {
+		ctx := c.Request.Context()
+		user, _ = ctx.Value(ctxkey.NewAPIUserID).(int64)
+		token, _ = ctx.Value(ctxkey.NewAPITokenID).(int64)
+		origin, _ = ctx.Value(ctxkey.NewAPIOrigin).(string)
+	}
+	return
 }
 
 func openAIWSBaseExecutionScope(c *gin.Context, body []byte, apiKeyID int64) (scope, threadID string) {
