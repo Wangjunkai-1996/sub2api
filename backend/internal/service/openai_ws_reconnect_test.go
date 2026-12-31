@@ -122,7 +122,7 @@ func TestWSReconnectToolTurn(t *testing.T) {
 		repeat   = `{"type":"function_call","name":"edit","call_id":"z","arguments":"{ \"n\" : 1, \"file\" : \"a\" }"}`
 		next     = start + `"previous_response_id":"resp_B","input":[{"type":"function_call_output","call_id":"y","output":"passed"}]}`
 	)
-	for _, scenario := range []string{"repeat after test", "new task", "conflicting terminal", "unconfirmed second batch", "reused ID on C"} {
+	for _, scenario := range []string{"repeat after test", "new task", "conflicting terminal", "unconfirmed second batch", "reused ID on C", "inline attested", "inline drift"} {
 		t.Run(scenario, func(t *testing.T) {
 			cache := &wsRouteTestCache{openAIWSSessionPreemptCacheStub: openAIWSSessionPreemptCacheStub{GatewayCache: &stubGatewayCache{}}}
 			// Independent services share only the route cache, as on a reconnect.
@@ -170,6 +170,44 @@ func TestWSReconnectToolTurn(t *testing.T) {
 			terminalEdit := edit
 			if scenario == "conflicting terminal" {
 				terminalEdit = strings.Replace(edit, `"name":"edit"`, `"name":"other"`, 1)
+			}
+			if strings.HasPrefix(scenario, "inline ") {
+				reason := wsPinnedReason
+				if scenario == "inline drift" {
+					reason = strings.Replace(reason, "opaque", "changed", 1)
+				}
+				a, _, done := connect(1,
+					`{"type":"response.output_item.done","item":`+wsPinnedReason+`}`,
+					`{"type":"response.output_item.done","item":`+edit+`}`,
+					`{"type":"response.completed","response":{"id":"resp_A","output":[`+reason+`,`+edit+`]}}`)
+				writeOpenAIWSExecutionScopeRequest(t, a, start+`"input":[`+user+`]}`)
+				for range 2 {
+					require.Equal(t, "response.output_item.done", gjson.GetBytes(readOpenAIWSExecutionScopeEvent(t, a), "type").Str)
+				}
+				require.Equal(t, "resp_A", gjson.GetBytes(readOpenAIWSExecutionScopeEvent(t, a), "response.id").Str)
+				_ = a.CloseNow()
+				require.NoError(t, <-done)
+				_, batch, _ := strings.Cut(cache.route.Revision, "/tools/")
+				if scenario == "inline drift" {
+					require.Empty(t, batch)
+					return
+				}
+				require.NotEmpty(t, batch)
+				require.NotContains(t, batch, "opaque")
+				full := start + `"input":[` + user + `,` + wsPinnedReason + `,` + edit + `,` + result + `]}`
+				require.True(t, openAIWSPinnedToolFrame([]byte(full), batch))
+				for _, drift := range []string{
+					strings.Replace(full, "opaque", "other", 1),
+					strings.Replace(full, wsPinnedReason+",", "", 1),
+					strings.Replace(full, "saved", "", 1),
+					strings.Replace(full, "task1", "task2", 1),
+					strings.Replace(full, edit, repeat, 1),
+				} {
+					require.False(t, openAIWSPinnedToolFrame([]byte(drift), batch))
+				}
+				require.False(t, openAIWSIndependentFrame([]byte(full), "", batch))
+				require.False(t, openAIWSIndependentFrame([]byte(strings.Replace(full, wsPinnedReason+",", "", 1)), "", batch))
+				return
 			}
 			a, _, doneA := connect(1, `{"type":"response.output_item.done","item":`+edit+`}`, `{"type":"response.completed","response":{"id":"resp_A","output":[`+terminalEdit+`]}}`)
 			writeOpenAIWSExecutionScopeRequest(t, a, start+`"input":[`+user+`]}`)

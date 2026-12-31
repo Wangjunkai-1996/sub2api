@@ -691,13 +691,21 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	var routeGuard *openAIWSRouteGuard
 	var warmupID, warmupConn, reconnectBatch string
 	prepareReconnect := func(p *openAIWSClientPayload) bool {
-		if reconnect != nil && reconnect.freshTurn && strings.Contains(routeGuard.current.Revision, "/interrupted/") {
+		if reconnect != nil && reconnect.freshTurn && (reconnect.inlineHistory || strings.Contains(routeGuard.current.Revision, "/interrupted/")) {
 			// Recheck the actual frame against the same revision. Inline
 			// reasoning never leaves this binding or needs its IDs stripped.
 			preview := openAIWSReconnectRoute{observed: routeGuard.current}
-			return preview.admitFreshTurn(c, p.rawForHash, threadID)
+			if !preview.admitFreshTurn(c, p.rawForHash, threadID) || preview.inlineHistory != reconnect.inlineHistory {
+				return false
+			}
+			// A compatibility rewrite must not silently remove inline history.
+			return !preview.inlineHistory || parseRawJSONView(p.rawForHash).Get("input").Raw == parseRawJSONView(p.payloadRaw).Get("input").Raw
 		}
 		_, reconnectBatch, _ = strings.Cut(routeGuard.current.Revision, "/tools/")
+		if reconnect != nil && reconnect.lateBatch {
+			return openAIWSPinnedToolFrame(p.rawForHash, reconnectBatch) &&
+				parseRawJSONView(p.rawForHash).Get("input").Raw == parseRawJSONView(p.payloadRaw).Get("input").Raw
+		}
 		if !openAIWSIndependentFrame(p.rawForHash, warmupID, reconnectBatch) {
 			return false
 		}
@@ -816,7 +824,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			mode = "native"
 			routeGuard = guard
 		}
-		if reconnect != nil && reconnect.freshTurn {
+		if reconnect.needsCleanSocket() {
 			if routeGuard == nil || mode != "native" || guard.current.Owner != "" || guard.migrating ||
 				(hooks != nil && hooks.RetryAttempt) || !prepareReconnect(&firstPayload) {
 				return routeUnavailable(false)
@@ -854,7 +862,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		if routeGuard != nil {
 			conn, saved := guard.localHints()
-			if replacing || (sessionOnly && gjson.GetBytes(firstPayload.rawForHash, "generate").Type == gjson.False) {
+			if replacing || reconnect.needsCleanSocket() || (sessionOnly && gjson.GetBytes(firstPayload.rawForHash, "generate").Type == gjson.False) {
 				conn, saved = "", ""
 			}
 			if firstPayload.previousResponseID == "" {
@@ -862,6 +870,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			// After A -> B a client can still send A's handshake header on
 			// a reconnect to B. Only reuse state from the confirmed revision.
+			if reconnect.needsCleanSocket() {
+				c.Request.Header.Del(openAIWSTurnStateHeader)
+			}
 			turnState = saved
 			if !replacing && !sessionOnly && guard.current.Revision == "" {
 				turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
@@ -1358,7 +1369,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		req.ForcePreferredConn = forcePreferredConn
 		// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文；
 		// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
-		req.ForceNewConn = dedicatedMode || forceNewConn || (routeGuard != nil && routeGuard.migrating) || (turn == 1 && reconnect != nil && reconnect.freshTurn)
+		req.ForceNewConn = dedicatedMode || forceNewConn || (routeGuard != nil && routeGuard.migrating) || (turn == 1 && reconnect.needsCleanSocket())
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
 		lease, acquireErr := pool.Acquire(acquireCtx, req)
 		acquireCancel()
@@ -1567,14 +1578,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		timing := wsttft.NewTurn(newAPIWSTTFTField(c), payload)
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 		var turnStreamID, clientTurnID string
-		var delivered openAIWSReconnectBatch
+		var delivered openAIWSToolDelivery
 		if routeGuard != nil || interruptField != "" {
 			turnStreamID = gjson.GetBytes(payload, "stream_id").String()
 			clientTurnID = openAIWSReconnectTurnID(currentClientPayload)
 		}
 		if routeGuard != nil {
 			completedBatch = ""
-			if routeGuard.migrating || (turn == 1 && reconnect != nil && reconnect.freshTurn) {
+			if routeGuard.migrating || (turn == 1 && reconnect.needsCleanSocket()) {
 				historyTools.collect(upstreamPayload, clientTurnID)
 			} else if clientTurnID == "" || clientTurnID != historyTools.turnID {
 				historyTools = openAIWSReconnectTools{}
@@ -1873,9 +1884,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					canRecordStop = openAIWSInterruptTextItem(gjson.GetBytes(upstreamMessage, "item"))
 				}
 				if routeGuard != nil && clientTurnID != "" && eventType == "response.output_item.done" {
-					if delivered == nil {
-						delivered = make(openAIWSReconnectBatch)
-					}
 					item := gjson.GetBytes(restoreCodexToolNamesFromContext(c, upstreamMessage), "item")
 					if !delivered.add(item) {
 						obs.batch = "rejected_" + observedOutputKind(item)
@@ -2050,11 +2058,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						}
 					}
 					_ = writeClientMessage(openAIWSBlockedToolEvent(responseID, originalModel, turnStreamID, upstreamMessage, usage), nil)
-				} else if cleanCompletion && clientTurnID != "" && len(delivered) > 0 {
+				} else if cleanCompletion && clientTurnID != "" && len(delivered.calls) > 0 {
 					output := gjson.GetBytes(restoreCodexToolNamesFromContext(c, upstreamMessage), "response.output")
 					completedBatch = delivered.confirm(clientTurnID, output)
 					obs.batch = "mismatch"
-					if completedBatch != "" {
+					if strings.Contains(completedBatch, "/inline/") {
+						obs.batch = "confirmed_pinned"
+					} else if completedBatch != "" {
 						obs.batch = "confirmed"
 					}
 				}

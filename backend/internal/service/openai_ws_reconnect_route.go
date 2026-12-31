@@ -38,6 +38,8 @@ type openAIWSReconnectRoute struct {
 	released        atomic.Bool
 	alternate       atomic.Bool
 	freshTurn       bool
+	lateBatch       bool
+	inlineHistory   bool
 	freshBlock      string
 }
 
@@ -102,13 +104,13 @@ func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, th
 	if !ok {
 		return false
 	}
-	if reason := openAIWSReconnectInputRejection(frame, "", "", strings.Contains(r.observed.Revision, "/interrupted/")); reason != "" {
+	stopped := strings.Contains(r.observed.Revision, "/interrupted/")
+	check := openAIWSHistoryCheck{afterStop: stopped, pinned: !stopped && r.observed.bindingID() == pin.bindingID()}
+	if reason := check.rejection(frame, "", ""); reason != "" {
 		r.freshBlock = reason
-		if reason == "invalid_fields" {
-			r.freshBlock = openAIWSReconnectBlockReason(frame, "")
-		}
 		return false
 	}
+	r.inlineHistory = check.inline
 	r.pin = pin
 	r.freshTurn = true
 	return true
@@ -170,6 +172,10 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 			}
 			current = *released
 			route.observed = current
+		} else if committed := route.awaitToolCommit(ctx, c, frame, thread); committed != nil {
+			current, route.observed, route.pin = *committed, *committed, *committed
+			route.lateBatch = true
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=late_tool_commit attempt=%s", route.attempt)
 		}
 	}
 	if (route.pin.RouteID != 0 && route.pin.bindingID() == "") ||
@@ -180,6 +186,22 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 		}
 		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
 		return ctx, ErrOpenAIWSReconnectRejected
+	}
+	// A rolling restart can leave a reader on the original binding for a
+	// few milliseconds. Only accept exactly what a new admission would see
+	// after release. Never cancel the reader or promote a legacy revision.
+	if current.Owner != "" && current.canAwaitPinnedRelease(c, frame, thread) {
+		released := route.waitForRelease(ctx)
+		if released == nil {
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=pinned_release_conflict attempt=%s", route.attempt)
+			return ctx, ErrOpenAIWSReconnectRejected
+		}
+		current, route.observed, route.pin = *released, *released, *released
+		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=pinned_released attempt=%s", route.attempt)
+	}
+	if route.lateBatch {
+		// The matching commit authorizes only the next step on this binding.
+		return context.WithValue(ctx, openAIWSReconnectRouteKey{}, route), nil
 	}
 	verified := current.confirmed() && openAIWSReconnectThreadMatches(c, frame, thread)
 	if verified {
@@ -192,7 +214,9 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 		}
 	} else if route.pin.bindingID() != "" {
 		outcome := "unverified_history"
-		if route.freshTurn && route.released.Load() {
+		if route.inlineHistory {
+			outcome = "fresh_turn_inline"
+		} else if route.freshTurn && route.released.Load() {
 			outcome = "fresh_turn_released"
 		} else if route.freshTurn {
 			outcome = "fresh_turn"
@@ -207,13 +231,56 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 		if _, idle := store.idleReaders.Load(openAIWSIdleReader{key, current}); !idle {
 			// A different slot may already be draining the old socket.
 			// Never cancel that owner, or accept a different revision.
-			if !route.portable || route.waitForRelease(ctx) == nil {
+			// An inline tool proof may already be committed while its owner
+			// is still exiting. It can never grant cross-account eligibility.
+			_, batch, _ := strings.Cut(current.Revision, "/tools/")
+			if !route.portable && strings.Contains(batch, "/inline/") && gjson.GetBytes(frame, "store").Type == gjson.False &&
+				gjson.GetBytes(frame, "generate").Type != gjson.False && openAIWSPinnedToolFrame(frame, batch) {
+				route.lateBatch = true
+			}
+			if (!route.portable && !route.lateBatch) || route.waitForRelease(ctx) == nil {
 				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_unavailable attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
 				return ctx, ErrOpenAIWSReconnectRejected
+			}
+			if route.lateBatch {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=inline_owner_released attempt=%s", route.attempt)
 			}
 		}
 	}
 	return context.WithValue(ctx, openAIWSReconnectRouteKey{}, route), nil
+}
+
+func (cur OpenAIWSSessionRoute) canAwaitPinnedRelease(c *gin.Context, frame []byte, thread string) bool {
+	binding := cur.bindingID()
+	if binding == "" || thread == "" || cur.confirmed() {
+		return false
+	}
+	kind, version, ok := strings.Cut(cur.Revision, "/")
+	if !ok || version == "" {
+		return false
+	}
+	switch kind {
+	case "legacy":
+	case "bridge", "compat":
+		var target string
+		target, version, ok = strings.Cut(version, "/")
+		if !ok || target != binding {
+			return false
+		}
+	default:
+		return false
+	}
+	if version == "" || strings.Contains(version, "/") {
+		return false
+	}
+	// Only native and managed bridge owners fence each business write.
+	// A strict/legacy writer can release without publishing a new revision.
+	parts := strings.Split(cur.Owner, "/")
+	if len(parts) != 3 || (parts[0] != "native" && parts[0] != "bridge") || parts[1] != binding || parts[2] == "" {
+		return false
+	}
+	return openAIWSReconnectThreadMatches(c, frame, thread) && gjson.GetBytes(frame, "store").Type == gjson.False &&
+		gjson.GetBytes(frame, "generate").Type != gjson.False && openAIWSIndependentFrame(frame, "", "")
 }
 
 // Keep these categories independent of user text, IDs and tool names.
@@ -274,23 +341,78 @@ func (r *openAIWSReconnectRoute) releaseIdleReader() error {
 	return nil
 }
 
+func (r *openAIWSReconnectRoute) needsCleanSocket() bool {
+	return r != nil && (r.freshTurn || r.lateBatch)
+}
+
+// A fast tool can return before its matching terminal is committed. Join
+// only that exact write and only for a full, attested next tool step. An
+// empty owner, a different completion or an old request is insufficient.
+func (r *openAIWSReconnectRoute) awaitToolCommit(ctx context.Context, c *gin.Context, frame []byte, thread string) *OpenAIWSSessionRoute {
+	turn := openAIWSReconnectTurnID(frame)
+	if turn == "" || !openAIWSReconnectThreadMatches(c, frame, thread) ||
+		gjson.GetBytes(frame, "store").Type != gjson.False || gjson.GetBytes(frame, "generate").Type == gjson.False {
+		return nil
+	}
+	nonce := r.observed.nativeWriteNonce(openAIWSRouteTurnDigest(turn))
+	if nonce == "" {
+		return nil
+	}
+	input := parseRawJSONView(frame).Get("input")
+	if !input.IsArray() {
+		return nil
+	}
+	kind := ""
+	input.ForEach(func(_, item gjson.Result) bool { kind = item.Get("type").Str; return true })
+	if kind != "function_call_output" && kind != "custom_tool_call_output" {
+		return nil
+	}
+	prefix := "native/" + r.observed.bindingID() + "/" + nonce + "/tools/"
+	committed := r.waitForOwnerExit(ctx, prefix)
+	if committed == nil {
+		return nil
+	}
+	batch := strings.TrimPrefix(committed.Revision, prefix)
+	if !openAIWSPinnedToolFrame(frame, batch) || ctx.Err() != nil {
+		return nil
+	}
+	return committed
+}
+
 // Cancellation only stops a local reader. Wait for the owner to actually
 // leave the shared store; neither a timeout nor a cache miss proves release.
 func (r *openAIWSReconnectRoute) waitForRelease(ctx context.Context) *OpenAIWSSessionRoute {
+	released := r.waitForOwnerExit(ctx, "")
+	if released != nil {
+		r.released.Store(true)
+	}
+	return released
+}
+
+func (r *openAIWSReconnectRoute) waitForOwnerExit(ctx context.Context, toolPrefix string) *OpenAIWSSessionRoute {
 	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
 	expected := r.observed
 	expected.Owner = ""
+	var seenCommit string
 	for delay := 10 * time.Millisecond; ctx.Err() == nil; delay = min(delay*2, 80*time.Millisecond) {
 		cur, err := r.store.readReconnectRoute(ctx, r.key)
 		if err != nil || ctx.Err() != nil {
 			return nil
 		}
-		if cur == expected {
-			r.released.Store(true)
-			return &cur
-		}
-		if cur != r.observed {
+		if toolPrefix != "" && strings.HasPrefix(cur.Revision, toolPrefix) {
+			if cur.bindingID() != expected.bindingID() || (cur.Owner != "" && cur.Owner != r.observed.Owner) ||
+				(seenCommit != "" && cur.Revision != seenCommit) {
+				return nil
+			}
+			seenCommit = cur.Revision
+			if cur.Owner == "" {
+				return &cur
+			}
+		} else if seenCommit != "" || cur != r.observed || cur.Owner == "" {
+			if toolPrefix == "" && cur == expected {
+				return &cur
+			}
 			return nil
 		}
 		select {
