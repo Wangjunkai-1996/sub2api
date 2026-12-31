@@ -307,6 +307,8 @@ func TestWSReconnectNative(t *testing.T) {
 		{"wrong stream", "1:7", []string{request}, []string{`{"type":"response.completed","stream_id":"other","response":{"id":"resp_B","status":"completed"}}`}, false},
 		{"lost text", "1:7", []string{request}, []string{`{"type":"response.output_text.delta","delta":"hello"}`}, false},
 		{"lost tool", "1:7", []string{request}, []string{`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"c","name":"edit","arguments":"{}"}}`}, false},
+		{"bound quota", "2:8", []string{request}, []string{`{"type":"error","error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`}, false},
+		{"bound failed quota", "2:8", []string{request}, []string{`{"type":"response.failed","response":{"id":"resp_B","status":"failed","error":{"code":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":120}}}`}, false},
 		{"first 429", "1:7", []string{request}, []string{`{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit exceeded"}}`}, false},
 		{"billed 429", "2:8", []string{request}, []string{`{"type":"error","status":429,"usage":{"input_tokens":42},"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit exceeded"}}`}, false},
 		{"failed", "1:7", []string{request}, []string{reject}, false},
@@ -324,7 +326,7 @@ func TestWSReconnectNative(t *testing.T) {
 			for _, event := range tc.events {
 				up.events = append(up.events, []byte(event))
 			}
-			if tc.name == "billed 429" {
+			if tc.name == "billed 429" || tc.name == "bound quota" {
 				up.events = append(up.events, []byte(reject))
 			}
 			blocked := strings.HasPrefix(tc.name, "blocked ")
@@ -353,6 +355,11 @@ func TestWSReconnectNative(t *testing.T) {
 				Credentials:    map[string]any{"access_token": "token-B", "chatgpt_account_id": "new-identity"},
 				Extra:          map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
 				SelectedEgress: &ResolvedAccountEgress{BindingID: "2:8", RouteID: 8},
+			}
+			var quotaRepo *oauth429RateLimitRepo
+			if tc.name == "bound quota" || tc.name == "bound failed quota" {
+				quotaRepo = &oauth429RateLimitRepo{}
+				svc.rateLimitService = NewRateLimitService(quotaRepo, nil, cfg, nil, nil)
 			}
 			if tc.name == "api key" || tc.name == "untracked" {
 				account.SelectedEgress = nil
@@ -469,6 +476,13 @@ func TestWSReconnectNative(t *testing.T) {
 					require.NotContains(t, string(event), "state-A")
 				} else {
 					require.Equal(t, gjson.Get(tc.events[i], "type").String(), gjson.GetBytes(event, "type").String())
+					if tc.name == "bound quota" || tc.name == "bound failed quota" {
+						require.Contains(t, string(event), "upstream_account_quota")
+						require.Contains(t, string(event), "上游线路")
+						require.NotContains(t, string(event), "usage_limit_reached")
+						require.NotContains(t, string(event), "The usage limit")
+						require.NotContains(t, string(event), "resets_in_seconds")
+					}
 				}
 			}
 			_ = client.CloseNow()
@@ -509,6 +523,13 @@ func TestWSReconnectNative(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			require.Len(t, up.writes, len(tc.events))
+			if quotaRepo != nil {
+				require.Equal(t, 1, quotaRepo.setRateLimitedCalls)
+				require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+				if tc.name == "bound failed quota" {
+					require.WithinDuration(t, time.Now().Add(120*time.Second), quotaRepo.lastRateLimitedUntil, 3*time.Second)
+				}
+			}
 			if lostTerminal {
 				require.Empty(t, usage)
 			} else if blocked {
@@ -538,7 +559,7 @@ func TestWSReconnectNative(t *testing.T) {
 					require.Equal(t, "resp_warm", up.lastWrite["previous_response_id"])
 				}
 			}
-			if blocked || tc.name == "billed 429" || tc.name == "warmup only" || tc.name == "unsafe after warmup" {
+			if blocked || quotaRepo != nil || tc.name == "billed 429" || tc.name == "warmup only" || tc.name == "unsafe after warmup" {
 				up.mu.Lock()
 				closed := up.closed
 				up.mu.Unlock()

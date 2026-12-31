@@ -1446,6 +1446,8 @@ const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
 type GatewayOpenAIWSConfig struct {
 	// NativeReconnectEnabled 只允许从支持版本校验的完整回复恢复。
 	NativeReconnectEnabled bool `mapstructure:"native_reconnect_enabled"`
+	// NativeQuotaCheck supports off, observe and enforce. No additional account reads in off mode.
+	NativeQuotaCheck string `mapstructure:"native_quota_check"`
 	// 蓝绿交接期间即使禁止跨账号，也要与另一槽共用版本校验和连接归属保护。
 	NativeRouteManaged bool `mapstructure:"-"`
 	// ModeRouterV2Enabled: 新版 WS mode 路由开关（默认 false；关闭时保持 legacy 行为）
@@ -2704,6 +2706,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.allow_store_recovery", false)
 	viper.SetDefault("gateway.openai_ws.ingress_previous_response_recovery_enabled", true)
 	viper.SetDefault("gateway.openai_ws.native_reconnect_enabled", true)
+	viper.SetDefault("gateway.openai_ws.native_quota_check", "off")
 	viper.SetDefault("gateway.openai_ws.store_disabled_conn_mode", "strict")
 	viper.SetDefault("gateway.openai_ws.store_disabled_force_new_conn", true)
 	viper.SetDefault("gateway.openai_ws.prewarm_generate_enabled", false)
@@ -3805,6 +3808,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIWS.MaxConnsPerAccount <= 0 {
 		return fmt.Errorf("gateway.openai_ws.max_conns_per_account must be positive")
+	}
+	switch c.Gateway.OpenAIWS.NativeQuotaCheck {
+	case "", "off", "observe", "enforce":
+	default:
+		return fmt.Errorf("gateway.openai_ws.native_quota_check must be off, observe or enforce")
 	}
 	if c.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds <= 0 {
 		return fmt.Errorf("gateway.openai_ws.client_first_message_timeout_seconds must be positive")

@@ -227,6 +227,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		promptCacheKey           string
 		previousResponseID       string
 		originalModel            string
+		requestModel             string
 		imageBillingModel        string
 		imageSizeTier            string
 		imageInputSize           string
@@ -546,6 +547,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			promptCacheKey:           promptCacheKey,
 			previousResponseID:       previousResponseID,
 			originalModel:            originalModel,
+			requestModel:             requestModel,
 			imageBillingModel:        imageBillingModel,
 			imageSizeTier:            imageSizeTier,
 			imageInputSize:           imageInputSize,
@@ -1453,6 +1455,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	var currentTurnReplayInputComplete bool
 	// Admission hooks and turn identity use the original client frame.
 	currentClientPayload := firstPayload.rawForHash
+	requestModel := firstPayload.requestModel
 	routeCompleted, attemptedWrite, discardLease := false, false, false
 	sendAndRelay := func(turn int, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string, requestedReasoningEffort *string, allowPrevResponseRecovery bool) (*OpenAIForwardResult, error) {
 		responseModelObserver := &upstreamResponseModelObserver{}
@@ -1486,11 +1489,27 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		var obs wsTurnObservation
-		if imageBillingModel == "" && (routeGuard != nil || attemptField != "") && gjson.GetBytes(payload, "generate").Type != gjson.False {
+		business := imageBillingModel == "" && gjson.GetBytes(payload, "generate").Type != gjson.False
+		if business && (routeGuard != nil || attemptField != "") {
 			obs = wsTurnObservation{attempt: kkaiattribution.WSAttemptTag(attemptField, turn), stage: "before_write", raw: "none", sent: "none", batch: "none"}
 			defer obs.finish()
 		}
 		routeCompleted, discardLease = false, false
+		// A long-lived socket must respect an active local scheduler block
+		// learned on another connection, even without per-write DB reads.
+		if business && turn > 1 && isOpenAIQuotaOAuthAccount(account) && s.nativeWSRuntimeBlocked(account) {
+			logOpenAIWSModeInfo("ingress_ws_quota mode=local outcome=runtime_blocked attempt=%s", obs.attempt)
+			return nil, routeUnavailable(routeGuard != nil && !routeGuard.migrating)
+		}
+		if mode := s.nativeWSQuotaMode(account); business && mode != "" {
+			reason := s.nativeWSWriteBlock(ctx, account, groupID, requestModel, gjson.GetBytes(upstreamPayload, "model").String())
+			if reason != "" {
+				logOpenAIWSModeInfo("ingress_ws_quota mode=%s outcome=%s attempt=%s", mode, reason, obs.attempt)
+				if mode == "enforce" {
+					return nil, routeUnavailable(reason != "read_failed" && routeGuard != nil && !routeGuard.migrating)
+				}
+			}
+		}
 		if routeGuard != nil {
 			// Snapshot the latest committed batch before this write marks the
 			// route uncertain. A subsequent step on B must never reuse A's proof.
@@ -1693,13 +1712,25 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			terminateOnRelayedError := false
+			quotaPath := ""
+			if routeGuard != nil && business && (eventType == "error" || eventType == "response.failed") {
+				quotaPath = nativeWSQuotaPath(account, mappedModel, eventType, upstreamMessage)
+				if quotaPath != "" {
+					discardLease = true
+					// Apply the original structured signal before any client write, even if it fails.
+					s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, nil, upstreamMessage, mappedModel)
+					logOpenAIWSModeInfo("ingress_ws_quota outcome=upstream_account_quota attempt=%s", obs.attempt)
+				}
+			}
 			// A guarded business write is never an invitation to change accounts.
 			// Keep the existing same-account protocol corrections for an explicit
 			// first-event rejection, without any acceptance or usage evidence.
 			if eventType == "error" {
-				blockCorrection := routeGuard != nil && (routeGuard.migrating || eventCount != 1 || responseID != "" || usage != (OpenAIUsage{}) ||
+				blockCorrection := routeGuard != nil && (quotaPath != "" || routeGuard.migrating || eventCount != 1 || responseID != "" || usage != (OpenAIUsage{}) ||
 					gjson.GetBytes(upstreamMessage, "response.usage").Exists() || gjson.GetBytes(upstreamMessage, "usage").Exists())
-				s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+				if quotaPath == "" {
+					s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+				}
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 				statusCode := openAIWSRejectedFieldRetryHTTPStatus(upstreamMessage)
 				if !blockCorrection && !wroteDownstream && statusCode == http.StatusBadRequest && rejectedFieldRetryState != nil {
@@ -1725,7 +1756,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						}
 					}
 				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
+				if quotaPath == "" {
+					s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
+				}
 				fallbackReason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 				if fallbackReason == openAIWSFallbackReasonInvalidEncryptedContent {
 					invalidEncryptedTracker.record(errMsgRaw)
@@ -1862,7 +1895,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				// 仍要按未改写的原始 payload 判定账号状态，这正是
 				// sanitizeOpenAICapacityShedErrorCodeForClient 注释里写明的前提。
 				clientMessage := upstreamMessage
-				if eventType == "error" || eventType == "response.failed" {
+				if quotaPath != "" {
+					clientMessage = nativeWSClientQuota(clientMessage, quotaPath)
+				} else if eventType == "error" || eventType == "response.failed" {
 					if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 						clientMessage = rewritten
 					}
@@ -1976,7 +2011,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if isTerminalEvent || terminateOnRelayedError {
 				terminalEvent := "error"
-				if isTerminalEvent {
+				if quotaPath == "response.error" {
+					terminalEvent = "response.failed"
+				} else if isTerminalEvent {
 					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				}
 				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
@@ -2942,6 +2979,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		currentPayload = nextPayload.payloadRaw
 		currentClientPayload = nextPayload.rawForHash
 		currentOriginalModel = nextPayload.originalModel
+		requestModel = nextPayload.requestModel
 		currentImageBillingModel = nextPayload.imageBillingModel
 		currentImageSizeTier = nextPayload.imageSizeTier
 		currentImageInputSize = nextPayload.imageInputSize

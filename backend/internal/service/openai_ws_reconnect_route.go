@@ -38,6 +38,7 @@ type openAIWSReconnectRoute struct {
 	released        atomic.Bool
 	alternate       atomic.Bool
 	freshTurn       bool
+	freshBlock      string
 }
 
 func openAIWSReconnectFromContext(ctx context.Context) *openAIWSReconnectRoute {
@@ -98,7 +99,14 @@ func (cur OpenAIWSSessionRoute) distinctTurnBinding(c *gin.Context, frame []byte
 // exact attempted binding. No migration, old socket or turn state is safe.
 func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, thread string) bool {
 	pin, ok := r.observed.distinctTurnBinding(c, frame, thread)
-	if !ok || !openAIWSReconnectInput(frame, "", "", strings.Contains(r.observed.Revision, "/interrupted/")) {
+	if !ok {
+		return false
+	}
+	if reason := openAIWSReconnectInputRejection(frame, "", "", strings.Contains(r.observed.Revision, "/interrupted/")); reason != "" {
+		r.freshBlock = reason
+		if reason == "invalid_fields" {
+			r.freshBlock = openAIWSReconnectBlockReason(frame, "")
+		}
 		return false
 	}
 	r.pin = pin
@@ -167,7 +175,7 @@ func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c
 	if (route.pin.RouteID != 0 && route.pin.bindingID() == "") ||
 		(strings.HasPrefix(current.Revision, "unconfirmed/") && !route.admitFreshTurn(c, frame, thread)) {
 		if _, distinct := current.distinctTurnBinding(c, frame, thread); distinct && ctx.Err() == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s %s input_reason=%s", route.attempt, wsObservedRoute(current, frame), route.freshBlock)
 			return ctx, ErrOpenAIWSFreshTurnNotSent
 		}
 		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed attempt=%s %s", route.attempt, wsObservedRoute(current, frame))

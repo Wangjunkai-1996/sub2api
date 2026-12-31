@@ -1296,7 +1296,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		notifyOpenAIAutoReset(account.ID)
 		if resetAt := s.calculateOpenAI429ResetTime(headers); resetAt != nil {
 			s.notifyAccountSchedulingBlocked(account, *resetAt, "429")
-			if err := s.accountRepo.SetRateLimited(ctx, account.ID, *resetAt); err != nil {
+			if err := s.persistOpenAI429Reset(ctx, account, *resetAt); err != nil {
 				slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 				return
 			}
@@ -1335,10 +1335,10 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		switch account.Platform {
 		case PlatformOpenAI:
 			// 尝试解析 OpenAI 的 usage_limit_reached 错误
-			if resetAt := parseOpenAIRateLimitResetTime(responseBody); resetAt != nil {
+			if resetAt := parseOpenAIResetTime(responseBody, isOpenAIQuotaOAuthAccount(account)); resetAt != nil {
 				resetTime := time.Unix(*resetAt, 0)
 				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
-				if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {
+				if err := s.persistOpenAI429Reset(ctx, account, resetTime); err != nil {
 					slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 					return
 				}
@@ -1404,6 +1404,20 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	slog.Info("account_rate_limited", "account_id", account.ID, "reset_at", resetAt)
 }
 
+// accountRateLimitExtender extends (never shrinks) an account-level
+// rate limit via the concrete repository (SetRateLimitedIfLater).
+type accountRateLimitExtender interface {
+	SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error
+}
+
+// A late OAuth 429 must not shorten another group's active cooldown.
+func (s *RateLimitService) persistOpenAI429Reset(ctx context.Context, account *Account, resetAt time.Time) error {
+	if extender, ok := s.accountRepo.(accountRateLimitExtender); ok && isOpenAIQuotaOAuthAccount(account) {
+		return extender.SetRateLimitedIfLater(ctx, account.ID, resetAt)
+	}
+	return s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
+}
+
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
 	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 	if !enabled {
@@ -1416,7 +1430,7 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
 	// 兜底时长只是猜测，不得缩短并发请求已写入的明确重置时间。
 	setRateLimited := s.accountRepo.SetRateLimited
-	if extender, ok := s.accountRepo.(ollamaCloudUsageRateLimitExtender); ok {
+	if extender, ok := s.accountRepo.(accountRateLimitExtender); ok {
 		setRateLimited = extender.SetRateLimitedIfLater
 	}
 	if err := setRateLimited(ctx, account.ID, resetAt); err != nil {
@@ -1908,19 +1922,33 @@ func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, accou
 //	  }
 //	}
 func parseOpenAIRateLimitResetTime(body []byte) *int64 {
+	return parseOpenAIResetTime(body, false)
+}
+
+// Only OpenAI OAuth consumes nested Responses quota events. Other providers
+// share the original parser and may use the same codes for other limits.
+func parseOpenAIResetTime(body []byte, quotaEvents bool) *int64 {
 	var parsed map[string]any
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil
 	}
 
 	errObj, ok := parsed["error"].(map[string]any)
+	if quotaEvents && !ok && parsed["type"] == "response.failed" {
+		response, _ := parsed["response"].(map[string]any)
+		errObj, ok = response["error"].(map[string]any)
+		if errObj["type"] != "usage_limit_reached" && errObj["code"] != "usage_limit_reached" {
+			return nil
+		}
+	}
 	if !ok {
 		return nil
 	}
 
 	// 检查是否为已知的账号用量限制类型。
 	errType, _ := errObj["type"].(string)
-	if errType != "usage_limit_reached" && errType != "rate_limit_exceeded" && errType != "GoUsageLimitError" {
+	quotaEvent := quotaEvents && (parsed["type"] == "error" || parsed["type"] == "response.failed") && errObj["code"] == "usage_limit_reached"
+	if !quotaEvent && errType != "usage_limit_reached" && errType != "rate_limit_exceeded" && errType != "GoUsageLimitError" {
 		return nil
 	}
 

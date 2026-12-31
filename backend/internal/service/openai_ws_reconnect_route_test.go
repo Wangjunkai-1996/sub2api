@@ -491,7 +491,7 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 	cfg := newWSFailLoudTestConfig()
 	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
 	newTask := strings.Replace(wsResumeFull, `"input"`, `"client_metadata":{"turn_id":"second","x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"second\"}"},"input"`, 1)
-	for _, name := range []string{"released", "first turn interrupted", "held", "changed owner", "changed revision", "changed binding", "read error", "cancelled", "same turn", "no prior turn", "wrong owner", "warmup", "tool result", "same turn tool", "busy tool", "idle tool", "private reference", "parent delta"} {
+	for _, name := range []string{"released", "first turn interrupted", "held", "changed owner", "changed revision", "changed binding", "read error", "cancelled", "same turn", "no prior turn", "wrong owner", "warmup", "tool result", "same turn tool", "busy tool", "idle tool", "tool followup", "missing output", "private reference", "parent delta"} {
 		t.Run(name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest("GET", "/", nil)
@@ -514,10 +514,18 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 				old.Owner = "native/901:43/active"
 			case "warmup":
 				frame = strings.Replace(frame, `"input":`, `"generate":false,"input":`, 1)
-			case "tool result", "same turn tool", "busy tool", "idle tool":
+			case "tool result", "same turn tool", "busy tool", "idle tool", "tool followup", "missing output":
 				frame = strings.Replace(frame, `{"role":"user","content":"next"}`, `{"role":"user","content":"next"},{"type":"function_call","name":"lookup","call_id":"call_x","arguments":"{}"},{"type":"function_call_output","call_id":"call_x","output":"ok"}`, 1)
 				if name == "same turn tool" {
 					frame = strings.ReplaceAll(frame, "second", "first")
+				}
+				if name == "tool followup" || name == "missing output" {
+					old.Owner = ""
+					if name == "tool followup" {
+						frame = strings.Replace(frame, `"output":"ok"}]`, `"output":"ok"},{"role":"user","content":"continue"}]`, 1)
+					} else {
+						frame = strings.Replace(frame, `,{"type":"function_call_output","call_id":"call_x","output":"ok"}`, "", 1)
+					}
 				}
 				if name == "idle tool" {
 					old.Owner = ""
@@ -554,7 +562,11 @@ func TestWSReconnectFreshTurnHandoff(t *testing.T) {
 			}
 			if name != "released" && name != "first turn interrupted" {
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-				if name == "tool result" || name == "idle tool" || name == "private reference" {
+				reasons := map[string]string{"tool result": "unverified_tool_batch", "idle tool": "unverified_tool_batch", "private reference": "private_or_referenced", "tool followup": "tool_followup_unverified", "missing output": "incomplete_tool_batch"}
+				if want, ok := reasons[name]; ok {
+					preview := openAIWSReconnectRoute{observed: next}
+					require.False(t, preview.admitFreshTurn(c, []byte(frame), "thread1"))
+					require.Equal(t, want, preview.freshBlock)
 					require.ErrorIs(t, err, ErrOpenAIWSFreshTurnNotSent)
 				} else {
 					require.NotErrorIs(t, err, ErrOpenAIWSFreshTurnNotSent)

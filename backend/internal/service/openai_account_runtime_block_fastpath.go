@@ -64,7 +64,7 @@ func classifyOpenAIOAuth429(headers http.Header, responseBody []byte) (openAIOAu
 	if resetAt := calculateOpenAI429ResetTime(headers); resetAt != nil {
 		return openAIOAuth429QuotaReset, resetAt
 	}
-	if resetUnix := parseOpenAIRateLimitResetTime(responseBody); resetUnix != nil {
+	if resetUnix := parseOpenAIResetTime(responseBody, true); resetUnix != nil {
 		resetAt := time.Unix(*resetUnix, 0)
 		return openAIOAuth429QuotaReset, &resetAt
 	}

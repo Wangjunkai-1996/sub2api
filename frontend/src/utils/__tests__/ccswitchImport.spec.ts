@@ -178,6 +178,7 @@ describe('ccswitchImport utils', () => {
     expect(payload.config).toContain(`model = "${OPENAI_CC_SWITCH_CODEX_MODEL}"`)
     expect(payload.config).toContain('wire_api = "responses"')
     expect(payload.config).toContain('\nsupports_websockets = false\n')
+    expect(payload.config).not.toContain('stream_max_retries')
     expect(payload.config).toContain('experimental_bearer_token = "sk-test"')
   })
 })
