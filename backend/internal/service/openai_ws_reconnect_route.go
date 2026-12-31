@@ -34,7 +34,6 @@ type openAIWSReconnectRoute struct {
 	observed        OpenAIWSSessionRoute
 	pin             OpenAIWSSessionRoute
 	sessionOnly     bool
-	legacyReceipts  bool
 	portable        bool
 	post            *openAIHTTPExecution
 	history         responsesHistory
@@ -223,15 +222,6 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, err
 	}
 	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
-	// During the reader rollout the previous fleet cannot interpret a
-	// Responses receipt. Keep legacy producers on their old wire format.
-	// An owner or receipt from the next fleet always needs the new guard,
-	// including after a rollback to this reader.
-	route.legacyReceipts = s.cfg.Gateway.OpenAIWS.NativeRouteManaged &&
-		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/")
-	if post && route.legacyReceipts {
-		return ctx, nil
-	}
 	if post {
 		route.post = &openAIHTTPExecution{
 			openAIWSRouteGuard: openAIWSRouteGuard{store: store, key: key, keys: key.routeKeys(), current: current, ttl: s.openAIWSSessionStickyTTL()},
