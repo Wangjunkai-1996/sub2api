@@ -306,6 +306,13 @@ func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecord
 }
 
 func responsesRouteError(c *gin.Context, err error, started bool, write func(*gin.Context, int, string, string, bool)) {
+	if !started && !c.Writer.Written() && errors.Is(err, service.ErrResponsesTurnUncertain) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+			"type": "invalid_request_error", "code": "responses_turn_unconfirmed",
+			"message": "The earlier request may have run. This duplicate was not sent. Check the previous result before starting a new turn.",
+		}})
+		return
+	}
 	if !started && !c.Writer.Written() && errors.Is(err, service.ErrResponsesTurnActive) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
 			"type": "invalid_request_error", "code": "responses_turn_active",

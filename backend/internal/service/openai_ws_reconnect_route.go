@@ -23,6 +23,10 @@ const openAIWSReconnectWait = 2 * time.Second
 // is still active. This never certifies anything about its eventual result.
 var ErrResponsesTurnActive = fmt.Errorf("active HTTP turn: %w", ErrOpenAIWSReconnectRejected)
 
+// The dispatch is no longer active and its remote outcome is unknown.
+// Never allow an automatic resubmission of the same turn.
+var ErrResponsesTurnUncertain = fmt.Errorf("unconfirmed HTTP delivery: %w", ErrOpenAIWSReconnectRejected)
+
 // The old turn remains unresolved. Only the new, distinct create was
 // refused before selection, so its caller may retry over HTTP.
 var ErrOpenAIWSFreshTurnNotSent = fmt.Errorf("%w: new turn not sent", ErrOpenAIWSReconnectRejected)
@@ -33,31 +37,40 @@ type openAIWSBridgeSelectionKey struct{}
 // Keep the observed revision until proxy admission. A scheduler preference
 // (including a shared parent session) is never a completion certificate.
 type openAIWSReconnectRoute struct {
-	attempt         string
-	key             openAIWSSessionPreemptKey
-	store           *defaultOpenAIWSStateStore
-	observed        OpenAIWSSessionRoute
-	pin             OpenAIWSSessionRoute
-	sessionOnly     bool
-	legacyReceipts  bool
-	portable        bool
-	post            *openAIHTTPExecution
-	history         responsesHistory
-	bridgeCandidate bool
-	released        atomic.Bool
-	alternate       atomic.Int64 // selected WS candidate, negative during selection
-	freshTurn       bool
-	pinnedBatch     string
-	checkedFrame    [sha256.Size]byte
-	inlineHistory   bool
-	freshBlock      string
+	attempt          string
+	key              openAIWSSessionPreemptKey
+	store            *defaultOpenAIWSStateStore
+	observed         OpenAIWSSessionRoute
+	pin              OpenAIWSSessionRoute
+	sessionOnly      bool
+	legacyReceipts   bool
+	legacyDispatch   bool
+	httpAffinityOnly bool
+	portable         bool
+	post             *openAIHTTPExecution
+	history          responsesHistory
+	bridgeCandidate  bool
+	released         atomic.Bool
+	alternate        atomic.Int64 // selected WS candidate, negative during selection
+	freshTurn        bool
+	pinnedBatch      string
+	checkedFrame     [sha256.Size]byte
+	inlineHistory    bool
+	freshBlock       string
 }
 
 // The proxy re-reads the version and owner before claim. Reuse a history
 // decision only for the identical client frame under that same version.
 func (r *openAIWSReconnectRoute) admitted(ctx context.Context, frame []byte) context.Context {
-	if r.post != nil && r.post.inputDigest.count > 0 && (r.history.publicDigest || r.history.pinnedOnly || r.history.publicClean > 0) {
-		r.post.inputDigest = historyInputDigest(r.key.sessionHash, frame, -1, true)
+	// A bound tool receipt may be selected only after the stream completes.
+	// Compute the same projection that a v2 reader will use, including on
+	// the very first POST, before appending any delivered commentary.
+	if r.post != nil && r.post.inputDigest.count > 0 && (r.httpAffinityOnly || r.history.publicDigest || r.history.pinnedOnly || r.history.publicClean > 0) {
+		projected := historyInputDigest(r.key.sessionHash, frame, -1, true)
+		if projected != r.post.inputDigest {
+			r.history.publicDigest = true
+		}
+		r.post.inputDigest = projected
 		if r.history.publicThrough > 0 || r.history.publicClean > 0 {
 			r.post.replayInput = frame
 		}
@@ -232,10 +245,19 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 	// Responses receipt. Keep legacy producers on their old wire format.
 	// An owner or receipt from the next fleet always needs the new guard,
 	// including after a rollback to this reader.
-	route.legacyReceipts = s.cfg.Gateway.OpenAIWS.NativeRouteManaged &&
-		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/")
+	route.legacyDispatch = s.cfg.Gateway.OpenAIWS.NativeRouteManaged
+	route.legacyReceipts = route.legacyDispatch &&
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/") && !current.dispatchMarker().http
 	if post && route.legacyReceipts {
 		return ctx, nil
+	}
+	// A full HTTP transcript with no attested predecessor is ordinary
+	// affinity, not evidence of a WS handoff. Preserve execution ownership
+	// and the original target. Only start a new recovery chain at an
+	// independent question, or continue an existing binding or tool proof.
+	if post && stateless && (current == (OpenAIWSSessionRoute{}) ||
+		(current.stateless() && !current.managedHistory() && !strings.Contains(current.Revision, "/tools/"))) {
+		route.httpAffinityOnly = !independentResponsesQuestion(frame)
 	}
 	lateHTTP := false
 	var noteIndex int
@@ -265,26 +287,7 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 			route.post.inputDigest = responsesInputDigest(scope, frame, -1)
 		}
 		if current != (OpenAIWSSessionRoute{}) && !current.confirmed() {
-			if current.Owner != "" || strings.HasSuffix(current.Revision, "/turn/"+openAIWSRouteTurnDigest(turn)) {
-				logOpenAIWSModeInfo("responses_route outcome=unresolved_write active=%t http=%t same_turn=%t tool_tail=%t stateless=%t",
-					current.Owner != "", strings.HasPrefix(current.Owner, "responses/"), strings.HasSuffix(current.Revision, "/turn/"+openAIWSRouteTurnDigest(turn)), endsInToolResult(frame), stateless)
-				return ctx, ErrOpenAIWSReconnectRejected
-			}
-			// An interrupted or legacy write cannot authorize sending private
-			// history or an unresolved tool result to a new target. A genuinely
-			// independent question still uses ordinary HTTP admission.
-			check := openAIWSHistoryCheck{initial: true}
-			invalid := check.rejection(frame, "", "") != ""
-			if current.bindingID() != "" && (invalid || check.stripHistory || check.publicDecorated ||
-				(current.managedHistory() && !independentResponsesQuestion(frame))) {
-				logOpenAIWSModeInfo("responses_route outcome=unconfirmed_history")
-				return ctx, ErrOpenAIWSReconnectRejected
-			}
-			route.pin = OpenAIWSSessionRoute{}
-			if invalid {
-				route.post.inputDigest = responsesInputProof{}
-			}
-			return route.admitted(ctx, frame), nil
+			return route.admitUnconfirmedHTTP(ctx, frame, stateless)
 		}
 	}
 	if current == (OpenAIWSSessionRoute{}) {
@@ -427,6 +430,41 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 	return route.admitted(ctx, frame), nil
 }
 
+// Keep target affinity separate from execution evidence. A preference alone
+// can restrict an account but cannot certify its delivery or authorize a move.
+func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, frame []byte, stateless bool) (context.Context, error) {
+	cur := r.observed
+	marker := cur.dispatchMarker()
+	same := strings.HasSuffix(cur.Revision, "/turn/"+openAIWSRouteTurnDigest(r.post.turnID))
+	if cur.Owner != "" || same {
+		if cur.Owner == "" && marker.http {
+			logOpenAIWSModeInfo("responses_route outcome=previous_delivery_unknown")
+			return ctx, ErrResponsesTurnUncertain
+		}
+		logOpenAIWSModeInfo("responses_route outcome=unresolved_write active=%t http=%t same_turn=%t tool_tail=%t stateless=%t", cur.Owner != "", strings.HasPrefix(cur.Owner, "responses/"), same, endsInToolResult(frame), stateless)
+		return ctx, ErrOpenAIWSReconnectRejected
+	}
+	check := openAIWSHistoryCheck{initial: true}
+	valid := check.rejection(frame, "", "") == ""
+	independent := independentResponsesQuestion(frame) && valid
+	// A distinct complete transcript may continue on a known origin. Do
+	// not inherit a previous tool, an unverified cleanup or an old socket.
+	origin := cur.idleLegacyBinding() || (marker.nativeOrigin && cur.cleanupReceipt() == "")
+	if stateless && valid && !independent && origin {
+		r.httpAffinityOnly = true
+		return r.admitted(ctx, frame), nil
+	}
+	if (marker.http && !independent) || (cur.bindingID() != "" && (!valid || check.stripHistory || check.publicDecorated || (cur.managedHistory() && !independent))) {
+		logOpenAIWSModeInfo("responses_route outcome=unconfirmed_history")
+		return ctx, ErrOpenAIWSReconnectRejected
+	}
+	r.pin = OpenAIWSSessionRoute{}
+	if !valid {
+		r.post.inputDigest = responsesInputProof{}
+	}
+	return r.admitted(ctx, frame), nil
+}
+
 // Verify the history once, before selection. A private batch can prove
 // continuity on its original binding, never permission to move.
 func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch string) error {
@@ -454,7 +492,16 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s attempt=%s", reason, r.attempt)
 			return nil
 		}
-		if strings.Contains(batch, "/inline/") {
+		// Only HTTP receipts can authenticate earlier non-WS transitions.
+		// A failed match still follows the normal stricter path below.
+		var local openAIWSHistoryCheck
+		var attested bool
+		if boundLabels && (reason == "invalid_history_item" || reason == "invalid_item_id") {
+			local, attested = checkDeliveredHTTPBatch(frame, batch)
+		}
+		if attested {
+			check, prefix = local, local.deliveredPrefix
+		} else if strings.Contains(batch, "/inline/") {
 			if !check.pinnedTools(frame, batch) {
 				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=inline_batch_rejected reason=%s invalid=%s", reason, check.invalid)
 				return ErrOpenAIWSReconnectRejected
@@ -470,8 +517,9 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 			if !stateless && !native {
 				return ErrOpenAIWSReconnectRejected
 			}
-			if why := check.rejection(frame, "", batch); why != "" || !check.inline || (native && check.prefixItems <= 0) {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=tool_batch_rejected reason=%s pinned_reason=%s inline=%t", reason, why, check.inline)
+			why := check.rejection(frame, "", batch)
+			if why != "" || !check.inline || (native && check.prefixItems <= 0) {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=tool_batch_rejected reason=%s pinned_reason=%s inline=%t tool_tail=%t", reason, why, check.inline, endsInToolResult(frame))
 				return ErrOpenAIWSReconnectRejected
 			}
 			prefix = check.prefixItems
@@ -491,6 +539,9 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=prefix_rejected")
 			return ErrOpenAIWSReconnectRejected
 		}
+	}
+	if check.deliveredPrefix > 0 {
+		logOpenAIWSModeInfo("responses_route outcome=attested_prefix_verified")
 	}
 	if check.usedBoundLabel {
 		// The validation copy removed direct IDs. The original prefix,
