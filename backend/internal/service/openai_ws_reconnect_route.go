@@ -34,6 +34,7 @@ type openAIWSReconnectRoute struct {
 	observed        OpenAIWSSessionRoute
 	pin             OpenAIWSSessionRoute
 	sessionOnly     bool
+	legacyReceipts  bool
 	portable        bool
 	post            *openAIHTTPExecution
 	history         responsesHistory
@@ -222,7 +223,23 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, err
 	}
 	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	// During the reader rollout the previous fleet cannot interpret a
+	// Responses receipt. Keep legacy producers on their old wire format.
+	// An owner or receipt from the next fleet always needs the new guard,
+	// including after a rollback to this reader.
+	route.legacyReceipts = s.cfg.Gateway.OpenAIWS.NativeRouteManaged &&
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/")
+	if post && route.legacyReceipts {
+		return ctx, nil
+	}
+	lateHTTP := false
 	if post {
+		if stateless && strings.HasPrefix(current.Owner, "responses/") && endsInToolResult(frame) {
+			if completed := route.awaitHTTPToolCommit(ctx, turn); completed != nil {
+				current, route.observed, route.pin = *completed, *completed, *completed
+				lateHTTP = true
+			}
+		}
 		route.post = &openAIHTTPExecution{
 			openAIWSRouteGuard: openAIWSRouteGuard{store: store, key: key, keys: key.routeKeys(), current: current, ttl: s.openAIWSSessionStickyTTL()},
 			turnID:             turn, replaySafe: openAIResetReplaySafeTools(frame),
@@ -232,7 +249,8 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		}
 		if current != (OpenAIWSSessionRoute{}) && !current.confirmed() {
 			if current.Owner != "" || strings.HasSuffix(current.Revision, "/turn/"+openAIWSRouteTurnDigest(turn)) {
-				logOpenAIWSModeInfo("responses_route outcome=unresolved_write active=%t", current.Owner != "")
+				logOpenAIWSModeInfo("responses_route outcome=unresolved_write active=%t http=%t same_turn=%t tool_tail=%t stateless=%t",
+					current.Owner != "", strings.HasPrefix(current.Owner, "responses/"), strings.HasSuffix(current.Revision, "/turn/"+openAIWSRouteTurnDigest(turn)), endsInToolResult(frame), stateless)
 				return ctx, ErrOpenAIWSReconnectRejected
 			}
 			// An interrupted or legacy write cannot authorize sending private
@@ -329,6 +347,14 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		if err := route.checkHistory(frame, version, batch); err != nil {
 			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=history_rejected post=%t receipt=%t tools=%t pinned=%t", post, current.stateless(), batch != "", current.pinnedHistory())
 			return ctx, err
+		}
+		if lateHTTP {
+			// All ordinary batch, prefix and history checks above still apply.
+			// An overlapping continuation may only use the confirmed binding.
+			route.pinnedBatch, route.portable = batch, false
+			route.history.pinnedOnly, route.post.verifiedPinned = true, true
+			route.history.onMove = 0
+			logOpenAIWSModeInfo("responses_route outcome=late_http_tool_verified")
 		}
 		route.bridgeCandidate = !post && route.portable && batch == "" && s.openAIWSHTTPBridgeEnabled() &&
 			s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled && s.httpUpstream != nil && openAIWSBridgeResumeInput(frame)
@@ -550,6 +576,41 @@ func (r *openAIWSReconnectRoute) needsCleanSocket() bool {
 	return r != nil && (r.freshTurn || r.pinnedBatch != "" || (r.portable && r.observed.stateless()))
 }
 
+func endsInToolResult(frame []byte) bool {
+	input := parseRawJSONView(frame).Get("input")
+	if !input.IsArray() {
+		return false
+	}
+	kind := ""
+	input.ForEach(func(_, item gjson.Result) bool { kind = item.Get("type").Str; return true })
+	return kind == "function_call_output" || kind == "custom_tool_call_output"
+}
+
+// Only join the same HTTP dispatch or its already committed receipt.
+// An owner disappearing without a matching commit grants no permission.
+// The caller must revalidate the entire input and CAS the released version.
+func (r *openAIWSReconnectRoute) awaitHTTPToolCommit(ctx context.Context, turn string) *OpenAIWSSessionRoute {
+	digest := openAIWSRouteTurnDigest(turn)
+	var completed *OpenAIWSSessionRoute
+	if r.observed.stateless() && r.observed.confirmed() {
+		if !strings.Contains(r.observed.Revision, "/tools/"+digest+"/") {
+			return nil
+		}
+		completed = r.waitForOwnerExit(ctx, "", "")
+	} else {
+		target, nonce := r.observed.httpToolWrite(digest)
+		if nonce == "" {
+			return nil
+		}
+		completed = r.waitForOwnerExit(ctx, "responses/"+target+"/"+nonce+"/", target)
+	}
+	if completed == nil || ctx.Err() != nil || !completed.stateless() || !completed.confirmed() ||
+		!strings.Contains(completed.Revision, "/tools/"+digest+"/") {
+		return nil
+	}
+	return completed
+}
+
 // A fast tool can return before its matching terminal is committed. Join
 // only that exact write and only for a full, attested next tool step. An
 // empty owner, a different completion or an old request is insufficient.
@@ -563,17 +624,11 @@ func (r *openAIWSReconnectRoute) awaitToolCommit(ctx context.Context, c *gin.Con
 	if nonce == "" {
 		return nil
 	}
-	input := parseRawJSONView(frame).Get("input")
-	if !input.IsArray() {
-		return nil
-	}
-	kind := ""
-	input.ForEach(func(_, item gjson.Result) bool { kind = item.Get("type").Str; return true })
-	if kind != "function_call_output" && kind != "custom_tool_call_output" {
+	if !endsInToolResult(frame) {
 		return nil
 	}
 	prefix := "native/" + r.observed.bindingID() + "/" + nonce + "/tools/"
-	committed := r.waitForOwnerExit(ctx, prefix)
+	committed := r.waitForOwnerExit(ctx, prefix, r.observed.bindingID())
 	if committed == nil {
 		return nil
 	}
@@ -587,14 +642,14 @@ func (r *openAIWSReconnectRoute) awaitToolCommit(ctx context.Context, c *gin.Con
 // Cancellation only stops a local reader. Wait for the owner to actually
 // leave the shared store; neither a timeout nor a cache miss proves release.
 func (r *openAIWSReconnectRoute) waitForRelease(ctx context.Context) *OpenAIWSSessionRoute {
-	released := r.waitForOwnerExit(ctx, "")
+	released := r.waitForOwnerExit(ctx, "", "")
 	if released != nil {
 		r.released.Store(true)
 	}
 	return released
 }
 
-func (r *openAIWSReconnectRoute) waitForOwnerExit(ctx context.Context, toolPrefix string) *OpenAIWSSessionRoute {
+func (r *openAIWSReconnectRoute) waitForOwnerExit(ctx context.Context, toolPrefix, commitBinding string) *OpenAIWSSessionRoute {
 	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
 	expected := r.observed
@@ -606,7 +661,7 @@ func (r *openAIWSReconnectRoute) waitForOwnerExit(ctx context.Context, toolPrefi
 			return nil
 		}
 		if toolPrefix != "" && strings.HasPrefix(cur.Revision, toolPrefix) {
-			if cur.bindingID() != expected.bindingID() || (cur.Owner != "" && cur.Owner != r.observed.Owner) ||
+			if cur.bindingID() != commitBinding || (cur.Owner != "" && cur.Owner != r.observed.Owner) ||
 				(seenCommit != "" && cur.Revision != seenCommit) {
 				return nil
 			}

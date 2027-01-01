@@ -1197,3 +1197,124 @@ func TestResponsesReselectBeforeDispatch(t *testing.T) {
 		})
 	}
 }
+
+// Freeze the second handler immediately after its atomic read. Deliver the
+// previous terminal, commit and release before letting admission proceed.
+func TestResponsesPendingToolHandoff(t *testing.T) {
+	for _, name := range []string{
+		"first", "active", "committed", "inline", "migrated",
+		"changed_prefix", "changed_tool", "another_turn", "duplicate", "another_write",
+		"lost_owner", "missing_batch", "canceled", "no_release", "changed_owner", "wrong_binding",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			cache := &responsesSnapshotBarrier{f.cache, make(chan struct{}, 64), make(chan struct{})}
+			f.svc.cache = cache
+			close(cache.start)
+			if name == "first" {
+				f.cache.route = OpenAIWSSessionRoute{}
+			}
+			if name == "migrated" {
+				f.exhaust()
+			}
+			ctx, _, account, finish := f.selectHTTP(t, handoffPost)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r.attemptBody(account, []byte(handoffPost)))
+			require.NoError(t, r.post.dispatch(ctx))
+			d := newResponsesStreamDelivery(ctx)
+			frames := handoffToolEvents(name == "inline")
+			if name == "missing_batch" {
+				frames = []string{handoffFinal}
+			}
+			for _, event := range frames {
+				d.observe(gjson.Get(event, "type").Str, []byte(event))
+			}
+			require.True(t, d.completed)
+			body := handoffPrefix + handoffQuestion + "," + wsPinnedTool + "," + handoffResult + "]}"
+			switch name {
+			case "committed":
+				d.commit(ctx)
+			case "inline":
+				body = handoffResume
+			case "changed_prefix":
+				body = strings.Replace(body, "edit", "changed", 1)
+			case "changed_tool":
+				body = strings.ReplaceAll(body, "old", "other")
+			case "another_turn":
+				body = strings.Replace(body, "step", "other", 1)
+			case "duplicate":
+				body = handoffPost
+			}
+			// A compatibility reader may receive the original writer's continuation.
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			cache.ready = make(chan struct{}, 64)
+			cache.start = make(chan struct{})
+			next, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			client := f.request("POST")
+			type admission struct {
+				ctx    context.Context
+				finish func()
+				err    error
+			}
+			result := make(chan admission, 1)
+			go func() {
+				x, done, err := f.svc.BeginOpenAIHTTPResponses(next, client, []byte(body))
+				result <- admission{x, done, err}
+			}()
+			select {
+			case <-cache.ready:
+			case <-time.After(time.Second):
+				close(cache.start)
+				t.Fatal("missing admission read")
+			}
+			if name == "another_write" {
+				require.NoError(t, r.post.beforeWrite(ctx, false, "step"))
+			}
+			if name != "committed" && name != "lost_owner" {
+				d.commit(ctx)
+			}
+			if name == "changed_owner" {
+				other := r.post.current
+				other.Owner = "responses/00000000-0000-4000-a000-000000000001"
+				require.NoError(t, r.post.swap(ctx, other))
+			}
+			if name == "wrong_binding" {
+				f.cache.route.RouteID++
+			}
+			if name != "no_release" {
+				finish()
+			}
+			if name == "canceled" {
+				cancel()
+			}
+			close(cache.start)
+			got := <-result
+			if got.finish != nil {
+				defer got.finish()
+			}
+			switch name {
+			case "first", "active", "committed", "inline", "migrated":
+				require.NoError(t, got.err)
+				joined := openAIHTTPRoute(got.ctx)
+				require.NotNil(t, joined)
+				require.Equal(t, account.ID, joined.pin.AccountID)
+				require.True(t, joined.requiresBoundSelection())
+				require.False(t, joined.canMove())
+				require.Equal(t, body, string(joined.attemptBody(account, []byte(body))))
+				require.Len(t, f.cache.owners, 1)
+			default:
+				if name == "canceled" {
+					require.True(t, errors.Is(got.err, context.Canceled) || errors.Is(got.err, ErrOpenAIWSReconnectRejected))
+				} else {
+					require.ErrorIs(t, got.err, ErrOpenAIWSReconnectRejected)
+				}
+				if name == "no_release" || name == "changed_owner" {
+					require.Len(t, f.cache.owners, 1)
+				} else {
+					require.Empty(t, f.cache.owners)
+				}
+			}
+		})
+	}
+}
