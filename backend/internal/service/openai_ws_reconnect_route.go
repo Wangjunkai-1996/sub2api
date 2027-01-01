@@ -39,6 +39,7 @@ type openAIWSReconnectRoute struct {
 	observed        OpenAIWSSessionRoute
 	pin             OpenAIWSSessionRoute
 	sessionOnly     bool
+	legacyReceipts  bool
 	portable        bool
 	post            *openAIHTTPExecution
 	history         responsesHistory
@@ -227,6 +228,15 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, err
 	}
 	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	// During the reader rollout the previous fleet cannot interpret a
+	// Responses receipt. Keep legacy producers on their old wire format.
+	// An owner or receipt from the next fleet always needs the new guard,
+	// including after a rollback to this reader.
+	route.legacyReceipts = s.cfg.Gateway.OpenAIWS.NativeRouteManaged &&
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/")
+	if post && route.legacyReceipts {
+		return ctx, nil
+	}
 	lateHTTP := false
 	var noteIndex int
 	if post {
@@ -647,7 +657,7 @@ func responsesToolNote(frame []byte) int {
 // retries. The writer may still be draining after a disconnect. Never take
 // its lease, replay its output or assume these are identical requests.
 func (r *openAIWSReconnectRoute) activeHTTPWrite(ctx context.Context, turn string) bool {
-	if _, nonce := r.observed.httpToolWrite(openAIWSRouteTurnDigest(turn)); nonce == "" {
+	if _, nonce := r.observed.httpDispatch(openAIWSRouteTurnDigest(turn)); nonce == "" {
 		return false
 	}
 	select {

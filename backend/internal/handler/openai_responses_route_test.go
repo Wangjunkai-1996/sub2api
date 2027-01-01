@@ -258,13 +258,17 @@ func TestResponsesRequestLifetime(t *testing.T) {
 }
 
 func TestResponsesExecutionAtEntry(t *testing.T) {
-	for _, scenario := range []string{"queue", "afterFailure", "differentTurn", "changedInput", "string", "headerOnly", "omittedStore", "apiBound", "apiBoundString", "apiBoundFile", "crossMode"} {
+	for _, scenario := range []string{"queue", "afterFailure", "differentTurn", "changedInput", "apiFirst", "apiNewTurn", "apiOutput", "string", "headerOnly", "omittedStore", "apiBound", "apiBoundString", "apiBoundFile", "crossMode"} {
 		t.Run(scenario, func(t *testing.T) {
 			server := miniredis.RunT(t)
 			cache := redis.NewClient(&redis.Options{Addr: server.Addr()})
 			t.Cleanup(func() { _ = cache.Close() })
 			peer := &responsesRetryPeer{scenario: scenario, server: server}
-			h, router := continuationGatewayWithRepo(t, responsesAccounts(scenario), peer, cache, true)
+			accounts := responsesAccounts(scenario)
+			if scenario == "apiNewTurn" || scenario == "apiOutput" {
+				accounts = responsesAccounts("apiFirst")
+			}
+			h, router := continuationGatewayWithRepo(t, accounts, peer, cache, true)
 			h.maxAccountSwitches = 2
 			ctx := context.WithValue(t.Context(), ctxkey.NewAPIUserID, int64(1))
 			ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, int64(2))
@@ -346,12 +350,14 @@ func TestResponsesExecutionAtEntry(t *testing.T) {
 			}
 			expected := http.StatusConflict
 			switch scenario {
-			case "differentTurn":
+			case "differentTurn", "apiNewTurn":
 				body = strings.ReplaceAll(body, "step", "other")
+			case "apiOutput":
+				body = strings.Replace(body, `"content":"question"}`, `"content":"question"},{"type":"function_call","name":"lookup","arguments":"{}","call_id":"next"},{"type":"function_call_output","call_id":"next","output":"text"}`, 1)
 			case "changedInput":
 				body = strings.ReplaceAll(body, "question", "new input")
 				expected = http.StatusBadRequest
-			case "queue", "afterFailure":
+			case "queue", "afterFailure", "apiFirst":
 				expected = http.StatusBadRequest
 			}
 			second := post(body)

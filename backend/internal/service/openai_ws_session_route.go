@@ -191,7 +191,7 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 			next.RouteID = 0
 		}
 		r := openAIWSReconnectFromContext(ctx)
-		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && r.history.pinnedOnly)
+		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly)
 		if turnID != "" && !g.compat {
 			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
 		}
@@ -270,6 +270,18 @@ func (r OpenAIWSSessionRoute) nativeWriteNonce(turnDigest string) string {
 // Preserve the per-dispatch nonce only in the matching tool receipt. Never
 // use the owner itself as a nonce: one handler may attempt several writes.
 func (r OpenAIWSSessionRoute) httpToolWrite(turnDigest string) (target, nonce string) {
+	target, nonce = r.httpDispatch(turnDigest)
+	if target == "" {
+		// An unbound write cannot certify tool delivery or migration.
+		return "", ""
+	}
+	return target, nonce
+}
+
+// Ordinary API-key writes use the same owner and nonce but do not have
+// an OAuth egress binding. They prove only that a dispatch is in flight.
+// An empty nonce always means that the marker could not be verified.
+func (r OpenAIWSSessionRoute) httpDispatch(turnDigest string) (target, nonce string) {
 	owner, ok := strings.CutPrefix(r.Owner, "responses/")
 	parts := strings.Split(r.Revision, "/")
 	if !ok || len(owner) != 36 || uuid.Validate(owner) != nil || len(parts) != 5 || parts[0] != "unconfirmed" ||
@@ -277,7 +289,13 @@ func (r OpenAIWSSessionRoute) httpToolWrite(turnDigest string) (target, nonce st
 		return "", ""
 	}
 	id, _, _ := strings.Cut(strings.TrimPrefix(parts[2], "pinned-"), "~")
-	if _, _, ok := parseStableAccountEgressBindingID(parts[1]); !ok || len(id) != 36 || uuid.Validate(id) != nil {
+	if len(id) != 36 || uuid.Validate(id) != nil {
+		return "", ""
+	}
+	if parts[1] == "" && parts[2] == id {
+		return "", id
+	}
+	if _, _, ok := parseStableAccountEgressBindingID(parts[1]); !ok {
 		return "", ""
 	}
 	return parts[1], id
