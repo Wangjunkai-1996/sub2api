@@ -56,23 +56,32 @@ func continueOnOriginal(t *testing.T, f *handoffFixture, body string) string {
 func TestResponsesRollingReader(t *testing.T) {
 	f, body := startResponsesContinuation(t, wsPinnedReason)
 	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+	before := f.cache.route
+	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+	require.NoError(t, err)
+	require.Nil(t, openAIHTTPRoute(ctx))
+	done()
+	require.Equal(t, before, f.cache.route)
+
+	// Emulate the next producer, then return to the managed reader.
+	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
 	next := continueOnOriginal(t, f, body)
 	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
 	require.True(t, f.cache.route.stateless())
 	require.True(t, f.cache.route.pinnedHistory())
-	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
+	ctx, done, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
 	require.NoError(t, err)
 	defer done()
 	require.NotNil(t, openAIHTTPRoute(ctx))
 	require.False(t, openAIHTTPRoute(ctx).canMove())
 	require.True(t, openAIHTTPRoute(ctx).history.pinnedOnly)
-	// The preceding reader understands the typed dispatch marker.
+	// The preceding slot must understand an outstanding HTTP write.
 	e := openAIHTTPRoute(ctx).post
 	e.target = f.cache.route.bindingID()
 	require.NoError(t, e.dispatch(ctx))
 	m := f.cache.route.dispatchMarker()
 	require.NotEmpty(t, m.nonce)
-	require.True(t, m.http)
+	require.False(t, m.http)
 	e.refused(ctx)
 	_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
 	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
@@ -413,7 +422,7 @@ func TestResponsesOriginReceipt(t *testing.T) {
 			f := newHandoffFixture(t)
 			f.exhaust()
 			f.cache.route = OpenAIWSSessionRoute{}
-			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
 			prior := handoffPrefix + handoffQuestion + "," + tc.history + wsPinnedFinal + "," + handoffQuestion
 			f.post(t, prior+"]}", handoffToolEvents(tc.inline))
 			require.True(t, f.cache.route.confirmed())
@@ -569,6 +578,79 @@ func TestResponsesLegacyDispatchFence(t *testing.T) {
 			require.False(t, openAIHTTPRoute(next).post.verifiedPinned)
 			release()
 			require.Equal(t, before, f.cache.route)
+		})
+	}
+}
+
+// A completed earlier tool exchange in a new task is not an instruction
+// to repeat that exchange or to forward private history to a new account.
+func TestResponsesClosedTaskOnOrigin(t *testing.T) {
+	for _, mode := range []string{"no_batch", "search", "ordinary", "inline"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.exhaust()
+			f.cache.route = OpenAIWSSessionRoute{}
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
+			prior := handoffPrefix + handoffQuestion + "," + wsPinnedFinal + "," + handoffQuestion
+			f.post(t, prior+"]}", handoffToolEvents(mode == "inline"))
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			version, batch, ok := strings.Cut(f.cache.route.Revision, "/tools/")
+			require.True(t, ok)
+			require.True(t, f.cache.route.pinnedHistory())
+			if mode == "no_batch" || mode == "search" {
+				f.cache.route.Revision = version
+			}
+			before := f.cache.route
+			base := strings.Replace(handoffPrefix, "step", "second", 1) + `{"role":"user","content":"earlier"},`
+			history := wsPinnedReason + ","
+			if mode == "search" {
+				history += `{"type":"web_search_call","status":"completed","id":"ws_test","action":{"type":"search","query":"find"}},`
+			}
+			if mode == "ordinary" || mode == "inline" {
+				history += wsPinnedTool + "," + handoffResult + ","
+			}
+			body := base + history + wsPinnedFinal + "," + handoffQuestion + "]}"
+			ctx, release, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.True(t, r.httpAffinityOnly)
+			require.False(t, r.post.verifiedPinned)
+			require.True(t, RequiresOpenAIResponsesBinding(ctx))
+			require.False(t, r.canMove())
+			require.False(t, r.allowsTarget("901:42"))
+			require.False(t, r.allowsTarget("902:42"))
+			require.True(t, r.allowsTarget("902:43"))
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			release()
+			require.Equal(t, before, f.cache.route)
+			invalid := []string{
+				strings.Replace(body, wsPinnedFinal+",", "", 1),
+				strings.Replace(body, wsPinnedReason, `{"type":"item_reference","id":"rs_1"}`, 1),
+				strings.Replace(body, handoffQuestion, wsPinnedTool, 1),
+				strings.Replace(body, handoffQuestion, wsPinnedTool+","+handoffResult, 1),
+			}
+			if strings.Contains(before.Revision, "/tools/") {
+				invalid = append(invalid, strings.Replace(body, "second", "step", 1), strings.Replace(body, wsPinnedTool+","+handoffResult+",", "", 1), strings.Replace(body, `"arguments":"{}"`, `"arguments":"[]"`, 1))
+				if mode == "inline" {
+					invalid = append(invalid, strings.Replace(body, "opaque", "changed", 1))
+				}
+			}
+			for i, bad := range invalid {
+				require.NotEqual(t, body, bad)
+				_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(bad))
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected, "case %d", i)
+				require.Equal(t, before, f.cache.route)
+			}
+			f.cache.route.Revision = strings.Replace(version, "v2:true:0:", "v2:true:1:", 1) + "/tools/" + batch
+			require.NotEmpty(t, f.cache.route.cleanupReceipt())
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			f.cache.route = before
+			f.post(t, body, []string{handoffFinal})
+			require.EqualValues(t, 902, f.cache.route.AccountID)
+			require.Empty(t, f.cache.owners)
 		})
 	}
 }

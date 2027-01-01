@@ -151,6 +151,7 @@ type openAIWSHistoryCheck struct {
 	cleanThrough    int
 	prefixItems     int
 	deliveredPrefix int
+	originalTask    bool
 	afterStop       bool
 	pinned          bool
 	inline          bool
@@ -283,7 +284,7 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 			if kind == "additional_tools" {
 				local = openAIWSDeclarationID.MatchString(id.Str)
 			}
-			if !local && check.boundLabels && responsesBoundLabel(item) && (kind != "web_search_call" || int(index.Int()) < check.deliveredPrefix) {
+			if !local && check.boundLabels && responsesBoundLabel(item) && (kind != "web_search_call" || check.originalTask || int(index.Int()) < check.deliveredPrefix) {
 				local, check.usedBoundLabel = true, true
 			}
 			if !local || hasDuplicateJSONObjectKeys(item) {
@@ -396,6 +397,12 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 				reply, awaitingReply = false, true
 			}
 			return (check.afterStop || check.inline) && user && pending == 0
+		case "web_search_call":
+			if !check.originalTask || !user || pending != 0 || item.Get("status").Str != "completed" ||
+				!item.Get("action").IsObject() || !openAIWSOnlyFields(item, "type", "status", "action") {
+				return false
+			}
+			reply, awaitingReply = false, true
 		case "additional_tools":
 			// A declaration is neither history nor a tool result. Accept the
 			// Codex prefix only. Never splice declarations into a pending turn.
@@ -947,6 +954,58 @@ func historyInputDigest(scope string, raw []byte, limit int, public bool) respon
 		return p.count != limit
 	})
 	return p
+}
+
+// A task must end in a new user question after complete history. The
+// ordinary validator checks every field, reference, call and output pair.
+// Never abandon an outstanding tool receipt by omitting its calls: the
+// original batch must be present, closed and from a different turn.
+func closedHTTPTask(frame []byte, turn, batch string) bool {
+	input := parseRawJSONView(frame).Get("input")
+	n := int(input.Get("#").Int())
+	if n < 1 || turn == "" || input.Get(fmt.Sprintf("%d.role", n-1)).Str != "user" {
+		return false
+	}
+	check := openAIWSHistoryCheck{initial: true, boundLabels: true, originalTask: true}
+	if check.rejection(frame, "", "") != "" {
+		return false
+	}
+	if batch == "" {
+		return true
+	}
+	previous, want, ok := strings.Cut(batch, "/")
+	if !ok || len(previous) != 64 || previous == openAIWSRouteTurnDigest(turn) {
+		return false
+	}
+	inline := strings.Contains(want, "/inline/")
+	var d openAIWSToolDelivery
+	matched := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		switch item.Get("type").Str {
+		case "reasoning":
+			d = openAIWSToolDelivery{}
+			if inline {
+				d.add(item)
+			}
+		case "function_call", "custom_tool_call":
+			if !d.add(item) {
+				return false
+			}
+		case "function_call_output", "custom_tool_call_output":
+			// Check the stored call proof at the first output. Full pairing
+			// and a later assistant answer were checked above.
+			_, got, _ := strings.Cut(d.proof(turn), "/")
+			if got != "" && got == want {
+				matched = true
+				return false
+			}
+			d = openAIWSToolDelivery{}
+		default:
+			d = openAIWSToolDelivery{}
+		}
+		return true
+	})
+	return matched
 }
 
 // Older transcripts can contain history transitions that do not describe a
