@@ -39,6 +39,7 @@ type openAIWSReconnectRoute struct {
 	observed        OpenAIWSSessionRoute
 	pin             OpenAIWSSessionRoute
 	sessionOnly     bool
+	legacyReceipts  bool
 	portable        bool
 	post            *openAIHTTPExecution
 	history         responsesHistory
@@ -227,6 +228,15 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, err
 	}
 	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	// During the reader rollout the previous fleet cannot interpret a
+	// Responses receipt. Keep legacy producers on their old wire format.
+	// An owner or receipt from the next fleet always needs the new guard,
+	// including after a rollback to this reader.
+	route.legacyReceipts = s.cfg.Gateway.OpenAIWS.NativeRouteManaged &&
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/")
+	if post && route.legacyReceipts {
+		return ctx, nil
+	}
 	lateHTTP := false
 	var noteIndex int
 	if post {
@@ -428,7 +438,8 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 		}
 	}
 	r.history.pinnedOnly = r.history.pinnedOnly || r.observed.pinnedHistory()
-	check := openAIWSHistoryCheck{initial: (r.post != nil && batch == "") || (stateless && batch != "")}
+	boundLabels := stateless && r.post != nil && batch != "" && !strings.HasPrefix(batch, "stopped/")
+	check := openAIWSHistoryCheck{initial: (r.post != nil && batch == "") || (stateless && batch != ""), boundLabels: boundLabels}
 	reason := check.rejection(frame, "", batch)
 	r.portable = reason == ""
 	prefix := check.prefixItems
@@ -445,6 +456,7 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 		}
 		if strings.Contains(batch, "/inline/") {
 			if !check.pinnedTools(frame, batch) {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=inline_batch_rejected reason=%s invalid=%s", reason, check.invalid)
 				return ErrOpenAIWSReconnectRejected
 			}
 			prefix = check.prefixItems - 1
@@ -454,8 +466,12 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 			// never as evidence for migration.
 			native := !stateless && r.post != nil && reason == "private_reasoning" &&
 				strings.HasPrefix(version, "native/"+r.pin.bindingID()+"/") && !strings.HasPrefix(batch, "stopped/")
-			check = openAIWSHistoryCheck{pinned: true, strictEarlier: native}
-			if (!stateless && !native) || check.rejection(frame, "", batch) != "" || !check.inline || (native && check.prefixItems <= 0) {
+			check = openAIWSHistoryCheck{pinned: true, strictEarlier: native, boundLabels: boundLabels}
+			if !stateless && !native {
+				return ErrOpenAIWSReconnectRejected
+			}
+			if why := check.rejection(frame, "", batch); why != "" || !check.inline || (native && check.prefixItems <= 0) {
+				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=tool_batch_rejected reason=%s pinned_reason=%s inline=%t", reason, why, check.inline)
 				return ErrOpenAIWSReconnectRejected
 			}
 			prefix = check.prefixItems
@@ -475,6 +491,12 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=prefix_rejected")
 			return ErrOpenAIWSReconnectRejected
 		}
+	}
+	if check.usedBoundLabel {
+		// The validation copy removed direct IDs. The original prefix,
+		// including its IDs, has now been verified against the receipt.
+		r.pinnedBatch = batch
+		logOpenAIWSModeInfo("responses_route outcome=bound_labels_verified")
 	}
 	r.history.publicDigest = check.publicThrough > 0
 	if check.publicDecorated || (check.publicThrough > 0 && r.observed.managedHistory()) {
