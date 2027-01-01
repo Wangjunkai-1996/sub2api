@@ -1320,7 +1320,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// retry below can prove this attempt wrote nothing (keepalive comments are
 		// excluded, matching the first-output failover accounting).
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+		attempt, streamCtx, upstreamReq := beginResponsesAttempt(c, ctx, upstreamReq, reqStream && !explicitImageIntent && account.Platform == PlatformOpenAI)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		if err != nil {
+			attempt.finish(c, resp, false, false, err)
+		} else {
+			defer attempt.finish(c, resp, false, false, nil)
+		}
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if IsOpenAIModelDispatchStop(err) || errors.Is(err, ErrOpenAIWSReconnectRejected) {
 			if headerGuard != nil {
@@ -1587,7 +1593,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		searchCount := 0
 		var imageOutputSizes []string
 		if reqStream {
-			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue, explicitImageIntent)
+			streamResult, err := s.handleStreamingResponseWithReasoning(streamCtx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue, explicitImageIntent)
 			if err != nil {
 				// #8933: the upstream stream was reset after the connection was
 				// established but before any byte reached the client. Replay once on

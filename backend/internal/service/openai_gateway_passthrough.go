@@ -413,7 +413,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 		upstreamStart := time.Now()
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+		attempt, streamCtx, upstreamReq := beginResponsesAttempt(c, ctx, upstreamReq, reqStream && !imageIntent && account.Platform == PlatformOpenAI)
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		if err != nil {
+			attempt.finish(c, resp, false, false, err)
+		} else {
+			defer attempt.finish(c, resp, false, false, nil)
+		}
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if resp != nil {
 			textGuard.setBody(resp.Body)
@@ -514,7 +520,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		if reqStream {
-			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel, textGuard)
+			result, handleErr := s.handleStreamingResponsePassthrough(streamCtx, resp, c, account, startTime, reqModel, actualModel, textGuard)
 			if handleErr != nil {
 				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
@@ -2731,13 +2737,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
 	}
 	clientDisconnected := false
-	if toolGuard != nil {
-		defer func() {
-			if err := toolGuard.finish(c, responseID, originalModel, *usage, clientDisconnected); err != nil {
-				streamErr = err
-			}
-		}()
-	}
 	sawDone := false
 	sawTerminalEvent := false
 	sawFailedEvent := false
@@ -2749,6 +2748,15 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	clientOutputStarted := false
+	attempt := ResponsesAttemptFromContext(ctx)
+	defer func() {
+		if toolGuard != nil {
+			if err := toolGuard.finish(c, responseID, originalModel, *usage, clientDisconnected); err != nil {
+				streamErr = err
+			}
+		}
+		attempt.finish(c, resp, clientOutputStarted, clientDisconnected, streamErr)
+	}()
 	codexFailureTerminal := account != nil && account.Platform == PlatformOpenAI
 	failureDelivered := false
 	suppressCurrentEvent := false
@@ -3080,6 +3088,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				terminalEventType = "[DONE]"
 			}
 			if openAIStreamEventIsTerminalWithType(trimmedData, eventType) {
+				attempt.observe(eventType, dataBytes)
 				sawTerminalEvent = true
 				if trimmedData != "[DONE]" {
 					terminalEventType = eventType
@@ -3226,6 +3235,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 	ensureResponseFailedTerminal()
 	if err := documentScanner.Err(); err != nil {
+		if attempt != nil {
+			attempt.readErr = err
+		}
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
 			return resultWithUsage(), nil
