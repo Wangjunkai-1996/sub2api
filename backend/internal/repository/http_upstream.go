@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,6 +102,7 @@ const (
 	upstreamProtocolModeLongStreamH2     = "long_stream_h2"
 	upstreamProtocolModeOpenAIH1         = "openai_h1"
 	upstreamProtocolModeOpenAIH2         = "openai_h2"
+	upstreamProtocolModeOpenAIProbe      = "openai_h2_probe"
 	upstreamProtocolModeOpenAIH1Fallback = "openai_h1_fallback"
 	upstreamProtocolModeGrok             = "grok"
 )
@@ -141,6 +143,7 @@ type openAIHTTP2FallbackState struct {
 	windowStart   time.Time
 	errorCount    int
 	fallbackUntil time.Time
+	recovery      openAIRecovery
 }
 
 // httpUpstreamService 通用 HTTP 上游服务
@@ -204,17 +207,16 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	if err := s.validateRequestHost(req); err != nil {
 		return nil, service.MarkHTTPUpstreamRequestNotSent(err)
 	}
-	profile := service.HTTPUpstreamProfileDefault
-	egressBinding := ""
-	if req != nil {
-		profile = service.HTTPUpstreamProfileFromContext(req.Context())
-		if egress, ok := service.HTTPUpstreamEgressFromContext(req.Context()); ok {
-			egressBinding = egress.BindingID
-		}
+	if req == nil {
+		return nil, service.MarkHTTPUpstreamRequestNotSent(errors.New("request is nil"))
 	}
-
-	// 获取或创建对应的客户端，并标记请求占用
-	entry, err := s.acquireClientWithProfile(proxyURL, accountID, accountConcurrency, profile, egressBinding)
+	profile := service.HTTPUpstreamProfileFromContext(req.Context())
+	egress, _ := service.HTTPUpstreamEgressFromContext(req.Context())
+	attempt := service.ResponsesAttemptFromContext(req.Context())
+	if attempt != nil {
+		attempt.RouteID = egress.RouteID
+	}
+	entry, err := s.clientEntry(proxyURL, accountID, accountConcurrency, profile, true, true, attempt, egress.BindingID)
 	if err != nil {
 		return nil, service.MarkHTTPUpstreamRequestNotSent(err)
 	}
@@ -225,7 +227,9 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
 	if err != nil {
-		s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		if attempt == nil || attempt.Report == nil {
+			s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		}
 		// 请求失败，立即减少计数
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
@@ -233,7 +237,9 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	}
 	// 如果上游返回了压缩内容，解压后再交给业务层
 	decompressResponseBody(resp)
-	resp.Body = s.observeOpenAIHTTP2ResponseBody(req.Context(), resp.Body, profile, entry.protocolMode, entry.proxyKey)
+	if attempt == nil || attempt.Report == nil {
+		resp.Body = s.observeOpenAIHTTP2ResponseBody(req.Context(), resp.Body, profile, entry.protocolMode, entry.proxyKey)
+	}
 
 	// 包装响应体，在关闭时自动减少计数并更新时间戳
 	// 这确保了流式响应（如 SSE）在完全读取前不会被淘汰
@@ -741,6 +747,10 @@ func (s *httpUpstreamService) getOrCreateClient(proxyURL string, accountID int64
 // markInFlight=true 时会标记进行中请求，用于请求路径防止被淘汰
 // enforceLimit=true 时会限制客户端数量，超限且无法淘汰时返回错误
 func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, accountConcurrency int, profile service.HTTPUpstreamProfile, markInFlight bool, enforceLimit bool, egressBinding ...string) (*upstreamClientEntry, error) {
+	return s.clientEntry(proxyURL, accountID, accountConcurrency, profile, markInFlight, enforceLimit, nil, egressBinding...)
+}
+
+func (s *httpUpstreamService) clientEntry(proxyURL string, accountID int64, accountConcurrency int, profile service.HTTPUpstreamProfile, markInFlight bool, enforceLimit bool, attempt *service.ResponsesAttempt, egressBinding ...string) (*upstreamClientEntry, error) {
 	// 获取隔离模式
 	isolation := s.getIsolationMode()
 	// 标准化代理 URL 并解析
@@ -749,7 +759,10 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 		return nil, err
 	}
 	// 根据请求 profile（例如 OpenAI）选择协议模式
-	protocolMode := s.resolveProtocolMode(profile, proxyKey, parsedProxy)
+	protocolMode := s.protocolForAttempt(profile, proxyKey, parsedProxy, attempt)
+	if attempt != nil {
+		attempt.Mode = protocolMode
+	}
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, profile)
 	// 构建缓存键（根据隔离策略不同）
@@ -1099,6 +1112,10 @@ func (s *httpUpstreamService) resolveOpenAIHTTP2Settings() openAIHTTP2Settings {
 }
 
 func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamProfile, proxyKey string, parsedProxy *url.URL) string {
+	return s.protocolForAttempt(profile, proxyKey, parsedProxy, nil)
+}
+
+func (s *httpUpstreamService) protocolForAttempt(profile service.HTTPUpstreamProfile, proxyKey string, parsedProxy *url.URL, attempt *service.ResponsesAttempt) string {
 	if profile == service.HTTPUpstreamProfileLongStream {
 		return upstreamProtocolModeLongStreamH2
 	}
@@ -1119,6 +1136,16 @@ func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamPr
 	scheme := strings.ToLower(parsedProxy.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return upstreamProtocolModeOpenAIH2
+	}
+	if attempt != nil && attempt.RouteID > 0 {
+		cfg := s.cfg.Gateway.OpenAIHTTP2
+		if slices.Contains(cfg.HTTP1RouteIDs, attempt.RouteID) {
+			return upstreamProtocolModeOpenAIH1Fallback
+		}
+		if settings.allowProxyFallbackToHTTP1 && slices.Contains(cfg.RecoveryRouteIDs, attempt.RouteID) {
+			// Regular traffic must not consume a probe or reset the SSE error window.
+			return s.getOrCreateOpenAIHTTP2FallbackState("responses:"+proxyKey).selectStream(attempt, settings)
+		}
 	}
 	if settings.allowProxyFallbackToHTTP1 && s.isOpenAIHTTP2FallbackActive(proxyKey) {
 		return upstreamProtocolModeOpenAIH1Fallback
@@ -1290,6 +1317,9 @@ func (s *openAIHTTP2FallbackState) recordFailure(now time.Time, threshold int, w
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return s.recordFailureLocked(now, threshold, window, ttl)
+}
+func (s *openAIHTTP2FallbackState) recordFailureLocked(now time.Time, threshold int, window, ttl time.Duration) (bool, time.Time) {
 	if !s.fallbackUntil.IsZero() && now.Before(s.fallbackUntil) {
 		return false, s.fallbackUntil
 	}
@@ -1501,7 +1531,7 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 		ResponseHeaderTimeout: settings.responseHeaderTimeout,
 	}
 	switch protocolMode {
-	case upstreamProtocolModeLongStreamH2, upstreamProtocolModeOpenAIH2:
+	case upstreamProtocolModeLongStreamH2, upstreamProtocolModeOpenAIH2, upstreamProtocolModeOpenAIProbe:
 		transport.ForceAttemptHTTP2 = true
 		// 显式配置 http2 并启用 PING 健康探测，剔除代理/NAT 静默掐断的死连接，
 		// 避免请求挂在死连接上直到 TCP 重传超时（分钟级）。
@@ -1535,7 +1565,7 @@ func enableHTTP2KeepAlive(transport *http.Transport, protocolMode string) (*http
 	if h2 != nil {
 		h2.ReadIdleTimeout = longStreamHTTP2ReadIdleTimeout
 		h2.PingTimeout = longStreamHTTP2PingTimeout
-		if protocolMode == upstreamProtocolModeOpenAIH2 {
+		if protocolMode == upstreamProtocolModeOpenAIH2 || protocolMode == upstreamProtocolModeOpenAIProbe {
 			h2.ReadIdleTimeout = openAIHTTP2ReadIdleTimeout
 			h2.PingTimeout = openAIHTTP2PingTimeout
 		}

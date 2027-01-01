@@ -389,13 +389,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	// 否则下游 SDK（例如 OpenCode）会因为类型校验失败而报错。
 	errorEventSent := false
 	clientDisconnected := false
-	if toolGuard != nil {
-		defer func() {
-			if err := toolGuard.finish(c, responseID, originalModel, *usage, clientDisconnected); err != nil {
-				streamErr = err
-			}
-		}()
-	} // 客户端断开后继续 drain 上游以收集 usage
 	sawTerminalEvent := false
 	sawFailedEvent := false
 	failedRequestScoped := false
@@ -412,6 +405,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		return openAIStreamClientOutputStarted(c, clientOutputStarted)
 	}
 
+	attempt := ResponsesAttemptFromContext(ctx)
+	defer func() {
+		if toolGuard != nil {
+			if err := toolGuard.finish(c, responseID, originalModel, *usage, clientDisconnected); err != nil {
+				streamErr = err
+			}
+		}
+		attempt.finish(c, resp, clientOutputStarted, clientDisconnected, streamErr)
+	}() // 客户端断开后继续 drain 上游以收集 usage
 	codexFailureTerminal := account != nil && account.IsOpenAIOAuthLike()
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	streamErrorRecorded := false
@@ -702,6 +704,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if scanErr == nil {
 			return nil, nil, false
 		}
+		if attempt != nil {
+			attempt.readErr = scanErr
+		}
 		if errors.Is(scanErr, errOpenAIFirstOutputScannerLimit) && !firstOutputProgressObserved {
 			logger.LegacyPrintf("service.openai_gateway", "SSE token exceeded guarded first-output limit: account=%d limit=%d error=%v", account.ID, openAIFirstOutputStageMaxBytes+openAIFirstOutputScannerFramingAllowance, scanErr)
 			failoverErr := newPreOutputFailoverError(
@@ -843,6 +848,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			observer.ObserveOpenAI(dataBytes, eventType)
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
+				attempt.observe(eventType, dataBytes)
 				sawTerminalEvent = true
 				terminalEventType = eventType
 				if strings.TrimSpace(data) == "[DONE]" {

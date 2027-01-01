@@ -3281,3 +3281,17 @@ func TestGetServerShutdownHardTimeout(t *testing.T) {
 		require.Equal(t, 60*time.Second, GetServerShutdownHardTimeout())
 	})
 }
+
+func TestOpenAIHTTP2RoutePolicy(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	viper.Set("gateway.openai_http2.http1_route_ids", []int64{41})
+	viper.Set("gateway.openai_http2.recovery_route_ids", []int64{42})
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []int64{41}, cfg.Gateway.OpenAIHTTP2.HTTP1RouteIDs)
+	require.Equal(t, []int64{42}, cfg.Gateway.OpenAIHTTP2.RecoveryRouteIDs)
+	for _, ids := range [][]int64{{0}, {-1}, {41}, {42, 42}} {
+		cfg.Gateway.OpenAIHTTP2.RecoveryRouteIDs = ids
+		require.ErrorContains(t, cfg.Validate(), "gateway.openai_http2")
+	}
+}

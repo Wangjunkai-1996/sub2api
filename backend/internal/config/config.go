@@ -1367,6 +1367,10 @@ type GatewayLiveConfig struct {
 // GatewayOpenAIHTTP2Config OpenAI HTTP 上游协议配置。
 // 默认启用 HTTP/2；在部分代理不兼容时按策略回退 HTTP/1.1。
 type GatewayOpenAIHTTP2Config struct {
+	// Empty lists preserve the deployed policy. Only native text Responses SSE
+	// on selected HTTP(S) egress routes participates. Enable probes on one replica.
+	HTTP1RouteIDs    []int64 `mapstructure:"http1_route_ids"`
+	RecoveryRouteIDs []int64 `mapstructure:"recovery_route_ids"`
 	// Enabled: 是否启用 OpenAI HTTP/2 优先策略
 	Enabled bool `mapstructure:"enabled"`
 	// AllowProxyFallbackToHTTP1: HTTP/HTTPS 代理出现明确 H2 兼容错误时，临时回退 HTTP/1.1
@@ -2754,6 +2758,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.scheduler_score_weights.session_sticky", 3.0)
 	// OpenAI HTTP upstream protocol strategy
 	viper.SetDefault("gateway.openai_http2.enabled", true)
+	viper.SetDefault("gateway.openai_http2.http1_route_ids", []int64{})
+	viper.SetDefault("gateway.openai_http2.recovery_route_ids", []int64{})
 	viper.SetDefault("gateway.openai_http2.allow_proxy_fallback_to_http1", true)
 	viper.SetDefault("gateway.openai_http2.fallback_error_threshold", 2)
 	viper.SetDefault("gateway.openai_http2.fallback_window_seconds", 60)
@@ -3920,6 +3926,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIWS.StickyPreviousResponseTTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_ws.sticky_previous_response_ttl_seconds must be non-negative")
+	}
+	seenRoutes := map[int64]bool{}
+	for _, ids := range [][]int64{c.Gateway.OpenAIHTTP2.HTTP1RouteIDs, c.Gateway.OpenAIHTTP2.RecoveryRouteIDs} {
+		for _, id := range ids {
+			if id <= 0 || seenRoutes[id] {
+				return fmt.Errorf("gateway.openai_http2 route IDs must be positive and unique across both lists")
+			}
+			seenRoutes[id] = true
+		}
 	}
 	if c.Gateway.OpenAIHTTP2.FallbackErrorThreshold < 0 {
 		return fmt.Errorf("gateway.openai_http2.fallback_error_threshold must be non-negative")
