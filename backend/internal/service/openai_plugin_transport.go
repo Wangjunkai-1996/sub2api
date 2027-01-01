@@ -68,6 +68,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(original *http.Request, proxyURL
 		if err := applyCodexRequestCompression(request, account); err != nil {
 			return nil, MarkHTTPUpstreamRequestNotSent(err)
 		}
+		if len(s.responsesEgress) > 0 && accountSupportsEgressPoolRuntime(account) && account.SelectedEgress != nil && !openAI429AttemptFromContext(request.Context(), account).Probe() {
+			s.responsesEgress.start(request, account.SelectedEgress.RouteID)
+		}
 		var networkTrace *openAINetworkTrace
 		if s.cfg != nil && s.cfg.Gateway.OpenAINetworkTraceEnabled {
 			request, networkTrace = startOpenAINetworkTrace(request, account.ID)

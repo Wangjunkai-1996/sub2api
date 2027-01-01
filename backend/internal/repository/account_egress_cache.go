@@ -112,6 +112,7 @@ var (
 		local forcePool = tonumber(ARGV[15]) == 1
 		local legacyPrimaryRegularActive = tonumber(ARGV[16])
 		local legacyPrimaryLiveActive = tonumber(ARGV[17])
+		local trialID, trialCapacity, allowTrial = ARGV[18], tonumber(ARGV[19]), ARGV[20] == '1'
 
 		local storedVersionRaw = redis.call('HGET', configKey, 'version')
 		if storedVersionRaw == false then
@@ -166,11 +167,10 @@ var (
 		-- counting only those indexes would block admission during a config swap.
 		activeTotal = redis.call('ZCARD', poolTotalKey)
 		local candidates = {}
-		local eligibleIdentities = {}
+		local identityCost = {}
 		local effectiveCapacity = 0
 		local primaryIdentityIndex = 0
-		local excluded = ARGV[18 + candidateCount * 9]
-		local offset = 18
+		local offset = 21
 		for candidateIndex = 1, candidateCount do
 			local candidate = {
 				bindingID = ARGV[offset],
@@ -181,32 +181,46 @@ var (
 				position = tonumber(ARGV[offset + 5]),
 				primary = tonumber(ARGV[offset + 6]),
 				healthy = tonumber(ARGV[offset + 7]),
-				identityIndex = tonumber(ARGV[offset + 8])
+				identityIndex = tonumber(ARGV[offset + 8]),
+				cost = tonumber(ARGV[offset + 9])
 			}
 			local expectedMapping = candidate.identityHash .. ':' .. ARGV[offset + 7] .. ':' .. candidate.routeID
 			if redis.call('HGET', configKey, 'binding:' .. candidate.bindingHash) ~= expectedMapping then
 				return {'CONFIG_STALE', '', '0', '', activeTotal, effectiveCapacity, redis.call('ZCARD', waitersKey), nowMillis, storedVersion, storedAuthorityRevision}
 			end
 			-- Validate the durable mapping before applying the optional request mask.
-			if excluded and string.sub(excluded, candidateIndex, candidateIndex) == '1' then
+			if ARGV[offset + 10] == '1' then
 				candidate.healthy = 0
+			end
+			-- One slot per enrolled account, shared by all workers via the
+			-- existing identity lease. Expiry/withdrawal stops new traffic only.
+			if candidate.routeID == trialID then
+				if candidate.bindingHash ~= requiredBindingHash and candidate.bindingHash ~= preferredBindingHash then
+					local grant = 'trial:' .. trialID .. ':' .. expectedAuthorityRevision
+					local untilSec = allowTrial and tonumber(redis.call('HGET', rrKey, grant)) or 0
+					if untilSec <= nowSeconds or identityLoads[candidate.identityIndex] + legacyIdentityLoads[candidate.identityIndex] > 0 then
+						candidate.healthy = 0
+					end
+				end
 			end
 			candidates[candidateIndex] = candidate
 			if candidate.primary == 1 then
 				primaryIdentityIndex = candidate.identityIndex
 			end
 			if candidate.healthy == 1 and candidate.identityIndex > 0 then
-				eligibleIdentities[candidate.identityIndex] = true
+				local i = candidate.identityIndex
+				identityCost[i] = math.min(identityCost[i] or candidate.cost, candidate.cost)
 			end
-			offset = offset + 9
+			offset = offset + 11
 		end
 		local eligibleIdentityCount = 0
 		for identityIndex = 1, identityCount do
-			if eligibleIdentities[identityIndex] == true then
+			if identityCost[identityIndex] ~= nil then
 				eligibleIdentityCount = eligibleIdentityCount + 1
 			end
 		end
 		effectiveCapacity = eligibleIdentityCount * limit
+		if trialCapacity > 0 then effectiveCapacity = math.min(effectiveCapacity, trialCapacity) end
 
 		local function result(status, candidate)
 			local waiting = redis.call('ZCARD', waitersKey)
@@ -386,6 +400,10 @@ var (
 			selected = requiredCandidate
 		end
 
+		-- A new identity must not increase the account's total admission budget.
+		if trialCapacity > 0 and activeTotal >= trialCapacity and eligibleIdentityCount > 0 then
+			return enqueue('FULL')
+		end
 		if selected == nil and preferredBindingHash ~= '' then
 			for _, candidate in ipairs(candidates) do
 				if candidate.bindingHash == preferredBindingHash and candidate.healthy == 1 and candidate.identityIndex > 0 and identityLoads[candidate.identityIndex] < limit then
@@ -400,7 +418,9 @@ var (
 			local tiedIdentities = {}
 			for identityIndex = 1, identityCount do
 				local load = identityLoads[identityIndex]
-				if eligibleIdentities[identityIndex] == true and load < limit then
+				if identityCost[identityIndex] ~= nil and load < limit then
+					-- Same lease limit and FIFO. Only rank eligible, unbound candidates.
+					load = load * 100 + identityCost[identityIndex] * limit
 					if minLoad == nil or load < minLoad then
 						minLoad = load
 						tiedIdentities = {identityIndex}
@@ -419,7 +439,7 @@ var (
 			local rr = redis.call('HINCRBY', rrKey, 'selection', 1)
 			local selectedIdentity = tiedIdentities[((rr - 1) % #tiedIdentities) + 1]
 			for _, candidate in ipairs(candidates) do
-				if candidate.healthy == 1 and candidate.identityIndex == selectedIdentity then
+				if candidate.healthy == 1 and candidate.identityIndex == selectedIdentity and candidate.cost == identityCost[selectedIdentity] then
 					selected = candidate
 					break
 				end
@@ -836,7 +856,14 @@ func (c *concurrencyCache) AcquireAccountEgress(
 
 	identityIndexes := make(map[string]int, len(candidates))
 	identities := make([]string, 0, len(candidates))
+	trialCapacity := 0
 	for _, candidate := range candidates {
+		if candidate.RouteID == request.Config.TrialRouteID {
+			// With no healthy base route, leave only an affinity drain slot.
+			capacity := request.Config.EffectiveCapacity()
+			request.AllowTrial = request.AllowTrial && capacity > 0
+			trialCapacity = max(1, capacity)
+		}
 		if _, exists := identityIndexes[candidate.IdentityID]; !exists {
 			identities = append(identities, candidate.IdentityID)
 			identityIndexes[candidate.IdentityID] = len(identities)
@@ -864,7 +891,7 @@ func (c *concurrencyCache) AcquireAccountEgress(
 	}
 
 	runAcquire := func(forcePool bool, legacyPrimaryRegularActive, legacyPrimaryLiveActive int64) (service.AccountEgressAcquireResult, error) {
-		args := make([]any, 0, 17+len(candidates)*9)
+		args := make([]any, 0, 20+len(candidates)*11)
 		args = append(args,
 			request.Config.Version,
 			request.Config.AuthorityRevision,
@@ -883,6 +910,7 @@ func (c *concurrencyCache) AcquireAccountEgress(
 			accountEgressBool(forcePool),
 			legacyPrimaryRegularActive,
 			legacyPrimaryLiveActive,
+			request.Config.TrialRouteID, trialCapacity, accountEgressBool(request.AllowTrial),
 		)
 		for _, candidate := range candidates {
 			identityIndex := identityIndexes[candidate.IdentityID]
@@ -896,19 +924,11 @@ func (c *concurrencyCache) AcquireAccountEgress(
 				accountEgressBool(candidate.Primary),
 				accountEgressBool(candidate.Healthy),
 				identityIndex,
+				request.RouteCost[candidate.RouteID],
+				accountEgressBool(request.ExcludedBindingIDs[candidate.BindingID]),
 			)
 		}
 
-		if len(request.ExcludedBindingIDs) > 0 {
-			mask := make([]byte, len(candidates))
-			for i, candidate := range candidates {
-				mask[i] = '0'
-				if request.ExcludedBindingIDs[candidate.BindingID] {
-					mask[i] = '1'
-				}
-			}
-			args = append(args, string(mask))
-		}
 		raw, runErr := accountEgressAcquireScript.Run(ctx, c.rdb, keys, args...).Result()
 		if runErr != nil {
 			return service.AccountEgressAcquireResult{}, runErr

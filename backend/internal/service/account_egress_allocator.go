@@ -78,6 +78,8 @@ type AccountEgressCandidate struct {
 }
 
 type AccountEgressPoolConfig struct {
+	// Local admission policy only. Excluded from the durable binding digest.
+	TrialRouteID           int64
 	AccountID              int64
 	Version                int64
 	AuthorityRevision      int64
@@ -182,7 +184,7 @@ func (c AccountEgressPoolConfig) Digest() (string, error) {
 func (c AccountEgressPoolConfig) EffectiveCapacity() int {
 	identities := make(map[string]struct{}, len(c.Candidates))
 	for _, candidate := range c.Candidates {
-		if candidate.Healthy {
+		if candidate.Healthy && candidate.RouteID != c.TrialRouteID {
 			identities[candidate.IdentityID] = struct{}{}
 		}
 	}
@@ -205,6 +207,9 @@ type AccountEgressAcquireRequest struct {
 	PreferredBindingID string
 	// ExcludedBindingIDs is transient and applies only to this allocation.
 	ExcludedBindingIDs map[string]bool
+	// Soft, transient route costs. Never affect capacity, config digest or a required binding.
+	RouteCost  map[int64]int
+	AllowTrial bool
 	// ForcePool allows an enforce-mode pool admission to repair a stale
 	// to_legacy marker left by an older binary. It only clears the marker when
 	// neither the legacy primary keys nor their mirrors contain an active lease;

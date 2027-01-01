@@ -64,17 +64,19 @@ func acquireAccountSlotForSelectionWithBinding(
 	if concurrency == nil {
 		return nil, ErrAccountEgressUnavailable
 	}
-	config, err := AccountEgressPoolConfigForRuntime(account, 0)
+	config, err := settings.schedulingPool(account)
 	if err != nil {
 		return nil, err
 	}
-	resolved, err := concurrency.AcquireAccountEgress(ctx, AccountEgressAcquireRequest{
+	req := AccountEgressAcquireRequest{
 		Config:             config,
 		RequiredBindingID:  strings.TrimSpace(requiredBindingID),
 		PreferredBindingID: PreferredAccountEgressBindingFromContext(ctx),
 		ExcludedBindingIDs: excludedProxyBindings(ctx, account, requiredBindingID),
 		ForcePool:          true,
-	})
+	}
+	req.routePreferences(ctx)
+	resolved, err := concurrency.AcquireAccountEgress(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +91,14 @@ func acquireAccountSlotForSelectionWithBinding(
 		Account:     requestAccount,
 		Egress:      resolved,
 	}, nil
+}
+
+func (s *SettingService) schedulingPool(account *Account) (AccountEgressPoolConfig, error) {
+	pool, err := AccountEgressPoolConfigForRuntime(account, 0)
+	if s != nil && s.cfg != nil {
+		pool.TrialRouteID = s.cfg.Gateway.OpenAIResponsesTrialRouteID
+	}
+	return pool, err
 }
 
 func accountUsesLegacyEgressMirror(
@@ -148,7 +158,7 @@ func getAccountLoadsForScheduling(
 			})
 			continue
 		}
-		config, err := AccountEgressPoolConfigForRuntime(account, 0)
+		config, err := settings.schedulingPool(account)
 		if err != nil {
 			loads[account.ID] = &AccountLoadInfo{
 				AccountID:    account.ID,

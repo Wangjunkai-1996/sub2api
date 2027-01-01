@@ -673,6 +673,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if sawTerminalEvent && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
 		}
+		if !sawTerminalEvent && attempt != nil {
+			attempt.streamTruncated = true
+		}
 		if !sawTerminalEvent && !clientOutputHasStarted() && !eventShouldFlush {
 			return resultWithError(newPreOutputFailoverError(
 				nil,

@@ -3295,3 +3295,56 @@ func TestOpenAIHTTP2RoutePolicy(t *testing.T) {
 		require.ErrorContains(t, cfg.Validate(), "gateway.openai_http2")
 	}
 }
+
+func TestResponsesEgressConfig(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`gateway:
+  openai_responses_trial_route_id: 11
+  openai_responses_egress:
+    "9": 0
+    "198": 12
+    "11": 8
+  openai_http2:
+    http1_route_ids: [198, 11]
+`), 0600))
+	t.Setenv("CONFIG_FILE", path)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, map[int64]int{9: 0, 198: 12, 11: 8}, cfg.Gateway.OpenAIResponsesEgress)
+	require.Equal(t, []int64{198, 11}, cfg.Gateway.OpenAIHTTP2.HTTP1RouteIDs)
+	require.EqualValues(t, 11, cfg.Gateway.OpenAIResponsesTrialRouteID)
+	for _, bad := range []map[int64]int{{0: 1}, {12: -1}, {12: 1025}} {
+		cfg.Gateway.OpenAIResponsesEgress = bad
+		require.ErrorContains(t, cfg.Validate(), "openai_responses_egress")
+	}
+	cfg.Gateway.OpenAIResponsesTrialRouteID = -1
+	require.ErrorContains(t, cfg.Validate(), "openai_responses_trial_route_id")
+}
+
+func TestResponsesTrialEnvironment(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_HTTP2_HTTP1_ROUTE_IDS", "198,11")
+	t.Setenv("GATEWAY_OPENAI_RESPONSES_TRIAL_ROUTE_ID", "11")
+	t.Setenv("GATEWAY_OPENAI_RESPONSES_EGRESS", `{"9":0,"198":0,"11":0}`)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []int64{198, 11}, cfg.Gateway.OpenAIHTTP2.HTTP1RouteIDs)
+	require.EqualValues(t, 11, cfg.Gateway.OpenAIResponsesTrialRouteID)
+	require.Equal(t, map[int64]int{9: 0, 198: 0, 11: 0}, cfg.Gateway.OpenAIResponsesEgress)
+	for _, invalid := range []string{"malformed", "null", "[]"} {
+		t.Setenv("GATEWAY_OPENAI_RESPONSES_EGRESS", invalid)
+		_, err = Load()
+		require.ErrorContains(t, err, "GATEWAY_OPENAI_RESPONSES_EGRESS")
+	}
+	t.Setenv("GATEWAY_OPENAI_RESPONSES_EGRESS", "{}")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Empty(t, cfg.Gateway.OpenAIResponsesEgress)
+	require.EqualValues(t, 11, cfg.Gateway.OpenAIResponsesTrialRouteID)
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("gateway:\n  openai_responses_egress: {11: 3}\n"), 0600))
+	t.Setenv("CONFIG_FILE", file)
+	_, err = Load()
+	require.ErrorContains(t, err, "conflicts with config file")
+}

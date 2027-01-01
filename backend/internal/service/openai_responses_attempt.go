@@ -29,6 +29,9 @@ type ResponsesAttempt struct {
 	terminal string
 	readErr  error
 	finished bool
+
+	egress          *responsesRoute
+	streamTruncated bool
 }
 
 func ResponsesAttemptFromContext(ctx context.Context) *ResponsesAttempt {
@@ -92,6 +95,14 @@ func (a *ResponsesAttempt) finish(c *gin.Context, resp *http.Response, output, d
 		phase = "after_output"
 	case a.readErr != nil:
 		phase = "before_output"
+	}
+	if a.egress != nil {
+		a.egress.active.Add(-1)
+		if !cancelled && !disconnected && a.terminal == "missing" && (a.streamTruncated || isOpenAIUpstreamConnectionResetError(a.readErr)) {
+			if plan, _ := ctx.Value(responsesEgressKey{}).(*responsesPlan); plan != nil {
+				plan.failed.Store(a.egress)
+			}
+		}
 	}
 	if a.Report != nil {
 		terminal := a.terminal

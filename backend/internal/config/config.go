@@ -4,6 +4,7 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -1186,6 +1187,11 @@ type GatewayConfig struct {
 	OpenAIScheduler GatewayOpenAISchedulerConfig `mapstructure:"openai_scheduler"`
 	// OpenAIHTTP2: OpenAI HTTP 上游协议策略（默认启用 HTTP/2，可按代理能力回退 HTTP/1.1）
 	OpenAIHTTP2 GatewayOpenAIHTTP2Config `mapstructure:"openai_http2"`
+
+	// Reserve a supplemental route independently of traffic grants or upload pacing.
+	OpenAIResponsesTrialRouteID int64         `mapstructure:"openai_responses_trial_route_id"`
+	OpenAIResponsesEgress       map[int64]int `mapstructure:"openai_responses_egress"`
+
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
@@ -2073,6 +2079,15 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
 	}
+	// AutomaticEnv cannot discover or decode a route-ID map on its own.
+	if raw, ok := os.LookupEnv("GATEWAY_OPENAI_RESPONSES_EGRESS"); ok {
+		if viper.InConfig("gateway.openai_responses_egress") {
+			return nil, fmt.Errorf("GATEWAY_OPENAI_RESPONSES_EGRESS conflicts with config file")
+		}
+		if err := json.Unmarshal([]byte(raw), &cfg.Gateway.OpenAIResponsesEgress); err != nil || cfg.Gateway.OpenAIResponsesEgress == nil {
+			return nil, fmt.Errorf("GATEWAY_OPENAI_RESPONSES_EGRESS requires a JSON object of route IDs and rates")
+		}
+	}
 	switch mode := os.Getenv("KKAI_WS_ROUTE_MODE"); mode {
 	case "":
 	case "compat", "native":
@@ -2672,6 +2687,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
 	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
+	viper.SetDefault("gateway.openai_responses_trial_route_id", 0)
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 120)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", DefaultOpenAIHighEffortFirstOutputTimeoutSeconds)
 	viper.SetDefault("gateway.openai_request_budget_seconds", DefaultOpenAIRequestBudgetSeconds)
@@ -3944,6 +3960,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIHTTP2.FallbackTTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_http2.fallback_ttl_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIResponsesTrialRouteID < 0 {
+		return fmt.Errorf("gateway.openai_responses_trial_route_id must be non-negative")
+	}
+	for id, rate := range c.Gateway.OpenAIResponsesEgress {
+		if id <= 0 || rate < 0 || rate > 1024 {
+			return fmt.Errorf("gateway.openai_responses_egress requires positive route IDs and 0..1024 MiB/s")
+		}
 	}
 	if c.Gateway.OpenAIProxyStreamCircuit.FailureThreshold < 0 {
 		return fmt.Errorf("gateway.openai_proxy_stream_circuit.failure_threshold must be non-negative")

@@ -1171,3 +1171,158 @@ func TestAccountEgressRequestMaskDoesNotMutatePool(t *testing.T) {
 	require.Equal(t, service.AccountEgressStatusNoEligibleEgress, pick("none", "").Status)
 	require.Equal(t, a.BindingID, acquireAccountEgressTest(t, cache, config, "fresh", "", a.BindingID).BindingID)
 }
+
+func TestResponsesRouteCostsPreserveAdmission(t *testing.T) {
+	cache, _ := newAccountEgressCacheTest(t)
+	a := accountEgressTestCandidate(0, 198, "rn104")
+	b := accountEgressTestCandidate(1, 11, "rn67")
+	c := accountEgressTestCandidate(2, 9, "direct")
+	cfg := accountEgressTestConfig(5028, 1, 0, a, b, c)
+	syncAccountEgressTestConfig(t, cache, cfg)
+	get := func(key, required, preferred string, cost map[int64]int, exclude string) service.AccountEgressAcquireResult {
+		r, err := cache.AcquireAccountEgress(t.Context(), service.AccountEgressCacheAcquireRequest{
+			AccountEgressAcquireRequest: service.AccountEgressAcquireRequest{Config: cfg, LeaseID: key, RequiredBindingID: required, PreferredBindingID: preferred, RouteCost: cost, ExcludedBindingIDs: map[string]bool{exclude: true}},
+			LeaseTTL:                    service.AccountEgressLeaseTTL, WaiterTTL: 2 * time.Minute})
+		require.NoError(t, err)
+		return r
+	}
+	cost := map[int64]int{198: 300, 9: 50}
+	first := get("first", "", "", cost, "")
+	require.Equal(t, b.BindingID, first.BindingID)
+	require.Equal(t, 3, first.EffectiveCapacity)
+	require.Equal(t, b.BindingID, get("first", "", "", map[int64]int{11: 400}, "").BindingID)
+	require.Equal(t, service.AccountEgressStatusFull, get("required-full", b.BindingID, "", cost, "").Status)
+	require.Equal(t, c.BindingID, get("spill", "", b.BindingID, cost, "").BindingID)
+	require.Equal(t, a.BindingID, get("last", "", "", cost, "").BindingID)
+	require.Equal(t, service.AccountEgressStatusFull, get("overflow", "", "", cost, "").Status)
+	releaseAccountEgressTest(t, cache, cfg, first)
+	require.Equal(t, service.AccountEgressStatusFull, get("excluded", "", "", cost, b.BindingID).Status)
+	require.Equal(t, b.BindingID, acquireAccountEgressTest(t, cache, cfg, "old-client", "", "").BindingID)
+}
+
+func TestResponsesRouteCostsHonorIdentityAndAffinity(t *testing.T) {
+	cache, _ := newAccountEgressCacheTest(t)
+	a := accountEgressTestCandidate(0, 198, "same")
+	b := accountEgressTestCandidate(1, 11, "same")
+	cfg := accountEgressTestConfig(5029, 3, 0, a, b)
+	syncAccountEgressTestConfig(t, cache, cfg)
+	for i, want := range []string{b.BindingID, a.BindingID, a.BindingID} {
+		req := service.AccountEgressAcquireRequest{Config: cfg, LeaseID: strconv.Itoa(i), RouteCost: map[int64]int{198: 400}}
+		if i == 1 {
+			req.RequiredBindingID = a.BindingID
+		}
+		if i == 2 {
+			req.PreferredBindingID = a.BindingID
+		}
+		r, err := cache.AcquireAccountEgress(t.Context(), service.AccountEgressCacheAcquireRequest{AccountEgressAcquireRequest: req, LeaseTTL: service.AccountEgressLeaseTTL, WaiterTTL: 2 * time.Minute})
+		require.NoError(t, err)
+		require.Equal(t, want, r.BindingID)
+		require.Equal(t, 3, r.EffectiveCapacity)
+	}
+	require.Equal(t, service.AccountEgressStatusFull, acquireAccountEgressTest(t, cache, cfg, "full", "", "").Status)
+}
+
+func TestResponsesTrialDrain(t *testing.T) {
+	a, server := newAccountEgressCacheTest(t)
+	other := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = other.Close() })
+	b := NewConcurrencyCache(other, 15, 120).(*concurrencyCache)
+	base := accountEgressTestCandidate(0, 198, "primary")
+	trial := accountEgressTestCandidate(1, 11, "trial")
+	cfg := accountEgressTestConfig(5030, 4, 0, base, trial)
+	cfg.TrialRouteID = 11
+	syncAccountEgressTestConfig(t, a, cfg)
+	require.Equal(t, 4, cfg.EffectiveCapacity())
+	now := time.Now().Truncate(time.Second)
+	server.SetTime(now)
+	key := accountEgressRRKey(cfg.AccountID)
+	acquire := func(cache *concurrencyCache, id string, allow bool) service.AccountEgressAcquireResult {
+		r, err := cache.AcquireAccountEgress(t.Context(), service.AccountEgressCacheAcquireRequest{
+			AccountEgressAcquireRequest: service.AccountEgressAcquireRequest{Config: cfg, LeaseID: id, AllowTrial: allow, RouteCost: map[int64]int{198: 300}},
+			LeaseTTL:                    service.AccountEgressLeaseTTL, WaiterTTL: time.Minute})
+		require.NoError(t, err)
+		return r
+	}
+	check := func(id string, allow bool, want int64) {
+		got := acquire(b, id, allow)
+		require.Equal(t, want, got.RouteID)
+		require.Equal(t, 4, got.EffectiveCapacity)
+		releaseAccountEgressTest(t, b, cfg, got)
+	}
+	check("unapproved", true, 198)
+	server.HSet(key, "trial:11:2", strconv.FormatInt(now.Unix()+30, 10))
+	check("wrong_revision", true, 198)
+	server.HSet(key, "trial:11:1", strconv.FormatInt(now.Unix()+30, 10))
+	check("disabled_gateway", false, 198)
+	first := acquire(a, "winner", true)
+	require.Equal(t, trial.BindingID, first.BindingID)
+	check("second_gateway", true, 198)
+	server.HDel(key, "trial:11:1")
+	require.Equal(t, trial.BindingID, acquire(b, "winner", false).BindingID)
+	releaseAccountEgressTest(t, a, cfg, first)
+	check("drained", true, 198)
+	for _, r := range []service.AccountEgressAcquireResult{
+		acquireAccountEgressTest(t, a, cfg, "required", trial.BindingID, ""),
+		acquireAccountEgressTest(t, b, cfg, "preferred", "", trial.BindingID),
+	} {
+		require.Equal(t, trial.BindingID, r.BindingID)
+		releaseAccountEgressTest(t, b, cfg, r)
+	}
+	server.HSet(key, "trial:11:1", strconv.FormatInt(now.Unix()+30, 10))
+	check("reopened", true, 11)
+	server.SetTime(now.Add(30 * time.Second))
+	check("expired", true, 198)
+	cfg.Candidates[0].Healthy = false
+	cfg.AuthorityRevision++
+	cfg.Version++
+	syncAccountEgressTestConfig(t, a, cfg)
+	require.Equal(t, service.AccountEgressStatusNoEligibleEgress, acquire(a, "no-base", true).Status)
+	require.Equal(t, trial.BindingID, acquireAccountEgressTest(t, b, cfg, "drain-only", trial.BindingID, "").BindingID)
+}
+
+func TestResponsesTrialParallelCapacity(t *testing.T) {
+	a, server := newAccountEgressCacheTest(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	b := NewConcurrencyCache(client, 15, 120).(*concurrencyCache)
+	cfg := accountEgressTestConfig(5031, 4, 0, accountEgressTestCandidate(0, 198, "rn"), accountEgressTestCandidate(1, 11, "new"), accountEgressTestCandidate(2, 9, "local"))
+	cfg.TrialRouteID = 11
+	syncAccountEgressTestConfig(t, a, cfg)
+	server.HSet(accountEgressRRKey(cfg.AccountID), "trial:11:1", strconv.FormatInt(time.Now().Unix()+60, 10))
+	results := make(chan service.AccountEgressAcquireResult, 32)
+	var wg sync.WaitGroup
+	for i := range cap(results) {
+		wg.Go(func() {
+			cache := []*concurrencyCache{a, b}[i%2]
+			r, err := cache.AcquireAccountEgress(t.Context(), service.AccountEgressCacheAcquireRequest{
+				AccountEgressAcquireRequest: service.AccountEgressAcquireRequest{Config: cfg, LeaseID: strconv.Itoa(i + 1), AllowTrial: true, RouteCost: map[int64]int{198: 200, 9: 200}},
+				LeaseTTL:                    service.AccountEgressLeaseTTL, WaiterTTL: time.Minute})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			results <- r
+		})
+	}
+	wg.Wait()
+	close(results)
+	var acquired, pilot int
+	for r := range results {
+		if r.Status == service.AccountEgressStatusAcquired {
+			acquired++
+			if r.RouteID == 11 {
+				pilot++
+			}
+		} else {
+			require.Equal(t, service.AccountEgressStatusFull, r.Status)
+		}
+	}
+	require.Equal(t, 1, pilot)
+	require.Equal(t, 8, acquired)
+	invalid := acquireAccountEgressTest(t, a, cfg, "unknown-binding", "gone", "")
+	require.Equal(t, service.AccountEgressStatusRequiredBindingUnavailable, invalid.Status)
+	snapshot, err := b.GetAccountEgressLoadsBatch(t.Context(), []service.AccountEgressPoolConfig{cfg}, service.AccountEgressLeaseTTL, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, 8, snapshot[cfg.AccountID].EffectiveCapacity)
+	require.Equal(t, 100, snapshot[cfg.AccountID].LoadRate)
+}
