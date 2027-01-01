@@ -14,9 +14,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const openAIWSReconnectWait = 2 * time.Second
+
+// An overlapping submission is invalid while this same HTTP dispatch
+// is still active. This never certifies anything about its eventual result.
+var ErrResponsesTurnActive = fmt.Errorf("active HTTP turn: %w", ErrOpenAIWSReconnectRejected)
 
 // The old turn remains unresolved. Only the new, distinct create was
 // refused before selection, so its caller may retry over HTTP.
@@ -34,6 +39,7 @@ type openAIWSReconnectRoute struct {
 	observed        OpenAIWSSessionRoute
 	pin             OpenAIWSSessionRoute
 	sessionOnly     bool
+	legacyReceipts  bool
 	portable        bool
 	post            *openAIHTTPExecution
 	history         responsesHistory
@@ -222,12 +228,33 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, err
 	}
 	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	// During the reader rollout the previous fleet cannot interpret a
+	// Responses receipt. Keep legacy producers on their old wire format.
+	// An owner or receipt from the next fleet always needs the new guard,
+	// including after a rollback to this reader.
+	route.legacyReceipts = s.cfg.Gateway.OpenAIWS.NativeRouteManaged &&
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/")
+	if post && route.legacyReceipts {
+		return ctx, nil
+	}
 	lateHTTP := false
+	var noteIndex int
 	if post {
-		if stateless && strings.HasPrefix(current.Owner, "responses/") && endsInToolResult(frame) {
-			if completed := route.awaitHTTPToolCommit(ctx, turn); completed != nil {
-				current, route.observed, route.pin = *completed, *completed, *completed
-				lateHTTP = true
+		if stateless && (strings.HasPrefix(current.Owner, "responses/") || current.stateless() && strings.Contains(current.Revision, "/tools/")) {
+			toolTail := endsInToolResult(frame)
+			if !toolTail {
+				noteIndex = responsesToolNote(frame)
+			}
+			if strings.HasPrefix(current.Owner, "responses/") {
+				if toolTail || noteIndex > 0 {
+					if completed := route.awaitHTTPToolCommit(ctx, turn); completed != nil {
+						current, route.observed, route.pin = *completed, *completed, *completed
+						lateHTTP = true
+					}
+				} else if route.activeHTTPWrite(ctx, turn) {
+					logOpenAIWSModeInfo("responses_route outcome=active_turn_rejected")
+					return ctx, ErrResponsesTurnActive
+				}
 			}
 		}
 		route.post = &openAIHTTPExecution{
@@ -334,17 +361,32 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
 	if verified {
-		if err := route.checkHistory(frame, version, batch); err != nil {
+		proofFrame := frame
+		toolNote := noteIndex > 0 && current.stateless() && batch != "" && !strings.HasPrefix(batch, "stopped/")
+		if toolNote {
+			// Validate the complete preceding tool batch. Only the proof copy
+			// omits the new note. The dispatched body and next receipt include it.
+			proofFrame, err = sjson.DeleteBytes(frame, fmt.Sprintf("input.%d", noteIndex))
+			if err != nil || !endsInToolResult(proofFrame) {
+				return ctx, ErrOpenAIWSReconnectRejected
+			}
+		}
+		if err := route.checkHistory(proofFrame, version, batch); err != nil {
 			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=history_rejected post=%t receipt=%t tools=%t pinned=%t", post, current.stateless(), batch != "", current.pinnedHistory())
 			return ctx, err
 		}
-		if lateHTTP {
-			// All ordinary batch, prefix and history checks above still apply.
-			// An overlapping continuation may only use the confirmed binding.
+		if lateHTTP || toolNote {
+			// Apply this restriction after the receipt has restored its own
+			// history flags. Neither case grants cross-account permission.
 			route.pinnedBatch, route.portable = batch, false
 			route.history.pinnedOnly, route.post.verifiedPinned = true, true
 			route.history.onMove = 0
-			logOpenAIWSModeInfo("responses_route outcome=late_http_tool_verified")
+			if toolNote {
+				logOpenAIWSModeInfo("responses_route outcome=tool_note_verified")
+			}
+			if lateHTTP {
+				logOpenAIWSModeInfo("responses_route outcome=late_http_tool_verified")
+			}
 		}
 		route.bridgeCandidate = !post && route.portable && batch == "" && s.openAIWSHTTPBridgeEnabled() &&
 			s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled && s.httpUpstream != nil && openAIWSBridgeResumeInput(frame)
@@ -574,6 +616,57 @@ func endsInToolResult(frame []byte) bool {
 	kind := ""
 	input.ForEach(func(_, item gjson.Result) bool { kind = item.Get("type").Str; return true })
 	return kind == "function_call_output" || kind == "custom_tool_call_output"
+}
+
+// A turn can carry a single new plaintext instruction after tool outputs.
+// This is only a candidate for a pinned HTTP continuation. It conveys no
+// authority to skip the batch, input digest, turn or binding checks.
+func responsesToolNote(frame []byte) int {
+	input := parseRawJSONView(frame).Get("input")
+	var prev, last gjson.Result
+	var index int
+	input.ForEach(func(i, item gjson.Result) bool {
+		prev, last, index = last, item, int(i.Int())
+		return true
+	})
+	if kind := prev.Get("type").Str; kind != "function_call_output" && kind != "custom_tool_call_output" {
+		return 0
+	}
+	role := last.Get("role").Str
+	if (role != "user" && role != "developer") || !openAIWSOnlyFields(last, "type", "role", "content") || hasDuplicateJSONObjectKeys(last) {
+		return 0
+	}
+	if kind := last.Get("type"); kind.Exists() && kind.Str != "message" {
+		return 0
+	}
+	text := last.Get("content")
+	if text.IsArray() && text.Get("#").Int() == 1 {
+		part := text.Get("0")
+		if !openAIWSOnlyFields(part, "type", "text") || hasDuplicateJSONObjectKeys(part) || part.Get("type").Str != "input_text" {
+			return 0
+		}
+		text = part.Get("text")
+	}
+	if text.Type != gjson.String || strings.TrimSpace(text.Str) == "" {
+		return 0
+	}
+	return index
+}
+
+// Confirm a persistent overlap before asking the client to stop automatic
+// retries. The writer may still be draining after a disconnect. Never take
+// its lease, replay its output or assume these are identical requests.
+func (r *openAIWSReconnectRoute) activeHTTPWrite(ctx context.Context, turn string) bool {
+	if _, nonce := r.observed.httpToolWrite(openAIWSRouteTurnDigest(turn)); nonce == "" {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(100 * time.Millisecond):
+	}
+	now, err := r.store.readReconnectRoute(ctx, r.key)
+	return err == nil && ctx.Err() == nil && now == r.observed
 }
 
 // Only join the same HTTP dispatch or its already committed receipt.

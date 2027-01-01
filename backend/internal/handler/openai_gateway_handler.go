@@ -306,6 +306,13 @@ func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecord
 }
 
 func responsesRouteError(c *gin.Context, err error, started bool, write func(*gin.Context, int, string, string, bool)) {
+	if !started && !c.Writer.Written() && errors.Is(err, service.ErrResponsesTurnActive) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+			"type": "invalid_request_error", "code": "responses_turn_active",
+			"message": "Another request for this turn is still processing. This submission was not sent. Wait for the original request before continuing.",
+		}})
+		return
+	}
 	status := http.StatusServiceUnavailable
 	if errors.Is(err, service.ErrOpenAIWSReconnectRejected) {
 		status = http.StatusConflict

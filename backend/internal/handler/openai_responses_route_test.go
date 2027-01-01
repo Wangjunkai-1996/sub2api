@@ -258,7 +258,7 @@ func TestResponsesRequestLifetime(t *testing.T) {
 }
 
 func TestResponsesExecutionAtEntry(t *testing.T) {
-	for _, scenario := range []string{"queue", "afterFailure", "string", "headerOnly", "omittedStore", "apiBound", "apiBoundString", "apiBoundFile", "crossMode"} {
+	for _, scenario := range []string{"queue", "afterFailure", "differentTurn", "changedInput", "string", "headerOnly", "omittedStore", "apiBound", "apiBoundString", "apiBoundFile", "crossMode"} {
 		t.Run(scenario, func(t *testing.T) {
 			server := miniredis.RunT(t)
 			cache := redis.NewClient(&redis.Options{Addr: server.Addr()})
@@ -278,6 +278,10 @@ func TestResponsesExecutionAtEntry(t *testing.T) {
 				req.Header.Set("Content-Type", "application/json")
 				rec := httptest.NewRecorder()
 				router.ServeHTTP(rec, req)
+				if rec.Code == http.StatusBadRequest && (gjson.Get(rec.Body.String(), "error.code").Str != "responses_turn_active" ||
+					gjson.Get(rec.Body.String(), "error.type").Str != "invalid_request_error" || rec.Header().Get("X-Kkai-Responses-Refusal") != "") {
+					return -1
+				}
 				if rec.Code == 200 && strings.Count(rec.Body.String(), "response.completed") != 1 {
 					return -1
 				}
@@ -340,10 +344,20 @@ func TestResponsesExecutionAtEntry(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("upstream not reached")
 			}
+			expected := http.StatusConflict
+			switch scenario {
+			case "differentTurn":
+				body = strings.ReplaceAll(body, "step", "other")
+			case "changedInput":
+				body = strings.ReplaceAll(body, "question", "new input")
+				expected = http.StatusBadRequest
+			case "queue", "afterFailure":
+				expected = http.StatusBadRequest
+			}
 			second := post(body)
 			release()
 			first := <-done
-			require.Equal(t, 409, second)
+			require.Equal(t, expected, second)
 			require.Equal(t, 200, first)
 			require.Len(t, peer.calls, want)
 			require.NotEmpty(t, peer.owners[want-1])
