@@ -191,7 +191,7 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 			next.RouteID = 0
 		}
 		r := openAIWSReconnectFromContext(ctx)
-		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && r.history.pinnedOnly)
+		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly)
 		if turnID != "" && !g.compat {
 			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
 		}
@@ -266,6 +266,23 @@ func (r OpenAIWSSessionRoute) nativeWriteNonce(turnDigest string) string {
 	return parts[2]
 }
 
+// An HTTP terminal can reach the client before the handler finishes.
+// Preserve the per-dispatch nonce only in the matching tool receipt. Never
+// use the owner itself as a nonce: one handler may attempt several writes.
+func (r OpenAIWSSessionRoute) httpToolWrite(turnDigest string) (target, nonce string) {
+	owner, ok := strings.CutPrefix(r.Owner, "responses/")
+	parts := strings.Split(r.Revision, "/")
+	if !ok || len(owner) != 36 || uuid.Validate(owner) != nil || len(parts) != 5 || parts[0] != "unconfirmed" ||
+		parts[3] != "turn" || len(turnDigest) != 64 || parts[4] != turnDigest {
+		return "", ""
+	}
+	id, _, _ := strings.Cut(strings.TrimPrefix(parts[2], "pinned-"), "~")
+	if _, _, ok := parseStableAccountEgressBindingID(parts[1]); !ok || len(id) != 36 || uuid.Validate(id) != nil {
+		return "", ""
+	}
+	return parts[1], id
+}
+
 // Both transports publish through the same owner-checked commit. A
 // stateless response has a verified input digest and no reusable socket.
 func (g *openAIWSRouteGuard) commit(ctx context.Context, toolBatch, inputDigest string) error {
@@ -276,7 +293,12 @@ func (g *openAIWSRouteGuard) commit(ctx context.Context, toolBatch, inputDigest 
 	if g.compat {
 		next.Revision = "compat/" + g.target + "/" + uuid.NewString()
 	} else if inputDigest != "" {
-		next.Revision = "responses/" + g.target + "/" + uuid.NewString() + "/" + inputDigest
+		turn, _, _ := strings.Cut(toolBatch, "/")
+		target, nonce := g.current.httpToolWrite(turn)
+		if nonce == "" || target != g.target {
+			nonce = uuid.NewString()
+		}
+		next.Revision = "responses/" + g.target + "/" + nonce + "/" + inputDigest
 	} else {
 		next.Revision = "native/" + g.target + "/" + next.nonce(false)
 	}
