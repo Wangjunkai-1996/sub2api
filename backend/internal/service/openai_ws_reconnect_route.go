@@ -247,7 +247,7 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 	// including after a rollback to this reader.
 	route.legacyDispatch = s.cfg.Gateway.OpenAIWS.NativeRouteManaged
 	route.legacyReceipts = route.legacyDispatch &&
-		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/") && !current.dispatchMarker().http
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/") && !current.pendingTurn()
 	if post && route.legacyReceipts {
 		return ctx, nil
 	}
@@ -437,7 +437,9 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, frame
 	marker := cur.dispatchMarker()
 	same := strings.HasSuffix(cur.Revision, "/turn/"+openAIWSRouteTurnDigest(r.post.turnID))
 	if cur.Owner != "" || same {
-		if cur.Owner == "" && marker.http {
+		// A well-formed marker for this turn proves an attempt, not its
+		// transport or outcome. Do not infer permission to resend it.
+		if cur.Owner == "" && marker.nonce != "" {
 			logOpenAIWSModeInfo("responses_route outcome=previous_delivery_unknown")
 			return ctx, ErrResponsesTurnUncertain
 		}
