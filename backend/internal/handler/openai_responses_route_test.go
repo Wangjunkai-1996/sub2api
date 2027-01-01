@@ -383,6 +383,26 @@ func TestResponsesUncertainReply(t *testing.T) {
 	responsesRouteError(c, service.ErrResponsesTurnUncertain, false, func(*gin.Context, int, string, string, bool) { t.Fatal("unexpected retryable error") })
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.Equal(t, "responses_turn_unconfirmed", gjson.Get(w.Body.String(), "error.code").Str)
-	require.Contains(t, w.Body.String(), "may have run")
+	require.Contains(t, w.Body.String(), "可能已经执行")
 	require.Empty(t, w.Header().Get("Retry-After"))
+}
+
+func TestResponsesAdmissionStops(t *testing.T) {
+	for code, err := range map[string]error{
+		"responses_invalid_history":   service.ErrResponsesInvalidHistory,
+		"responses_state_unavailable": service.ErrResponsesRouteRead,
+		"responses_owner_unresolved":  service.ErrResponsesOwnerUnresolved,
+		"responses_turn_active":       service.ErrResponsesTurnActive,
+	} {
+		t.Run(code, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			responsesRouteError(c, err, false, func(*gin.Context, int, string, string, bool) { t.Fatal("unexpected retryable error") })
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Equal(t, code, gjson.Get(w.Body.String(), "error.code").Str)
+			require.Empty(t, w.Header().Get("Retry-After"))
+		})
+	}
+	require.Nil(t, responsesAdmissionError(service.ErrOpenAIWSReconnectRejected))
+	require.Nil(t, responsesAdmissionError(service.ErrOpenAIWSFreshTurnNotSent))
 }

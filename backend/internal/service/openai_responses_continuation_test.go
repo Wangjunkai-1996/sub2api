@@ -57,10 +57,24 @@ func TestResponsesRollingReader(t *testing.T) {
 	f, body := startResponsesContinuation(t, wsPinnedReason)
 	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
 	before := f.cache.route
+	// An unrelated user task must not inherit the native tool receipt.
+	for _, ordinary := range []string{handoffPost, strings.Replace(handoffPost, "step", "another", 1)} {
+		ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(ordinary))
+		require.NoError(t, err)
+		require.Nil(t, openAIHTTPRoute(ctx))
+		done()
+		require.Equal(t, before, f.cache.route)
+	}
 	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
 	require.NoError(t, err)
-	require.Nil(t, openAIHTTPRoute(ctx))
+	require.NotNil(t, openAIHTTPRoute(ctx))
+	require.True(t, RequiresOpenAIResponsesBinding(ctx))
+	require.False(t, openAIHTTPRoute(ctx).canMove())
 	done()
+	require.Equal(t, before, f.cache.route)
+	tampered := strings.Replace(body, `"name":"edit"`, `"name":"other"`, 1)
+	_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(tampered))
+	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 	require.Equal(t, before, f.cache.route)
 
 	// Emulate the next producer, then return to the managed reader.
@@ -652,5 +666,204 @@ func TestResponsesClosedTaskOnOrigin(t *testing.T) {
 			require.EqualValues(t, 902, f.cache.route.AccountID)
 			require.Empty(t, f.cache.owners)
 		})
+	}
+}
+
+func TestResponsesManagedOriginAdmission(t *testing.T) {
+	const nonce = "00000000-0000-4000-a000-000000000001"
+	for _, name := range []string{"long_label", "private", "busy", "unknown", "tampered", "same_turn", "tool_note"} {
+		t.Run(name, func(t *testing.T) {
+			f, tools := startResponsesContinuation(t, wsPinnedReason)
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			body := strings.Replace(tools, ","+wsPinnedTool+","+handoffResult, "", 1)
+			if name == "tool_note" {
+				body = strings.TrimSuffix(tools, "]}") + "," + handoffQuestion + "]}"
+			} else {
+				f.cache.route.Revision = "unconfirmed/901:42/" + nonce + "/turn/" + openAIWSRouteTurnDigest("previous")
+			}
+			var want error
+			switch name {
+			case "long_label":
+				body = strings.Replace(body, wsPinnedReason, `{"type":"message","id":"msg_`+strings.Repeat("x", 70)+`","role":"assistant","content":"ok"}`, 1)
+			case "busy":
+				f.cache.route.Revision = "legacy/" + nonce
+				scope, _ := resolveOpenAIWSExecutionScope(f.request("POST"), []byte(body), 15)
+				window := openAIWSSessionPreemptCacheHash(15, scope)
+				owner := []byte("native/901:42/" + nonce)
+				_, claimErr := f.cache.ClaimOpenAIResponsesSessionWindow(f.ctx, f.group, window, owner, OpenAIWSRouteOwnerTTL)
+				require.NoError(t, claimErr)
+				defer func() { require.Equal(t, owner, f.cache.owners[f.cache.key(f.group, window)]) }()
+				want = ErrResponsesOwnerUnresolved
+			case "unknown":
+				f.cache.route.Revision = "unconfirmed/901:42/missing/turn/" + openAIWSRouteTurnDigest("previous")
+				want = ErrOpenAIWSReconnectRejected
+			case "tampered":
+				body = strings.Replace(body, wsPinnedReason, `{"type":"message","id":"bad_1","role":"assistant","content":"ok"}`, 1)
+				want = ErrResponsesInvalidHistory
+			case "same_turn":
+				body = strings.Replace(body, "step", "previous", 1)
+				want = ErrResponsesTurnUncertain
+			}
+			before := f.cache.route
+			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			if want != nil {
+				require.ErrorIs(t, err, want)
+				require.Nil(t, openAIHTTPRoute(ctx))
+			} else {
+				require.NoError(t, err)
+				require.True(t, RequiresOpenAIResponsesBinding(ctx))
+				r := openAIHTTPRoute(ctx)
+				require.False(t, r.canMove())
+				require.False(t, r.allowsTarget("902:43"))
+				require.True(t, r.allowsTarget("901:42"))
+				finish()
+			}
+			require.Equal(t, before, f.cache.route)
+		})
+	}
+}
+
+// A new turn ID doesn't close a batch. The client carries its tool results
+// and a newly labelled user instruction across the transport change.
+func TestResponsesResumeAfterRefusal(t *testing.T) {
+	const note = `{"type":"message","id":"msg_follow","role":"user","content":[{"type":"input_text","text":"continue"}]}`
+	for _, mode := range []string{"same", "next", "again", "missing_note", "changed_call", "incomplete", "reference", "duplicate", "bad_note", "ws"} {
+		t.Run(mode, func(t *testing.T) {
+			f, body := startResponsesContinuation(t, wsPinnedReason)
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			prior := f.cache.route
+			if mode != "same" {
+				body = strings.Replace(body, "step", "next", 1)
+			}
+			if mode != "missing_note" {
+				body = strings.TrimSuffix(body, "]}") + "," + note + "]}"
+			}
+			switch mode {
+			case "again", "duplicate":
+				n := note
+				if mode == "again" {
+					n = strings.Replace(n, "msg_follow", "msg_again", 1)
+				}
+				body = strings.TrimSuffix(body, "]}") + "," + n + "]}"
+			case "changed_call":
+				body = strings.Replace(body, `"arguments":"{}"`, `"arguments":"[]"`, 1)
+			case "incomplete":
+				body = strings.Replace(body, ","+handoffResult, "", 1)
+			case "reference":
+				body = strings.Replace(body, note, `{"type":"item_reference","id":"msg_old"}`, 1)
+			case "bad_note":
+				body = strings.Replace(body, "input_text", "input_file", 1)
+			case "ws":
+				frame := []byte(strings.Replace(body, "{", `{"type":"response.create",`, 1))
+				ctx, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), frame)
+				require.NoError(t, err)
+				r := openAIWSReconnectFromContext(ctx)
+				require.NotNil(t, r)
+				require.NotEmpty(t, r.pinnedBatch)
+				require.False(t, r.canMove())
+				require.True(t, r.checked(frame))
+				return
+			}
+			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			if mode != "same" && mode != "next" && mode != "again" {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Nil(t, openAIHTTPRoute(ctx))
+				require.Equal(t, prior, f.cache.route)
+				return
+			}
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.True(t, r.post.verifiedPinned)
+			require.False(t, r.canMove())
+			require.True(t, r.allowsTarget("901:42"))
+			require.False(t, r.allowsTarget("902:43"))
+			require.Equal(t, body, string(r.history.body([]byte(body), false)))
+			var history openAIWSReconnectTools
+			history.collectDeliveredBatch(r.post.replayInput)
+			require.True(t, history.repeated("response.output_item.done", []byte(`{"item":`+strings.Replace(wsPinnedTool, "old", "new", 1)+`}`)))
+			finish()
+			require.Equal(t, prior, f.cache.route)
+		})
+	}
+}
+
+func TestResponsesPortableToolHistory(t *testing.T) {
+	search := `{"type":"web_search_call","id":"ws_tag","action":{"type":"search","query":"find"},"status":"completed"}`
+	long := `{"type":"message","role":"assistant","phase":"final_answer","id":"msg_` + strings.Repeat("a", 70) + `","content":"final"}`
+	for _, tc := range []struct {
+		name, history string
+		portable      bool
+	}{
+		{"search", search + "," + wsPinnedFinal, true},
+		{"long", long, true},
+		{"opaque", wsPinnedReason + "," + long, false},
+		{"resource", strings.Replace(search, `"query"`, `"resource":"opaque","query"`, 1) + "," + wsPinnedFinal, false},
+		{"pending", strings.Replace(search, "completed", "in_progress", 1) + "," + wsPinnedFinal, false},
+		{"duplicate", long + "," + long, false},
+		{"inline_ref", long + `,{"type":"item_reference","id":"msg_x"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, body := startResponsesContinuation(t, priorSummary)
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			body = strings.Replace(body, priorSummary+","+wsPinnedFinal, tc.history, 1)
+			before := f.cache.route
+			ctx, release, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			if err != nil {
+				require.False(t, tc.portable)
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Equal(t, before, f.cache.route)
+				return
+			}
+			defer release()
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.Equal(t, tc.portable, r.canMove())
+			if !tc.portable {
+				require.True(t, r.history.pinnedOnly)
+				return
+			}
+			wire := string(r.history.body([]byte(body), true))
+			require.NotEmpty(t, wire)
+			require.Contains(t, wire, handoffResult)
+			require.NotContains(t, wire, `"id":`)
+			require.NotContains(t, wire, "encrypted_content")
+			if tc.name == "search" {
+				require.Contains(t, wire, `"query":"find"`)
+			}
+			require.Equal(t, body, string(r.history.body([]byte(body), false)))
+		})
+	}
+}
+
+func TestResponsesFinalMessageLabel(t *testing.T) {
+	const added = `{"output_index":0,"item":{"type":"message","role":"assistant","content":[],"status":"in_progress","id":"bad_1"}}`
+	clean := codexAssistantMessage("response.output_item.added", []byte(added))
+	require.JSONEq(t, strings.Replace(added, `,"id":"bad_1"`, "", 1), string(clean))
+	for _, unrelated := range []string{strings.Replace(added, "bad_1", "msg_ok", 1), strings.Replace(added, "index\":0", "index\":1", 1), strings.Replace(added, "message", "function_call", 1)} {
+		require.Equal(t, []byte(unrelated), codexAssistantMessage("response.output_item.added", []byte(unrelated)))
+	}
+	const msg = `{"type":"message","status":"completed","phase":"final_answer","role":"assistant","content":[{"type":"output_text","text":"ok"}],"id":"wrong_1"}`
+	for _, kind := range []string{"response.output_item.done", "response.completed"} {
+		wire := func(item string) []byte {
+			if kind == "response.completed" {
+				return []byte(`{"response":{"output":[` + item + `]}}`)
+			}
+			return []byte(`{"item":` + item + `}`)
+		}
+		original := wire(msg)
+		clean := codexAssistantMessage(kind, original)
+		require.JSONEq(t, string(wire(strings.Replace(msg, `,"id":"wrong_1"`, "", 1))), string(clean))
+		require.Equal(t, wire(msg), original)
+		for _, other := range []string{
+			strings.Replace(msg, "wrong_1", "msg_ok", 1),
+			strings.Replace(msg, "final_answer", "commentary", 1),
+			strings.Replace(msg, "assistant", "user", 1),
+			strings.Replace(msg, "output_text", "item_reference", 1),
+			strings.Replace(msg, "{", `{"id":"msg_x",`, 1),
+			strings.Replace(msg, "{", `{"call_id":"call",`, 1),
+		} {
+			require.Equal(t, wire(other), codexAssistantMessage(kind, wire(other)))
+		}
 	}
 }

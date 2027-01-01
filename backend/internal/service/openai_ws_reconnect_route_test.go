@@ -128,7 +128,7 @@ func TestWSReconnectRouteSelectionAndDelivery(t *testing.T) {
 			if strings.Contains(tc.name, "cooling account") {
 				slots.coolingAccountID = a.ID
 				const call = `{"type":"function_call","name":"edit","call_id":"call_1","arguments":"{}"}`
-				batch := make(openAIWSReconnectBatch)
+				var batch openAIWSToolDelivery
 				require.True(t, batch.add(gjson.Parse(call)))
 				proof := batch.confirm("task1", gjson.Parse("["+call+"]"))
 				require.NotEmpty(t, proof)
@@ -712,6 +712,10 @@ func TestWSReconnectPinnedRelease(t *testing.T) {
 			r := openAIWSReconnectFromContext(prepared)
 			if name != "released" && name != "bridge released" {
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				if name == "lost cache" {
+					require.ErrorIs(t, err, ErrResponsesRouteRead)
+					require.NotErrorIs(t, err, ErrResponsesOwnerUnresolved)
+				}
 				require.Nil(t, r)
 				return
 			}
@@ -726,5 +730,85 @@ func TestWSReconnectPinnedRelease(t *testing.T) {
 			require.NoError(t, guard.claim(prepared, "native"))
 			require.NoError(t, guard.beforeWrite(prepared, false, "new"))
 		})
+	}
+}
+
+// A real Codex client preserves a long direct message ID on a cold reconnect.
+// These labels are not response references and never authorize migration.
+func TestWSFreshTaskOriginLabels(t *testing.T) {
+	long := "msg_" + strings.Repeat("a", 68)
+	final := strings.Replace(wsPinnedFinal, "{", `{"type":"message","id":"`+long+`",`, 1)
+	call := `{"type":"custom_tool_call","id":"ctc_test","name":"edit","call_id":"x","input":"{}"}`
+	result := `{"type":"custom_tool_call_output","id":"ctco_test","call_id":"x","output":"ok"}`
+	search := `{"type":"web_search_call","id":"ws_test","status":"completed","action":{"type":"search","query":"find"}}`
+	next := `,{"role":"user","content":"next"}`
+	for _, tc := range []struct {
+		name, history string
+		allow         bool
+	}{
+		{"long_message", final + next, true},
+		{"custom_pair", call + "," + result + "," + wsPinnedFinal + next, true},
+		{"search", search + "," + wsPinnedFinal + next, true},
+		{"private", wsPinnedReason + "," + final + next, true},
+		{"public_summary", priorDecorated + "," + final + next, true},
+		{"bad_prefix", strings.Replace(final, "msg_", "fc_", 1) + next, false},
+		{"too_long", strings.Replace(final, long, "msg_"+strings.Repeat("a", 125), 1) + next, false},
+		{"duplicate_label", final + "," + final + next, false},
+		{"duplicate_key", strings.Replace(final, "{", `{"id":"msg_a",`, 1) + next, false},
+		{"nested_reference", strings.Replace(final, "{", `{"extra":{"file_id":"file_a"},`, 1) + next, false},
+		{"reference", final + `,{"type":"item_reference","id":"msg_a"}` + next, false},
+		{"open_batch", call + next, false},
+		{"missing_answer", call + "," + result + next, false},
+		{"unproven_tool", final + next + "," + call + "," + result, false},
+		{"pending_search", search + next, false},
+		{"incomplete_search", strings.Replace(search, "completed", "in_progress", 1) + "," + final + next, false},
+		{"duplicate_call", call + "," + result + "," + strings.ReplaceAll(call+","+result, "_test", "_another") + "," + final + next, false},
+		{"commentary", strings.Replace(final, "final_answer", "commentary", 1) + next, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			frame := []byte(strings.Replace(handoffPrefix, "{", `{"type":"response.create",`, 1) + handoffQuestion + "," + tc.history + "]}")
+			f.cache.route.Revision = "unconfirmed/901:42/00000000-0000-4000-a000-000000000001/turn/" + openAIWSRouteTurnDigest("older")
+			before := f.cache.route
+			ctx, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), frame)
+			require.Equal(t, before, f.cache.route)
+			if !tc.allow {
+				switch tc.name {
+				case "bad_prefix", "too_long", "duplicate_label", "duplicate_key":
+					require.ErrorIs(t, err, ErrResponsesInvalidHistory)
+				default:
+					require.ErrorIs(t, err, ErrOpenAIWSFreshTurnNotSent)
+				}
+				require.Nil(t, openAIWSReconnectFromContext(ctx))
+				return
+			}
+			require.NoError(t, err)
+			r := openAIWSReconnectFromContext(ctx)
+			require.NotNil(t, r)
+			require.True(t, r.needsCleanSocket())
+			require.False(t, r.canMove())
+			require.True(t, r.allowsTarget("901:42"))
+			require.False(t, r.allowsTarget("902:43"))
+			require.False(t, openAIWSIndependentFrame(frame, "", ""))
+			f.cache.route.Revision = strings.Replace(before.Revision, openAIWSRouteTurnDigest("older"), openAIWSRouteTurnDigest("step"), 1)
+			_, err = f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), frame)
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			require.NotErrorIs(t, err, ErrOpenAIWSFreshTurnNotSent)
+		})
+	}
+}
+
+func TestWSOriginInputCompatibility(t *testing.T) {
+	raw := []byte(handoffPrefix + handoffQuestion + "," + wsPinnedReason + "," + wsPinnedTool + "," + handoffResult + `,{"type":"message","id":"msg_` + strings.Repeat("a", 68) + `","role":"assistant","content":"done"},` + handoffQuestion + "]}")
+	cleaned, changed, err := sanitizeOpenAIResponsesInputItemIDs(raw)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.True(t, originInputMatches(raw, raw))
+	require.True(t, originInputMatches(raw, cleaned))
+	for _, field := range []string{"opaque", "saved", "{}", "old", "done"} {
+		changed := strings.Replace(string(cleaned), field, "changed", 1)
+		require.NotEqual(t, string(cleaned), changed)
+		require.False(t, originInputMatches(raw, []byte(changed)), field)
 	}
 }

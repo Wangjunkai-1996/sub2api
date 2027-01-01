@@ -202,7 +202,8 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 				kind = "http-native-"
 			}
 		}
-		nonce := next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly, kind)
+		pinned := r != nil && r.key == g.key && r.history.pinnedOnly && (r.post != nil || !r.legacyDispatch || r.observed.hasResponsesState())
+		nonce := next.nonce(pinned, kind)
 		next.Revision = "unconfirmed/" + g.target + "/" + nonce
 		if turnID != "" && !g.compat {
 			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
@@ -265,16 +266,21 @@ func (r OpenAIWSSessionRoute) pendingTurn() bool {
 	return strings.HasPrefix(r.Revision, "unconfirmed/") && strings.Contains(r.Revision, "/turn/")
 }
 
-func (r OpenAIWSSessionRoute) idleLegacyBinding() bool {
-	if r.Owner != "" || r.bindingID() == "" {
-		return false
-	}
-	for _, prefix := range []string{"legacy/", "bridge/" + r.bindingID() + "/", "compat/" + r.bindingID() + "/"} {
-		if id, ok := strings.CutPrefix(r.Revision, prefix); ok && len(id) == 36 && uuid.Validate(id) == nil {
-			return true
+func (r OpenAIWSSessionRoute) legacyVersion() (string, bool) {
+	binding := r.bindingID()
+	if binding != "" {
+		for _, prefix := range []string{"legacy/", "bridge/" + binding + "/", "compat/" + binding + "/"} {
+			if id, ok := strings.CutPrefix(r.Revision, prefix); ok {
+				return id, true
+			}
 		}
 	}
-	return false
+	return "", false
+}
+
+func (r OpenAIWSSessionRoute) idleLegacyBinding() bool {
+	id, ok := r.legacyVersion()
+	return ok && r.Owner == "" && len(id) == 36 && uuid.Validate(id) == nil
 }
 
 // A single parser for an outstanding write, shared by active-owner checks,
