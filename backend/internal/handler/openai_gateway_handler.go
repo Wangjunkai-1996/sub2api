@@ -305,20 +305,33 @@ func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecord
 	}, done
 }
 
-func responsesRouteError(c *gin.Context, err error, started bool, write func(*gin.Context, int, string, string, bool)) {
-	if !started && !c.Writer.Written() && errors.Is(err, service.ErrResponsesTurnUncertain) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"type": "invalid_request_error", "code": "responses_turn_unconfirmed",
-			"message": "The earlier request may have run. This duplicate was not sent. Check the previous result before starting a new turn.",
-		}})
-		return
+// Stop an automatic retry only for a specific admission decision. A
+// failed recheck of an occupied route says nothing about the earlier write.
+func responsesAdmissionError(err error) gin.H {
+	var code, message string
+	switch {
+	case errors.Is(err, service.ErrResponsesRouteRead):
+		code, message = "responses_state_unavailable", "暂时无法核实上一轮状态，本次请求未发出。请先核对上一轮结果，稍后再继续。"
+	case errors.Is(err, service.ErrResponsesOwnerUnresolved):
+		code, message = "responses_owner_unresolved", "上一连接尚未确认结束，本次请求未发出。请等上一轮结束后再继续，不要重复执行工具。"
+	case errors.Is(err, service.ErrResponsesInvalidHistory):
+		code, message = "responses_invalid_history", "无法核实这段对话的历史记录，本次请求未发出。请在新对话中提供必要的文字和已有结果，不要重复执行工具。"
+	case errors.Is(err, service.ErrResponsesTurnUncertain):
+		code, message = "responses_turn_unconfirmed", "上一轮可能已经执行，本次请求未发出。请先核对已有结果，不要重复执行工具。"
+	case errors.Is(err, service.ErrResponsesTurnActive):
+		code, message = "responses_turn_active", "上一轮仍在处理中，本次请求未发出。请等上一轮结束后再继续。"
+	default:
+		return nil
 	}
-	if !started && !c.Writer.Written() && errors.Is(err, service.ErrResponsesTurnActive) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"type": "invalid_request_error", "code": "responses_turn_active",
-			"message": "Another request for this turn is still processing. This submission was not sent. Wait for the original request before continuing.",
-		}})
-		return
+	return gin.H{"type": "invalid_request_error", "code": code, "message": message}
+}
+
+func responsesRouteError(c *gin.Context, err error, started bool, write func(*gin.Context, int, string, string, bool)) {
+	if !started && !c.Writer.Written() {
+		if detail := responsesAdmissionError(err); detail != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": detail})
+			return
+		}
 	}
 	status := http.StatusServiceUnavailable
 	if errors.Is(err, service.ErrOpenAIWSReconnectRejected) {
@@ -3958,6 +3971,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if err != nil {
 			reqLog.Warn("openai.websocket_reconnect_route_unavailable")
 			const reason = "session routing unavailable; please retry later"
+			if detail := responsesAdmissionError(err); detail != nil {
+				writeResponsesAdmissionError(ctx, wsConn, firstMessage, detail)
+				return
+			}
 			if errors.Is(err, service.ErrOpenAIWSFreshTurnNotSent) {
 				closeBeforeProxy(reason)
 				return
@@ -5580,6 +5597,21 @@ func writeContentModerationWSError(ctx context.Context, conn *coderws.Conn, deci
 	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	_ = conn.Write(writeCtx, coderws.MessageText, payload)
+}
+
+// Before the first upstream write only. A normal close without this
+// structured error leaves the relay unable to determine dispatch.
+func writeResponsesAdmissionError(ctx context.Context, conn *coderws.Conn, frame []byte, detail gin.H) {
+	event := gin.H{"type": "error", "status": http.StatusBadRequest, "error": detail}
+	if id := gjson.GetBytes(frame, "stream_id"); id.Type == gjson.String && len(id.Str) <= 128 {
+		event["stream_id"] = id.Str
+	}
+	if payload, err := json.Marshal(event); err == nil {
+		writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_ = conn.Write(writeCtx, coderws.MessageText, payload)
+	}
+	closeOpenAIClientWS(conn, coderws.StatusPolicyViolation, "cannot resume this request")
 }
 
 // writePreviousResponseNotFoundWSError sends an error frame telling the client

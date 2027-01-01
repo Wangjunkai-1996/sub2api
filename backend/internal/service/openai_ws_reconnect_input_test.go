@@ -153,7 +153,7 @@ func TestWSReconnectToolBatch(t *testing.T) {
 		outB   = `{"type":"function_call_output","call_id":"b","output":"listed"}`
 		both   = header + a + "," + b + "," + outB + "," + outA + `]}`
 	)
-	batch := make(openAIWSReconnectBatch)
+	var batch openAIWSToolDelivery
 	require.True(t, batch.add(gjson.Parse(a)))
 	require.True(t, batch.add(gjson.Parse(b)))
 	proof := batch.confirm("task1", gjson.Parse("["+b+","+a+"]"))
@@ -165,6 +165,7 @@ func TestWSReconnectToolBatch(t *testing.T) {
 	require.Empty(t, batch.confirm("task1", gjson.Result{}))
 	require.Empty(t, batch.confirm("task1", gjson.Parse("["+a+"]")))
 	require.Empty(t, batch.confirm("task1", gjson.Parse("["+a+","+b+","+b+"]")))
+	require.Empty(t, batch.confirm("task1", gjson.Parse("["+wsPinnedReason+","+b+","+a+"]")))
 	followup := strings.TrimSuffix(both, "]}") + `,{"role":"user","content":"check the result"}]}`
 	next := strings.Replace(followup, "task1", "task2", 1)
 	require.False(t, openAIWSIndependentFrame([]byte(followup), "", "stopped/"+proof))

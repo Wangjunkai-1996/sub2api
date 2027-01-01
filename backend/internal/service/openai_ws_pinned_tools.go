@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -25,7 +27,7 @@ func (d *openAIWSToolDelivery) add(item gjson.Result) bool {
 	}
 	kind := item.Get("type").Str
 	if kind == "reasoning" {
-		if !first || len(item.Raw) > 1<<20 || !openAIWSInlineReasoning(item) {
+		if !first || len(item.Raw) > 1<<20 || !validReasoningItem(item, false) {
 			return false
 		}
 		var summary []string
@@ -62,27 +64,22 @@ func (d *openAIWSToolDelivery) proof(turn string) string {
 	return fmt.Sprintf("%s/inline/%x", base, sha256.Sum256(raw))
 }
 
+// Reconcile the actual stream with the terminal list. Ordinary parallel
+// calls may reorder. Encrypted batches also bind the reasoning and order.
 func (d *openAIWSToolDelivery) confirm(turn string, output gjson.Result) string {
-	if d.reasoning == "" {
-		return d.calls.confirm(turn, output)
-	}
-	if !output.IsArray() {
+	if turn == "" || len(d.calls) == 0 || !output.IsArray() {
 		return ""
 	}
-	var final openAIWSToolDelivery
-	valid := true
-	output.ForEach(func(_, item gjson.Result) bool {
-		valid = final.add(item)
-		return valid
-	})
-	if !valid {
+	var terminal openAIWSToolDelivery
+	for _, item := range output.Array() {
+		if !terminal.add(item) {
+			return ""
+		}
+	}
+	if d.reasoning != terminal.reasoning || !slices.Equal(d.order, terminal.order) || !maps.Equal(d.calls, terminal.calls) {
 		return ""
 	}
-	proof := d.proof(turn)
-	if proof != final.proof(turn) {
-		return ""
-	}
-	return proof
+	return d.proof(turn)
 }
 
 // Never use this as evidence of portability. Rebuild the final batch from
@@ -96,35 +93,42 @@ func (check *openAIWSHistoryCheck) pinnedTools(raw []byte, batch string) bool {
 	if !inline {
 		return batch != "" && openAIWSIndependentFrame(raw, "", batch)
 	}
-	*check = openAIWSHistoryCheck{pinned: true, boundLabels: check.boundLabels, deliveredPrefix: check.deliveredPrefix}
+	*check = openAIWSHistoryCheck{pinned: true, boundLabels: check.boundLabels, originalTask: check.originalTask, deliveredPrefix: check.deliveredPrefix}
 	if base == "" || check.rejection(raw, "", base) != "" || !check.inline {
 		return false
 	}
-	var d openAIWSToolDelivery
-	ended := false
-	parseRawJSONView(raw).Get("input").ForEach(func(i, item gjson.Result) bool {
-		if int(i.Int()) < check.deliveredPrefix {
-			return true
+	turn := openAIWSReconnectTurnID(raw)
+	_, want, _ := strings.Cut(batch, "/")
+	input := parseRawJSONView(raw).Get("input").Array()
+	end := len(input)
+	for end > 0 && isResponsesToolResult(input[end-1]) {
+		end--
+	}
+	return end > check.deliveredPrefix && end < len(input) && matchDeliveredTools(input[check.deliveredPrefix:end], turn, want)
+}
+
+// Use the unmodified client items for both closed tasks and inline
+// continuations. Compare the complete contiguous batch before its results.
+func matchDeliveredTools(prefix []gjson.Result, turn, want string) bool {
+	i := len(prefix)
+	for i > 0 && isResponsesLocalCall(prefix[i-1]) {
+		i--
+	}
+	if i == len(prefix) {
+		return false
+	}
+	if strings.Contains(want, "/inline/") {
+		if i == 0 || prefix[i-1].Get("type").Str != "reasoning" {
+			return false
 		}
-		switch item.Get("type").Str {
-		case "reasoning":
-			d = openAIWSToolDelivery{}
-			ended = false
-			if !d.add(item) {
-				return false
-			}
-		case "function_call", "custom_tool_call":
-			if ended || d.reasoning == "" || !d.add(item) {
-				d = openAIWSToolDelivery{}
-			}
-			ended = false
-		case "function_call_output", "custom_tool_call_output":
-			ended = true
-		default:
-			d = openAIWSToolDelivery{}
-			ended = false
+		i--
+	}
+	var delivery openAIWSToolDelivery
+	for _, item := range prefix[i:] {
+		if !delivery.add(item) {
+			return false
 		}
-		return true
-	})
-	return ended && d.reasoning != "" && d.proof(openAIWSReconnectTurnID(raw)) == batch
+	}
+	_, got, ok := strings.Cut(delivery.proof(turn), "/")
+	return ok && got == want
 }

@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +15,7 @@ import (
 
 var errResponsesToolBlocked = errors.New("responses tool replay blocked")
 
-// After a public-history migration, the replacement model can repeat a
+// During recovery or migration the model can repeat a
 // command already executed by the client. Inspect the actual SSE bytes after
 // all aliases, namespaces and tool formats have been restored. A client may
 // execute on item.done, so verify the whole tool suffix before releasing it.
@@ -44,7 +43,7 @@ type responsesToolParts struct {
 
 func responsesOutput(ctx context.Context, dst io.Writer, upstream io.Closer, delivery *responsesStreamDelivery) (io.Writer, *responsesToolGuard) {
 	r := openAIHTTPRoute(ctx)
-	if r == nil || !r.post.migrating || (r.history.publicThrough == 0 && r.history.publicClean == 0) {
+	if r == nil || (r.resumeInput == nil && !r.guardsMigration()) {
 		return dst, nil
 	}
 	g := &responsesToolGuard{dst: dst, upstream: upstream, delivery: delivery}
@@ -56,34 +55,8 @@ func responsesOutput(ctx context.Context, dst io.Writer, upstream io.Closer, del
 	return g, g
 }
 
-// Input has already passed full history and batch verification. Retain IDs
-// across turns, including OAuth wire aliases. A new ID with identical arguments
-// is suspicious only for the batch whose results were just submitted.
-func (h *openAIWSReconnectTools) collectDeliveredBatch(raw []byte) {
-	h.ids = make(map[string]bool)
-	h.turnID = openAIWSReconnectTurnID(raw)
-	pending := 0
-	parseRawJSONView(raw).Get("input").ForEach(func(_, item gjson.Result) bool {
-		switch kind := item.Get("type").Str; kind {
-		case "function_call", "custom_tool_call":
-			id := item.Get("call_id").Str
-			h.ids[strings.Clone(id)] = true
-			h.ids[normalizeCodexCallIDForItemType(kind, id)] = true
-			if pending == 0 || h.calls == nil {
-				h.calls = make(map[[sha256.Size]byte]bool)
-			}
-			key, _ := openAIWSReconnectCallKey(item)
-			h.calls[key] = true
-			pending++
-		case "function_call_output", "custom_tool_call_output":
-			pending--
-		default:
-			if pending == 0 {
-				h.calls = nil
-			}
-		}
-		return true
-	})
+func (r *openAIWSReconnectRoute) guardsMigration() bool {
+	return r.post.migrating && (r.history.publicThrough > 0 || r.history.publicClean > 0 || strings.Contains(r.observed.Revision, "/tools/"))
 }
 
 func (g *responsesToolGuard) ready() bool {
@@ -179,11 +152,8 @@ func (g *responsesToolGuard) inspect(kind string, data []byte) {
 }
 
 func isResponsesLocalCall(item gjson.Result) bool {
-	switch item.Get("type").Str {
-	case "function_call", "custom_tool_call":
-		return true
-	}
-	return false
+	kind := item.Get("type").Str
+	return kind == "function_call" || kind == "custom_tool_call"
 }
 
 // A benign done item must not authorize conflicting added/delta bytes.

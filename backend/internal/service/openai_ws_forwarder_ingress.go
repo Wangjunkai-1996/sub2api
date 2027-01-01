@@ -691,15 +691,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	var routeGuard *openAIWSRouteGuard
 	var warmupID, warmupConn, reconnectBatch string
 	prepareReconnect := func(p *openAIWSClientPayload) bool {
-		if reconnect != nil && reconnect.freshTurn && (reconnect.inlineHistory || strings.Contains(routeGuard.current.Revision, "/interrupted/")) {
-			// Recheck the actual frame against the same revision. Inline
-			// reasoning never leaves this binding or needs its IDs stripped.
+		if reconnect != nil && reconnect.preserveInput {
+			// Admission checked this complete frame. The route CAS still
+			// fences a changed version. Only the normal ID sanitizer may run.
+			return !routeGuard.migrating && reconnect.checked(p.rawForHash) &&
+				reconnect.pin.bindingID() == routeGuard.target &&
+				originInputMatches(p.rawForHash, p.payloadRaw)
+		}
+		if reconnect != nil && reconnect.freshTurn && strings.Contains(routeGuard.current.Revision, "/interrupted/") {
 			preview := openAIWSReconnectRoute{observed: routeGuard.current}
-			if !preview.admitFreshTurn(c, p.rawForHash, threadID) || preview.inlineHistory != reconnect.inlineHistory {
-				return false
-			}
-			// A compatibility rewrite must not silently remove inline history.
-			return !preview.inlineHistory || parseRawJSONView(p.rawForHash).Get("input").Raw == parseRawJSONView(p.payloadRaw).Get("input").Raw
+			return preview.admitFreshTurn(c, p.rawForHash, threadID) && !preview.preserveInput
 		}
 		_, reconnectBatch, _ = strings.Cut(routeGuard.current.Revision, "/tools/")
 		if reconnect != nil && reconnect.pinnedBatch != "" {
@@ -1598,7 +1599,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if routeGuard != nil {
 			completedBatch = ""
 			if routeGuard.migrating || (turn == 1 && reconnect.needsCleanSocket()) {
-				historyTools.collect(upstreamPayload, clientTurnID)
+				if reconnect != nil && reconnect.resumeInput != nil {
+					historyTools.collectDeliveredBatch(reconnect.resumeInput)
+				} else {
+					historyTools.collect(upstreamPayload, clientTurnID)
+				}
 			} else if clientTurnID == "" || clientTurnID != historyTools.turnID {
 				historyTools = openAIWSReconnectTools{}
 			}
@@ -1607,6 +1612,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		turnPreviousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(turnPreviousResponseID)
 		turnPromptCacheKey := openAIWSPayloadStringFromRaw(payload, "prompt_cache_key")
 		turnStoreDisabled := s.isOpenAIWSStoreDisabledInRequestRaw(payload, account)
+		// A relay can replace the user agent. Use the authenticated turn,
+		// not the product name, to identify stateless history delivery.
+		localHistory := routeGuard != nil && !routeGuard.compat && turnStoreDisabled &&
+			verifiedResponsesClient(c, currentClientPayload, clientTurnID)
 		eventCount := 0
 		tokenEventCount := 0
 		terminalEventCount := 0
@@ -1915,6 +1924,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				// 仍要按未改写的原始 payload 判定账号状态，这正是
 				// sanitizeOpenAICapacityShedErrorCodeForClient 注释里写明的前提。
 				clientMessage := upstreamMessage
+				if localHistory {
+					clientMessage = codexAssistantMessage(eventType, clientMessage)
+				}
 				if quotaPath != "" {
 					clientMessage = nativeWSClientQuota(clientMessage, quotaPath)
 				} else if eventType == "error" || eventType == "response.failed" {

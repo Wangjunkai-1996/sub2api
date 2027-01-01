@@ -23,7 +23,7 @@ func TestWSReconnectLateToolCommit(t *testing.T) {
 	cfg := newWSFailLoudTestConfig()
 	cfg.Gateway.OpenAIWS.NativeReconnectEnabled = true
 	const frame = `{"type":"response.create","model":"gpt-5.1","store":false,"client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"turn_id\":\"first\"}"},"input":[{"role":"user","content":"go"},` + wsPinnedTool + `,{"type":"function_call_output","call_id":"old","output":"saved"}]}`
-	proof := make(openAIWSReconnectBatch)
+	var proof openAIWSToolDelivery
 	require.True(t, proof.add(gjson.Parse(wsPinnedTool)))
 	batch := proof.confirm("first", gjson.Parse("["+wsPinnedTool+"]"))
 	require.NotEmpty(t, batch)

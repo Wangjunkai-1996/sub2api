@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -98,37 +97,56 @@ func openAIWSReconnectThreadMatches(c *gin.Context, raw []byte, threadID string)
 	return strong && kind != openAIWSRequestKindPrewarm
 }
 
-var openAIWSReconnectItemID = regexp.MustCompile(`^(msg|fc|fco)_[a-zA-Z0-9_-]+$`)
 var openAIWSDeclarationID = regexp.MustCompile(`^at_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// This format is never proof of an independent transcript. A POST may
-// keep these direct labels only after matching its HTTP receipt and full
-// tool batch on the original binding. Nested references still fail.
-var responsesBoundItemID = regexp.MustCompile(`^(msg|fc|fco|ctc|ctco|ws)_[a-zA-Z0-9_-]+$`)
+// Direct labels identify inline items, never parent responses. Small labels
+// are accepted by the portable validator. Extended labels require an origin
+// proof as well as a closed transcript or an attested HTTP prefix.
+var responsesItemID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-func responsesBoundLabel(item gjson.Result) bool {
+type responsesLabel uint8
+
+const (
+	invalidLabel responsesLabel = iota
+	portableLabel
+	originLabel
+)
+
+// A client label is not an upstream object identifier. In particular,
+// Codex labels custom-tool results differently from the upstream API.
+var responsesLabelRules = map[string]struct {
+	prefix   string
+	portable bool
+}{
+	"":                        {"msg", false},
+	"message":                 {"msg", true},
+	"function_call":           {"fc", true},
+	"function_call_output":    {"fco", true},
+	"custom_tool_call":        {"ctc", false},
+	"custom_tool_call_output": {"ctco", false},
+	"web_search_call":         {"ws", false},
+}
+
+func responsesItemLabel(item gjson.Result) responsesLabel {
 	kind, id := item.Get("type").Str, item.Get("id")
-	if kind == "" && item.Get("role").Type == gjson.String {
-		kind = "message"
+	if kind == "additional_tools" && openAIWSDeclarationID.MatchString(id.Str) {
+		return portableLabel
 	}
-	var prefix string
-	switch kind {
-	case "message":
-		prefix = "msg_"
-	case "web_search_call":
-		prefix = "ws_"
-	case "function_call":
-		prefix = "fc_"
-	case "function_call_output":
-		prefix = "fco_"
-	case "custom_tool_call":
-		prefix = "ctc_"
-	case "custom_tool_call_output":
-		prefix = "ctco_"
-	default:
-		return false
+	rule, ok := responsesLabelRules[kind]
+	if !ok || kind == "" && item.Get("role").Type != gjson.String {
+		return invalidLabel
 	}
-	return id.Type == gjson.Null || (id.Type == gjson.String && len(id.Str) <= 128 && strings.HasPrefix(id.Str, prefix) && responsesBoundItemID.MatchString(id.Str))
+	prefix, suffix, _ := strings.Cut(id.Str, "_")
+	if id.Type == gjson.Null {
+		return originLabel
+	}
+	if id.Type != gjson.String || len(id.Str) > 128 || prefix != rule.prefix || !responsesItemID.MatchString(suffix) {
+		return invalidLabel
+	}
+	if rule.portable && len(id.Str) <= 64 {
+		return portableLabel
+	}
+	return originLabel
 }
 
 // Codex labels inline items. Drop only the direct item ID on an account
@@ -141,6 +159,7 @@ func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
 // Neither validation copy nor inline reasoning ever authorizes a move.
 type openAIWSHistoryCheck struct {
 	initial         bool
+	publicTools     bool // verified native delivery replayed by a stateless POST
 	boundLabels     bool
 	usedBoundLabel  bool
 	strictEarlier   bool
@@ -149,6 +168,7 @@ type openAIWSHistoryCheck struct {
 	projectPublic   bool
 	stripHistory    bool
 	cleanThrough    int
+	summaryThrough  int // verified public summaries on the outbound copy only
 	prefixItems     int
 	deliveredPrefix int
 	originalTask    bool
@@ -160,15 +180,20 @@ type openAIWSHistoryCheck struct {
 
 var openAIWSReasoningID = regexp.MustCompile("^rs_[a-zA-Z0-9_-]{1,125}$")
 
-func openAIWSInlineReasoning(item gjson.Result) bool {
+// Both forms are inline. A public summary must also be nonempty and
+// have no encrypted payload. Keep the legacy null status private-only.
+func validReasoningItem(item gjson.Result, public bool) bool {
 	id, status, summary := item.Get("id"), item.Get("status"), item.Get("summary")
-	if !openAIWSOnlyFields(item, "type", "id", "status", "summary", "encrypted_content", "content") ||
-		hasDuplicateJSONObjectKeys(item) || strings.TrimSpace(item.Get("encrypted_content").Str) == "" ||
-		(id.Exists() && !openAIWSReasoningID.MatchString(id.Str)) || item.Get("content").Type != gjson.Null ||
-		(status.Type != gjson.Null && status.Str != "completed") || !summary.IsArray() {
+	if item.Get("type").Str != "reasoning" || !summary.IsArray() || item.Get("content").Type != gjson.Null ||
+		(id.Exists() && !openAIWSReasoningID.MatchString(id.Str)) ||
+		!openAIWSOnlyFields(item, "type", "id", "status", "summary", "encrypted_content", "content") || hasDuplicateJSONObjectKeys(item) {
 		return false
 	}
-	return openAIWSReasoningSummary(summary)
+	encrypted := item.Get("encrypted_content")
+	if public {
+		return encrypted.Type == gjson.Null && summary.Get("0").Exists() && (!status.Exists() || status.Str == "completed") && openAIWSReasoningSummary(summary)
+	}
+	return strings.TrimSpace(encrypted.Str) != "" && (status.Type == gjson.Null || status.Str == "completed") && openAIWSReasoningSummary(summary)
 }
 
 func openAIWSReasoningSummary(summary gjson.Result) bool {
@@ -184,35 +209,78 @@ func openAIWSReasoningSummary(summary gjson.Result) bool {
 // Public reasoning is fully inline. The optional ID is opaque and has
 // no authority: a reference anywhere in the history still fails validation.
 func publicReasoningItem(item gjson.Result) (string, bool) {
-	if item.Get("type").Str != "reasoning" ||
-		!openAIWSOnlyFields(item, "type", "id", "summary", "content", "encrypted_content", "status") ||
-		hasDuplicateJSONObjectKeys(item) || item.Get("content").Type != gjson.Null || item.Get("encrypted_content").Type != gjson.Null {
+	if !validReasoningItem(item, true) {
 		return "", false
 	}
-	if status := item.Get("status"); status.Exists() && status.Str != "completed" {
-		return "", false
+	return `{"type":"reasoning","summary":` + item.Get("summary").Raw + "}", true
+}
+
+// Codex can retain the ID from the opening event even when the final
+// message has none. Omit a malformed direct label on plain assistant
+// messages only. Never rewrite a reference, tool ID or client transcript.
+func codexAssistantMessage(event string, raw []byte) []byte {
+	var path string
+	switch event {
+	case "response.output_item.added", "response.output_item.done":
+		if gjson.GetBytes(raw, "output_index").Int() != 0 {
+			return raw
+		}
+		path = "item"
+	case "response.completed", "response.done":
+		if gjson.GetBytes(raw, "response.output.#").Int() != 1 {
+			return raw
+		}
+		path = "response.output.0"
+	default:
+		return raw
 	}
-	if id := item.Get("id"); id.Exists() && !openAIWSReasoningID.MatchString(id.Str) {
-		return "", false
+	item := parseRawJSONView(raw).Get(path)
+	if item.Get("type").Str != "message" || item.Get("role").Str != "assistant" ||
+		item.Get("id").Type != gjson.String || responsesItemLabel(item) != invalidLabel ||
+		!shouldStripOpenAIResponsesInputItemID("message", item.Get("id").Str) {
+		return raw
 	}
-	sum := item.Get("summary")
-	if !sum.IsArray() || !sum.Get("0").Exists() || !openAIWSReasoningSummary(sum) {
-		return "", false
+	opening := event == "response.output_item.added" && item.Get("status").Str == "in_progress" && item.Get("content").Raw == "[]" && !item.Get("phase").Exists()
+	final := item.Get("phase").Str == "final_answer" && item.Get("status").Str == "completed" && openAIWSIndependentContent(item.Get("content"))
+	if (!opening && !final) || !openAIWSOnlyFields(item, "type", "role", "id", "content", "phase", "status") ||
+		hasDuplicateJSONObjectKeys(item) || !openAIWSIndependentFields(item.Get("content"), 1) {
+		return raw
 	}
-	return `{"type":"reasoning","summary":` + sum.Raw + "}", true
+	if clean, err := sjson.DeleteBytes(raw, path+".id"); err == nil {
+		return clean
+	}
+	return raw
+}
+
+func publicSearch(item gjson.Result) bool {
+	a := item.Get("action")
+	return openAIWSOnlyFields(a, "type", "query") && a.Get("type").Str == "search" &&
+		a.Get("query").Type == gjson.String && strings.TrimSpace(a.Get("query").Str) != ""
 }
 
 func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
+		if check.cleanThrough > 0 || check.summaryThrough > 0 {
+			return nil
+		}
 		return body
 	}
 	var items []string
-	var reasoningIDs map[string]bool
+	var reasoningIDs, labels map[string]bool
 	changed, valid := false, true
 	input.ForEach(func(index, item gjson.Result) bool {
-		if check.cleanThrough > 0 && int(index.Int()) >= check.cleanThrough {
-			items = append(items, item.Raw)
+		// Apply the two verified boundaries in one pass. Call IDs and all
+		// items outside them must remain byte-for-byte unchanged.
+		pos := int(index.Int())
+		if pos >= check.cleanThrough && (check.cleanThrough > 0 || check.summaryThrough > 0) {
+			raw := item.Raw
+			if pos < check.summaryThrough {
+				if projected, ok := publicReasoningItem(item); ok {
+					raw, changed = projected, true
+				}
+			}
+			items = append(items, raw)
 			return true
 		}
 		if !item.IsObject() {
@@ -240,11 +308,12 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 				}
 				reasoningIDs[id] = public
 			}
+			private := (check.cleanThrough > 0 || check.initial || check.pinned) && validReasoningItem(item, false)
 			switch {
-			case check.cleanThrough > 0 && openAIWSInlineReasoning(item):
+			case check.cleanThrough > 0 && private:
 				changed = true
 				return true
-			case (check.initial || check.pinned) && openAIWSInlineReasoning(item):
+			case private:
 				// A pinned continuation keeps its reasoning. A standalone POST
 				// must remove it on migration and prove the old turn closed.
 				check.inline, check.stripHistory = check.pinned, check.initial
@@ -276,21 +345,34 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 			}
 			raw, changed = `{"type":"reasoning"}`, true
 		} else if id := item.Get("id"); id.Exists() {
-			prefix, _, _ := strings.Cut(id.Str, "_")
-			matches := kind == "message" && prefix == "msg" ||
-				kind == "function_call" && prefix == "fc" ||
-				kind == "function_call_output" && prefix == "fco"
-			local := matches && len(id.Str) <= 64 && openAIWSReconnectItemID.MatchString(id.Str)
-			if kind == "additional_tools" {
-				local = openAIWSDeclarationID.MatchString(id.Str)
+			label := responsesItemLabel(item)
+			if label == originLabel && (check.publicTools || check.cleanThrough > 0) && id.Type == gjson.String &&
+				((kind == "message" && item.Get("role").Str == "assistant" && item.Get("phase").Str == "final_answer") ||
+					(kind == "web_search_call" && publicSearch(item))) {
+				label = portableLabel
+				check.stripHistory = true
 			}
-			if !local && check.boundLabels && responsesBoundLabel(item) && (kind != "web_search_call" || check.originalTask || int(index.Int()) < check.deliveredPrefix) {
-				local, check.usedBoundLabel = true, true
+			if label == originLabel {
+				if !check.boundLabels || (kind == "web_search_call" && !check.originalTask && int(index.Int()) >= check.deliveredPrefix) ||
+					(check.pinned && check.originalTask && id.Type != gjson.String) {
+					label = invalidLabel
+				}
+				check.usedBoundLabel = true
 			}
-			if !local || hasDuplicateJSONObjectKeys(item) {
+			if label == invalidLabel || hasDuplicateJSONObjectKeys(item) {
 				check.invalid = "invalid_item_id"
 				valid = false
 				return false
+			}
+			if (check.originalTask && check.pinned || check.publicTools) && id.Str != "" {
+				if labels == nil {
+					labels = make(map[string]bool)
+				}
+				if labels[id.Str] {
+					check.invalid, valid = "duplicate_item_id", false
+					return false
+				}
+				labels[id.Str] = true
 			}
 			var err error
 			raw, err = sjson.Delete(raw, "id")
@@ -303,13 +385,29 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 		items = append(items, raw)
 		return true
 	})
-	if !valid {
+	if cut := max(check.cleanThrough, check.summaryThrough); !valid || cut > 0 && cut > int(input.Get("#").Int()) {
 		return nil
 	}
 	if !changed {
 		return body
 	}
 	return replaceOpenAIRawInput(body, input, items)
+}
+
+// Verify the exact wire input for an origin-only resume. The compatibility
+// layer already drops invalid upstream item IDs (e.g. a long message ID).
+// Reuse that operation, never a looser projection of tools or reasoning.
+func originInputMatches(raw, wire []byte) bool {
+	input := parseRawJSONView(raw).Get("input")
+	got := parseRawJSONView(wire).Get("input")
+	if !input.IsArray() || !got.IsArray() {
+		return false
+	}
+	if input.Raw == got.Raw {
+		return true
+	}
+	cleaned, changed, err := sanitizeOpenAIResponsesInputItemIDsWithInput(raw, input)
+	return err == nil && changed && parseRawJSONView(cleaned).Get("input").Raw == got.Raw
 }
 
 // Only inspect the original client frame. Compatibility transforms may have
@@ -398,10 +496,12 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 			}
 			return (check.afterStop || check.inline) && user && pending == 0
 		case "web_search_call":
-			if !check.originalTask || !user || pending != 0 || item.Get("status").Str != "completed" ||
+			if (!check.originalTask && !(check.publicTools && publicSearch(item))) || !user || pending != 0 || item.Get("status").Str != "completed" ||
 				!item.Get("action").IsObject() || !openAIWSOnlyFields(item, "type", "status", "action") {
 				return false
 			}
+			check.usedBoundLabel = !check.publicTools
+			summaryPending = true
 			reply, awaitingReply = false, true
 		case "additional_tools":
 			// A declaration is neither history nor a tool result. Accept the
@@ -711,24 +811,6 @@ func (b openAIWSReconnectBatch) add(item gjson.Result) bool {
 	return true
 }
 
-// The replay collector intentionally deduplicates items. Check the actual
-// delivered calls against the terminal list so it can't hide a conflict.
-func (b openAIWSReconnectBatch) confirm(turnID string, output gjson.Result) string {
-	if turnID == "" || len(b) == 0 || !output.IsArray() {
-		return ""
-	}
-	terminal := make(openAIWSReconnectBatch)
-	for _, item := range output.Array() {
-		if !terminal.add(item) {
-			return ""
-		}
-	}
-	if !maps.Equal(terminal, b) {
-		return ""
-	}
-	return b.digest(turnID)
-}
-
 // Keep only call IDs and fingerprints of pre-switch commands in memory.
 type openAIWSReconnectTools struct {
 	ids    map[string]bool
@@ -753,21 +835,40 @@ func openAIWSReconnectCallKey(item gjson.Result) ([sha256.Size]byte, bool) {
 	return sha256.Sum256(raw), true
 }
 
+// Keep all call IDs, including aliases. Compare arguments only within
+// the current WS task or the last contiguous batch of a verified handoff.
 func (h *openAIWSReconnectTools) collect(payload []byte, turnID string) {
+	h.collectCalls(payload, turnID, false)
+}
+
+func (h *openAIWSReconnectTools) collectDeliveredBatch(payload []byte) {
+	h.collectCalls(payload, openAIWSReconnectTurnID(payload), true)
+}
+
+func (h *openAIWSReconnectTools) collectCalls(payload []byte, turnID string, batchOnly bool) {
 	var current map[[sha256.Size]byte]bool
-	var endsWithUser bool
+	if !batchOnly && turnID == "" {
+		current = h.calls
+	}
+	var user, output bool
 	parseRawJSONView(payload).Get("input").ForEach(func(_, item gjson.Result) bool {
-		endsWithUser = item.Get("role").Str == "user"
-		if endsWithUser {
+		user = item.Get("role").Str == "user"
+		key, call := openAIWSReconnectCallKey(item)
+		// No valid turn ID means that a new user item cannot retire earlier commands.
+		result := isResponsesToolResult(item)
+		if (user && turnID != "") || (batchOnly && !result && (!call || output)) {
 			current = nil
 		}
-		if key, ok := openAIWSReconnectCallKey(item); ok {
+		output = result
+		if call {
 			if h.ids == nil {
 				h.ids = make(map[string]bool)
-				h.calls = make(map[[sha256.Size]byte]bool)
 			}
-			h.ids[strings.Clone(item.Get("call_id").Str)] = true
-			h.calls[key] = true
+			id := strings.Clone(item.Get("call_id").Str)
+			h.ids[id] = true
+			if batchOnly {
+				h.ids[normalizeCodexCallIDForItemType(item.Get("type").Str, id)] = true
+			}
 			if current == nil {
 				current = make(map[[sha256.Size]byte]bool)
 			}
@@ -775,12 +876,8 @@ func (h *openAIWSReconnectTools) collect(payload []byte, turnID string) {
 		}
 		return true
 	})
-	// Independent-frame admission already verified a final answer or a
-	// stopped batch before a new question. Retain old IDs for the whole
-	// new turn, but only compare arguments from this task.
-	if current != nil || (endsWithUser && turnID != "") {
-		h.calls = current
-		h.turnID = turnID
+	if current != nil || user && turnID != "" || batchOnly {
+		h.calls, h.turnID = current, turnID
 	}
 }
 
@@ -956,18 +1053,15 @@ func historyInputDigest(scope string, raw []byte, limit int, public bool) respon
 	return p
 }
 
-// A task must end in a new user question after complete history. The
-// ordinary validator checks every field, reference, call and output pair.
-// Never abandon an outstanding tool receipt by omitting its calls: the
-// original batch must be present, closed and from a different turn.
+// The last tool receipt must be accounted for even after the user
+// starts a new question. The normal validator requires a final reply.
 func closedHTTPTask(frame []byte, turn, batch string) bool {
-	input := parseRawJSONView(frame).Get("input")
-	n := int(input.Get("#").Int())
-	if n < 1 || turn == "" || input.Get(fmt.Sprintf("%d.role", n-1)).Str != "user" {
+	check := openAIWSHistoryCheck{initial: true, boundLabels: true, originalTask: true}
+	if turn == "" || check.rejection(frame, "", "") != "" {
 		return false
 	}
-	check := openAIWSHistoryCheck{initial: true, boundLabels: true, originalTask: true}
-	if check.rejection(frame, "", "") != "" {
+	input := parseRawJSONView(frame).Get("input").Array()
+	if len(input) == 0 || input[len(input)-1].Get("role").Str != "user" {
 		return false
 	}
 	if batch == "" {
@@ -977,78 +1071,12 @@ func closedHTTPTask(frame []byte, turn, batch string) bool {
 	if !ok || len(previous) != 64 || previous == openAIWSRouteTurnDigest(turn) {
 		return false
 	}
-	inline := strings.Contains(want, "/inline/")
-	var d openAIWSToolDelivery
-	matched := false
-	input.ForEach(func(_, item gjson.Result) bool {
-		switch item.Get("type").Str {
-		case "reasoning":
-			d = openAIWSToolDelivery{}
-			if inline {
-				d.add(item)
-			}
-		case "function_call", "custom_tool_call":
-			if !d.add(item) {
-				return false
-			}
-		case "function_call_output", "custom_tool_call_output":
-			// Check the stored call proof at the first output. Full pairing
-			// and a later assistant answer were checked above.
-			_, got, _ := strings.Cut(d.proof(turn), "/")
-			if got != "" && got == want {
-				matched = true
-				return false
-			}
-			d = openAIWSToolDelivery{}
-		default:
-			d = openAIWSToolDelivery{}
+	for i, item := range input {
+		if isResponsesToolResult(item) && matchDeliveredTools(input[:i], turn, want) {
+			return true
 		}
-		return true
-	})
-	return matched
-}
-
-// Older transcripts can contain history transitions that do not describe a
-// new WS turn. Authenticate the old prefix separately, retaining all field
-// checks, consumed call IDs, and the entire current tool proof. The caller
-// still checks the original input digest and restricts delivery to the origin.
-func checkDeliveredHTTPBatch(frame []byte, batch string) (openAIWSHistoryCheck, bool) {
-	boundary := responsesToolBoundary(frame)
-	inline := strings.Contains(batch, "/inline/")
-	if inline {
-		boundary--
 	}
-	if boundary <= 0 {
-		return openAIWSHistoryCheck{}, false
-	}
-	local := openAIWSHistoryCheck{pinned: true, boundLabels: true, deliveredPrefix: boundary}
-	if inline {
-		ok := local.pinnedTools(frame, batch) && local.prefixItems == boundary+1
-		return local, ok
-	}
-	ok := local.rejection(frame, "", batch) == "" && local.prefixItems == boundary
-	return local, ok
-}
-
-// Only a contiguous complete tool batch can follow a saved HTTP input.
-// This finds a possible boundary, not evidence. Both the original prefix
-// digest and delivered calls must still match before admission.
-func responsesToolBoundary(frame []byte) int {
-	count, outputs := 0, 0
-	parseRawJSONView(frame).Get("input").ForEach(func(_, item gjson.Result) bool {
-		count++
-		switch item.Get("type").Str {
-		case "function_call_output", "custom_tool_call_output":
-			outputs++
-		default:
-			outputs = 0
-		}
-		return true
-	})
-	if outputs < 1 || outputs > 16 || count <= 2*outputs {
-		return 0
-	}
-	return count - 2*outputs
+	return false
 }
 
 // Codex assigns a local msg_<UUIDv7> to a commentary item delivered
@@ -1143,34 +1171,9 @@ func (h responsesHistory) body(raw []byte, moving bool) []byte {
 	if moving {
 		cutPublic = max(cutPublic, h.publicThrough)
 	}
-	if cutPublic > 0 {
-		// Transform only the verified positions, even when there was no
-		// encrypted-history cut. Preserve the client's raw frame for retries.
-		input := parseRawJSONView(raw).Get("input")
-		var items []string
-		if !input.IsArray() {
-			return nil
-		}
-		input.ForEach(func(i, item gjson.Result) bool {
-			v := item.Raw
-			if int(i.Int()) < cutPublic {
-				if projected, ok := publicReasoningItem(item); ok {
-					v = projected
-				}
-			}
-			items = append(items, v)
-			return true
-		})
-		if len(items) < cutPublic {
-			return nil
-		}
-		raw = replaceOpenAIRawInput(raw, input, items)
-		if raw == nil {
-			return nil
-		}
+	check := openAIWSHistoryCheck{cleanThrough: h.boundary(moving), summaryThrough: cutPublic}
+	if check.cleanThrough == 0 && cutPublic == 0 {
+		return raw
 	}
-	if cut := h.boundary(moving); cut > 0 {
-		return (&openAIWSHistoryCheck{cleanThrough: cut}).normalize(raw)
-	}
-	return raw
+	return check.normalize(raw)
 }
