@@ -43,6 +43,8 @@ type openAIWSReconnectRoute struct {
 	observed         OpenAIWSSessionRoute
 	pin              OpenAIWSSessionRoute
 	sessionOnly      bool
+	legacyReceipts   bool
+	legacyDispatch   bool
 	httpAffinityOnly bool
 	portable         bool
 	post             *openAIHTTPExecution
@@ -239,6 +241,16 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 		return ctx, err
 	}
 	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	// During the reader rollout the previous fleet cannot interpret a
+	// Responses receipt. Keep legacy producers on their old wire format.
+	// An owner or receipt from the next fleet always needs the new guard,
+	// including after a rollback to this reader.
+	route.legacyDispatch = s.cfg.Gateway.OpenAIWS.NativeRouteManaged
+	route.legacyReceipts = route.legacyDispatch &&
+		!current.stateless() && !current.managedHistory() && !strings.HasPrefix(current.Owner, "responses/") && !current.pendingTurn()
+	if post && route.legacyReceipts {
+		return ctx, nil
+	}
 	// A full HTTP transcript with no attested predecessor is ordinary
 	// affinity, not evidence of a WS handoff. Preserve execution ownership
 	// and the original target. Only start a new recovery chain at an
@@ -363,7 +375,18 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 			}
 		}
 		if err := route.checkHistory(proofFrame, version, batch); err != nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=history_rejected post=%t receipt=%t tools=%t pinned=%t", post, current.stateless(), batch != "", current.pinnedHistory())
+			// A completed, self-contained task can follow an older HTTP receipt.
+			// Neither its changed transcript nor an old tool batch is migration
+			// evidence. Never take this path on a handoff or an active owner.
+			if post && stateless && !lateHTTP && !toolNote && current.Owner == "" &&
+				current.stateless() && current.pinnedHistory() && current.cleanupReceipt() == "" &&
+				route.post.inputDigest.count > 0 && closedHTTPTask(frame, turn, batch) {
+				route.httpAffinityOnly, route.portable = true, false
+				route.history, route.pinnedBatch = responsesHistory{}, ""
+				logOpenAIWSModeInfo("responses_route outcome=closed_task_bound previous_tools=%t", batch != "")
+				return route.admitted(ctx, frame), nil
+			}
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=history_rejected post=%t receipt=%t tools=%t pinned=%t tool_tail=%t cleanup=%t", post, current.stateless(), batch != "", current.pinnedHistory(), endsInToolResult(frame), current.cleanupReceipt() != "")
 			return ctx, err
 		}
 		if lateHTTP || toolNote {

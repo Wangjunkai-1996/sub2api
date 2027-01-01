@@ -193,7 +193,7 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 		}
 		r := openAIWSReconnectFromContext(ctx)
 		kind := ""
-		if strings.HasPrefix(next.Owner, "responses/") && turnID != "" && !g.compat {
+		if (r == nil || !r.legacyDispatch) && strings.HasPrefix(next.Owner, "responses/") && turnID != "" && !g.compat {
 			kind = "http-"
 			// AccountID and RouteID retain the last confirmed origin. Preserve
 			// that fact only for a write to the very same native binding. Never
@@ -202,7 +202,7 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 				kind = "http-native-"
 			}
 		}
-		nonce := next.nonce(r != nil && r.key == g.key && r.history.pinnedOnly, kind)
+		nonce := next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly, kind)
 		next.Revision = "unconfirmed/" + g.target + "/" + nonce
 		if turnID != "" && !g.compat {
 			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
