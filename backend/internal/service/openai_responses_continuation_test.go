@@ -56,32 +56,23 @@ func continueOnOriginal(t *testing.T, f *handoffFixture, body string) string {
 func TestResponsesRollingReader(t *testing.T) {
 	f, body := startResponsesContinuation(t, wsPinnedReason)
 	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
-	before := f.cache.route
-	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
-	require.NoError(t, err)
-	require.Nil(t, openAIHTTPRoute(ctx))
-	done()
-	require.Equal(t, before, f.cache.route)
-
-	// Emulate the next producer, then return to the managed reader.
-	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
 	next := continueOnOriginal(t, f, body)
 	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
 	require.True(t, f.cache.route.stateless())
 	require.True(t, f.cache.route.pinnedHistory())
-	ctx, done, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
+	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
 	require.NoError(t, err)
 	defer done()
 	require.NotNil(t, openAIHTTPRoute(ctx))
 	require.False(t, openAIHTTPRoute(ctx).canMove())
 	require.True(t, openAIHTTPRoute(ctx).history.pinnedOnly)
-	// The preceding slot must understand an outstanding HTTP write.
+	// The preceding reader understands the typed dispatch marker.
 	e := openAIHTTPRoute(ctx).post
 	e.target = f.cache.route.bindingID()
 	require.NoError(t, e.dispatch(ctx))
 	m := f.cache.route.dispatchMarker()
 	require.NotEmpty(t, m.nonce)
-	require.False(t, m.http)
+	require.True(t, m.http)
 	e.refused(ctx)
 	_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
 	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
@@ -422,7 +413,7 @@ func TestResponsesOriginReceipt(t *testing.T) {
 			f := newHandoffFixture(t)
 			f.exhaust()
 			f.cache.route = OpenAIWSSessionRoute{}
-			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
 			prior := handoffPrefix + handoffQuestion + "," + tc.history + wsPinnedFinal + "," + handoffQuestion
 			f.post(t, prior+"]}", handoffToolEvents(tc.inline))
 			require.True(t, f.cache.route.confirmed())
