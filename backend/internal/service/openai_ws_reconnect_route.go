@@ -206,6 +206,9 @@ func (s *OpenAIGatewayService) BeginOpenAIHTTPResponses(ctx context.Context, c *
 		gjson.GetBytes(frame, "stream").Type != gjson.True {
 		return ctx, func() {}, nil
 	}
+	if len(s.responsesEgress) != 0 {
+		ctx = context.WithValue(ctx, responsesEgressKey{}, &responsesPlan{routes: s.responsesEgress})
+	}
 	ctx, err := s.withResponsesRoute(ctx, c, frame, true)
 	r := openAIWSReconnectFromContext(ctx)
 	if err != nil || r == nil || r.post == nil {

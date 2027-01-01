@@ -535,6 +535,12 @@ gateway:
     fallback_error_threshold: 2
     fallback_window_seconds: 60
     fallback_ttl_seconds: 600
+  # 仅为示例。先在所有实例保留试用出口 ID，再给选中的账号新增绑定。撤流期间请保留 ID。
+  # 每个账号默认不接新流。Redis 授权到期时保留原会话，禁止新会话使用试用出口。
+  # openai_responses_trial_route_id: 11
+  # 键为已绑定的出口 ID。值为单进程、同出口并行大上传的共享预算（MiB/s）。
+  # 0 只参与分流。单笔、直连及压缩后不足 1 MiB 的上传不限速。移除此表可关闭新调度。
+  # openai_responses_egress: {"9": 0, "198": 12, "11": 8}
   # OpenAI Responses SSE 代理断流熔断；按 proxy_id 跨账号隔离，仅影响下一次调度。
   # 隔离是偏好而非硬闸：当全部候选账号都在被隔离代理下时自动放行（fail-open），
   # 不会因熔断而返回"无可用账号"。3 秒内的并发断流合并为一次失败事件。

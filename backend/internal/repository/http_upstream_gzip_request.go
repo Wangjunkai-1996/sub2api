@@ -20,34 +20,38 @@ const (
 // busy the request is forwarded uncompressed instead of adding latency.
 var upstreamGzipSlots = make(chan struct{}, upstreamGzipConcurrency)
 
-// upstreamRequestGzipTransport compresses eligible JSON request bodies right
-// before they are written to the wire. Compressing at the transport boundary
-// keeps redirects and provider fallbacks on the original replayable body.
-type upstreamRequestGzipTransport struct {
+// Prepare the final wire body once per RoundTrip. Keep the original
+// replay source and the shared connection pool independent of route policy.
+type upstreamUploadTransport struct {
 	base     http.RoundTripper
 	upstream *httpUpstreamService
+	pace     func(*http.Request) *http.Request
 }
 
-func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return t.base.RoundTrip(t.upstream.gzipUpstreamRequestBody(req))
-}
-
-// httpClientWithGzip wraps client with a gzip request-body transport when the
-// host allowlist is configured. The transport and its connection pool are
-// shared with the original client.
-func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Client {
-	if client == nil || s.cfg == nil || len(s.cfg.Gateway.UpstreamGzipRequestHosts) == 0 {
-		return client
+func (t *upstreamUploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.upstream != nil {
+		req = t.upstream.gzipUpstreamRequestBody(req)
 	}
-	if _, ok := client.Transport.(*upstreamRequestGzipTransport); ok {
+	if t.pace != nil {
+		req = t.pace(req)
+	}
+	return t.base.RoundTrip(req)
+}
+
+func (s *httpUpstreamService) httpClientWithUpload(client *http.Client, pace func(*http.Request) *http.Request) *http.Client {
+	gzip := s.cfg != nil && len(s.cfg.Gateway.UpstreamGzipRequestHosts) > 0
+	if client == nil || (!gzip && pace == nil) {
 		return client
 	}
 	clone := *client
-	base := client.Transport
-	if base == nil {
-		base = http.DefaultTransport
+	wire := &upstreamUploadTransport{base: client.Transport, pace: pace}
+	if gzip {
+		wire.upstream = s
 	}
-	clone.Transport = &upstreamRequestGzipTransport{base: base, upstream: s}
+	if wire.base == nil {
+		wire.base = http.DefaultTransport
+	}
+	clone.Transport = wire
 	return &clone
 }
 

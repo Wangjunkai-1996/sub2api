@@ -525,6 +525,7 @@ type OpenAIGatewayService struct {
 	openaiVideoStore               *openaivideo.Store
 	openaiVideoOptInCache          openAIVideoGroupOptInCache
 	openaiVideoToolSupportCache    openAIVideoToolSupportCache
+	responsesEgress                responsesEgress
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
 
@@ -595,6 +596,7 @@ func NewOpenAIGatewayService(
 		cache:               cache,
 		cfg:                 cfg,
 		codexDetector:       NewOpenAICodexClientRestrictionDetector(cfg),
+		responsesEgress:     newResponsesEgress(cfg),
 		schedulerSnapshot:   schedulerSnapshot,
 		concurrencyService:  concurrencyService,
 		billingService:      billingService,
