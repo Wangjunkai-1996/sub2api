@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -72,8 +73,8 @@ func (r OpenAIWSSessionRoute) cleanupReceipt() string {
 	return ""
 }
 
-func (r OpenAIWSSessionRoute) nonce(pinned bool) string {
-	id := uuid.NewString()
+func (r OpenAIWSSessionRoute) nonce(pinned bool, kind string) string {
+	id := kind + uuid.NewString()
 	if pinned || r.pinnedHistory() {
 		id = "pinned-" + id
 	}
@@ -109,7 +110,7 @@ func (s *defaultOpenAIWSStateStore) updateSharedSessionRoute(ctx context.Context
 	}
 	// Legacy affinity changes cannot invalidate a managed receipt, even
 	// when the numeric target happens to match.
-	if cur.managedHistory() {
+	if cur.managedHistory() || cur.dispatchMarker().http {
 		return ErrOpenAIWSReconnectRejected
 	}
 	var next OpenAIWSSessionRoute
@@ -191,7 +192,18 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 			next.RouteID = 0
 		}
 		r := openAIWSReconnectFromContext(ctx)
-		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly)
+		kind := ""
+		if (r == nil || !r.legacyDispatch) && strings.HasPrefix(next.Owner, "responses/") && turnID != "" && !g.compat {
+			kind = "http-"
+			// AccountID and RouteID retain the last confirmed origin. Preserve
+			// that fact only for a write to the very same native binding. Never
+			// carry the old socket or reusable tool proof into an uncertain turn.
+			if g.target != "" && next.bindingID() == g.target && (strings.HasPrefix(next.Revision, "native/"+g.target+"/") || next.dispatchMarker().nativeOrigin) {
+				kind = "http-native-"
+			}
+		}
+		nonce := next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly, kind)
+		next.Revision = "unconfirmed/" + g.target + "/" + nonce
 		if turnID != "" && !g.compat {
 			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
 		}
@@ -228,7 +240,7 @@ func (g *openAIWSRouteGuard) retainPrevious(ctx context.Context, stoppedBatch st
 		return ErrOpenAIWSReconnectRejected
 	}
 	next := g.current
-	next.Revision = "native/" + next.bindingID() + "/" + next.nonce(false)
+	next.Revision = "native/" + next.bindingID() + "/" + next.nonce(false, "")
 	if stoppedBatch != "" {
 		next.Revision += "/tools/stopped/" + stoppedBatch
 	}
@@ -245,6 +257,56 @@ func (g *openAIWSRouteGuard) completeBridge(ctx context.Context) error {
 	}
 	g.migrating = false
 	return nil
+}
+
+func (r OpenAIWSSessionRoute) idleLegacyBinding() bool {
+	if r.Owner != "" || r.bindingID() == "" {
+		return false
+	}
+	for _, prefix := range []string{"legacy/", "bridge/" + r.bindingID() + "/", "compat/" + r.bindingID() + "/"} {
+		if id, ok := strings.CutPrefix(r.Revision, prefix); ok && len(id) == 36 && uuid.Validate(id) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// A single parser for an outstanding write, shared by active-owner checks,
+// late tool handoff and recovery after release. Legacy UUIDs require an
+// active HTTP owner and cannot attribute a leftover marker to HTTP.
+type openAIWSDispatchMarker struct {
+	target, nonce, turn string
+	http, nativeOrigin  bool
+}
+
+func (r OpenAIWSSessionRoute) dispatchMarker() (m openAIWSDispatchMarker) {
+	if !strings.HasPrefix(r.Revision, "unconfirmed/") {
+		return m
+	}
+	p := strings.Split(r.Revision, "/")
+	if len(p) != 5 || p[3] != "turn" || len(p[4]) != 64 {
+		return m
+	}
+	if _, err := hex.DecodeString(p[4]); err != nil {
+		return m
+	}
+	id, _, _ := strings.Cut(strings.TrimPrefix(p[2], "pinned-"), "~")
+	id, http := strings.CutPrefix(id, "http-")
+	origin := false
+	if http {
+		id, origin = strings.CutPrefix(id, "native-")
+	}
+	if len(id) != 36 || uuid.Validate(id) != nil {
+		return m
+	}
+	if p[1] == "" {
+		if p[2] != id && p[2] != "http-"+id {
+			return m
+		}
+	} else if _, _, ok := parseStableAccountEgressBindingID(p[1]); !ok || (origin && p[1] != r.bindingID()) {
+		return m
+	}
+	return openAIWSDispatchMarker{target: p[1], nonce: id, turn: p[4], http: http, nativeOrigin: origin}
 }
 
 // beforeWrite assigns a fresh nonce to every business write. Retain that
@@ -283,22 +345,11 @@ func (r OpenAIWSSessionRoute) httpToolWrite(turnDigest string) (target, nonce st
 // An empty nonce always means that the marker could not be verified.
 func (r OpenAIWSSessionRoute) httpDispatch(turnDigest string) (target, nonce string) {
 	owner, ok := strings.CutPrefix(r.Owner, "responses/")
-	parts := strings.Split(r.Revision, "/")
-	if !ok || len(owner) != 36 || uuid.Validate(owner) != nil || len(parts) != 5 || parts[0] != "unconfirmed" ||
-		parts[3] != "turn" || len(turnDigest) != 64 || parts[4] != turnDigest {
+	m := r.dispatchMarker()
+	if !ok || len(owner) != 36 || uuid.Validate(owner) != nil || m.nonce == "" || m.turn != turnDigest {
 		return "", ""
 	}
-	id, _, _ := strings.Cut(strings.TrimPrefix(parts[2], "pinned-"), "~")
-	if len(id) != 36 || uuid.Validate(id) != nil {
-		return "", ""
-	}
-	if parts[1] == "" && parts[2] == id {
-		return "", id
-	}
-	if _, _, ok := parseStableAccountEgressBindingID(parts[1]); !ok {
-		return "", ""
-	}
-	return parts[1], id
+	return m.target, m.nonce
 }
 
 // Both transports publish through the same owner-checked commit. A
@@ -318,7 +369,7 @@ func (g *openAIWSRouteGuard) commit(ctx context.Context, toolBatch, inputDigest 
 		}
 		next.Revision = "responses/" + g.target + "/" + nonce + "/" + inputDigest
 	} else {
-		next.Revision = "native/" + g.target + "/" + next.nonce(false)
+		next.Revision = "native/" + g.target + "/" + next.nonce(false, "")
 	}
 	if !g.compat && toolBatch != "" {
 		digest, _, _ := strings.Cut(toolBatch, "/")

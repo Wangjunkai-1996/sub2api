@@ -75,6 +75,14 @@ func TestResponsesRollingReader(t *testing.T) {
 	require.NotNil(t, openAIHTTPRoute(ctx))
 	require.False(t, openAIHTTPRoute(ctx).canMove())
 	require.True(t, openAIHTTPRoute(ctx).history.pinnedOnly)
+	// The preceding slot must understand an outstanding HTTP write.
+	e := openAIHTTPRoute(ctx).post
+	e.target = f.cache.route.bindingID()
+	require.NoError(t, e.dispatch(ctx))
+	m := f.cache.route.dispatchMarker()
+	require.NotEmpty(t, m.nonce)
+	require.False(t, m.http)
+	e.refused(ctx)
 	_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
 	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 }
@@ -357,6 +365,187 @@ func TestResponsesRefusalAdmission(t *testing.T) {
 			want := mode == "no_batch" || mode == "shared_cooldown"
 			require.Equal(t, want, errors.Is(err, errResponsesBindingCooling))
 			require.Equal(t, want, WriteResponsesBindingRefusal(ctx, c, err, false))
+		})
+	}
+}
+
+// An existing HTTP transcript is not a certified WS recovery. Carry
+// ownership through completion and preserve the original binding. Its
+// returned tools must not enable migration even with valid call IDs.
+func TestResponsesHTTPAffinity(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct", true: "managed"}[managed], func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.cache.route = OpenAIWSSessionRoute{}
+			f.exhaust()
+			prior := handoffPrefix + handoffQuestion + "," + wsPinnedFinal + "," + handoffQuestion
+			// A legacy completion without a tool proof grants no new authority.
+			f.post(t, prior+"]}", []string{handoffFinal})
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = managed
+			before := f.cache.route
+			require.True(t, before.confirmed())
+			require.NotContains(t, before.Revision, "/tools/")
+			body := prior + "," + wsPinnedTool + "," + handoffResult + "]}"
+			require.ErrorIs(t, f.svc.CheckForeignResponsesRoute(f.ctx, f.request("POST"), []byte(body)), ErrOpenAIWSReconnectRejected)
+			ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.True(t, r.httpAffinityOnly)
+			require.True(t, RequiresOpenAIResponsesBinding(ctx))
+			require.False(t, r.canMove())
+			require.False(t, r.post.verifiedPinned)
+			require.False(t, r.allowsTarget("901:42"))
+			require.True(t, r.allowsTarget("902:43"))
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			done()
+			require.Equal(t, before, f.cache.route)
+			f.post(t, body, []string{handoffFinal})
+			require.Empty(t, f.cache.owners)
+			require.True(t, f.cache.route.confirmed())
+			require.EqualValues(t, 902, f.cache.route.AccountID)
+		})
+	}
+}
+
+func TestResponsesOriginReceipt(t *testing.T) {
+	const search = `{"type":"web_search_call","status":"completed","action":{"type":"search","query":"read"}}`
+	for _, tc := range []struct {
+		name, history string
+		inline        bool
+	}{
+		{"bare", "", false}, {"search", search + ",", false}, {"privateSearch", wsPinnedReason + "," + search + ",", false},
+		{"publicSearch", priorDecorated + "," + search + ",", false}, {"inlineSearch", search + ",", true}, {"inlineBare", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.exhaust()
+			f.cache.route = OpenAIWSSessionRoute{}
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
+			prior := handoffPrefix + handoffQuestion + "," + tc.history + wsPinnedFinal + "," + handoffQuestion
+			f.post(t, prior+"]}", handoffToolEvents(tc.inline))
+			require.True(t, f.cache.route.confirmed())
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			require.True(t, f.cache.route.pinnedHistory())
+			require.Contains(t, f.cache.route.Revision, "/tools/")
+			body := prior + ","
+			if tc.inline {
+				body += wsPinnedReason + ","
+			}
+			body += wsPinnedTool + "," + handoffResult + "]}"
+			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.True(t, r.requiresBoundSelection())
+			require.False(t, r.canMove())
+			require.True(t, r.post.verifiedPinned)
+			require.False(t, r.allowsTarget("901:42"))
+			require.False(t, r.allowsTarget("902:42"))
+			require.ErrorIs(t, f.svc.CheckForeignResponsesRoute(f.ctx, f.request("POST"), []byte(body)), ErrOpenAIWSReconnectRejected)
+			finish()
+			if tc.inline {
+				for _, bad := range []string{strings.Replace(body, "opaque", "altered", 1), strings.Replace(body, "summary", "altered", 1)} {
+					require.NotEqual(t, body, bad)
+					_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(bad))
+					require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				}
+			}
+			f.post(t, body, []string{handoffFinal})
+			require.EqualValues(t, 902, f.cache.route.AccountID)
+		})
+	}
+}
+
+func TestResponsesHistoricalBinding(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000000"
+	for _, revision := range []string{"bridge/901:42/" + id, "legacy/" + id, "compat/901:42/" + id, "bridge/902:43/" + id, "legacy/invalid"} {
+		t.Run(revision, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.cache.route.Revision = revision
+			before := f.cache.route
+			body := handoffPrefix + strings.Replace(handoffPrior, priorSummary, wsPinnedReason, 1) + handoffQuestion + "]}"
+			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			if revision == "legacy/invalid" || strings.HasPrefix(revision, "bridge/902:") {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				return
+			}
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.True(t, RequiresOpenAIResponsesBinding(ctx))
+			require.False(t, r.post.verifiedPinned)
+			require.False(t, r.canMove())
+			require.False(t, r.allowsTarget("902:43"))
+			require.True(t, r.allowsTarget("901:42"))
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			finish()
+			require.Equal(t, before, f.cache.route)
+			f.cache.owners[f.cache.key(f.group, r.post.keys.OwnerWindow)] = []byte("busy")
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+		})
+	}
+}
+
+func TestResponsesUnfinishedDelivery(t *testing.T) {
+	for _, mode := range []string{"zero", "native", "refused", "before_dispatch"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			if mode == "zero" {
+				f.cache.route = OpenAIWSSessionRoute{}
+			}
+			before := f.cache.route
+			ctx, _, a, finish := f.selectHTTP(t, handoffPost)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.NotNil(t, r.attemptBody(a, []byte(handoffPost)))
+			if mode != "before_dispatch" {
+				require.NoError(t, r.post.dispatch(ctx))
+				if mode == "refused" {
+					r.post.refused(ctx)
+				} else {
+					d := newResponsesStreamDelivery(ctx)
+					d.observe("response.created", []byte(`{"type":"response.created","response":{"id":"resp1"}}`))
+					d.commit(ctx)
+				}
+			}
+			finish()
+			after := f.cache.route
+			require.Empty(t, after.Owner)
+			_, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(handoffPost))
+			if mode == "refused" || mode == "before_dispatch" {
+				require.NoError(t, err)
+				done()
+				require.Equal(t, before, f.cache.route)
+				return
+			}
+			require.ErrorIs(t, err, ErrResponsesTurnUncertain)
+			require.True(t, after.dispatchMarker().http)
+			require.Equal(t, mode == "native", after.dispatchMarker().nativeOrigin)
+			require.Equal(t, after, f.cache.route)
+			ws := strings.Replace(handoffPost, "{", `{"type":"response.create",`, 1)
+			_, err = f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(ws))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(handoffPost))
+			require.ErrorIs(t, err, ErrResponsesTurnUncertain)
+			if mode == "zero" {
+				unknown := strings.Replace(handoffPrefix, "step", "other", 1) + handoffQuestion + "," + wsPinnedTool + "," + handoffResult + "]}"
+				_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(unknown))
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			}
+			if mode == "native" {
+				next := strings.Replace(handoffPrefix, "step", "second", 1) + strings.Replace(handoffPrior, priorSummary, wsPinnedReason, 1) + handoffQuestion + "]}"
+				n, release, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
+				require.NoError(t, err)
+				require.True(t, RequiresOpenAIResponsesBinding(n))
+				require.False(t, openAIHTTPRoute(n).canMove())
+				release()
+				require.Equal(t, after, f.cache.route)
+			}
 		})
 	}
 }

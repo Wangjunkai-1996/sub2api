@@ -96,13 +96,16 @@ func (check *openAIWSHistoryCheck) pinnedTools(raw []byte, batch string) bool {
 	if !inline {
 		return batch != "" && openAIWSIndependentFrame(raw, "", batch)
 	}
-	*check = openAIWSHistoryCheck{pinned: true, boundLabels: check.boundLabels}
+	*check = openAIWSHistoryCheck{pinned: true, boundLabels: check.boundLabels, deliveredPrefix: check.deliveredPrefix}
 	if base == "" || check.rejection(raw, "", base) != "" || !check.inline {
 		return false
 	}
 	var d openAIWSToolDelivery
 	ended := false
-	parseRawJSONView(raw).Get("input").ForEach(func(_, item gjson.Result) bool {
+	parseRawJSONView(raw).Get("input").ForEach(func(i, item gjson.Result) bool {
+		if int(i.Int()) < check.deliveredPrefix {
+			return true
+		}
 		switch item.Get("type").Str {
 		case "reasoning":
 			d = openAIWSToolDelivery{}

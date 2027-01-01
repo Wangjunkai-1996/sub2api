@@ -24,8 +24,13 @@ func requiresPrivateResponsesHistory(ctx context.Context) bool {
 }
 
 func (r *openAIWSReconnectRoute) requiresBoundSelection() bool {
-	return r != nil && r.pin.confirmed() && (r.history.pinnedOnly ||
-		r.pinnedBatch != "" || strings.Contains(r.observed.Revision, "/tools/"))
+	if r == nil || r.pin.bindingID() == "" {
+		return false
+	}
+	if r.httpAffinityOnly && !r.portable {
+		return true
+	}
+	return r.pin.confirmed() && (r.history.pinnedOnly || r.pinnedBatch != "" || strings.Contains(r.observed.Revision, "/tools/"))
 }
 
 // Entering any sender permanently disqualifies this request, even if a

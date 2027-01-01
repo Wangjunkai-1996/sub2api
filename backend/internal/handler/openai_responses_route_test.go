@@ -273,6 +273,7 @@ func TestResponsesExecutionAtEntry(t *testing.T) {
 			ctx := context.WithValue(t.Context(), ctxkey.NewAPIUserID, int64(1))
 			ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, int64(2))
 			ctx = context.WithValue(ctx, ctxkey.NewAPIOrigin, "gateway")
+			expectedCode := "responses_turn_active"
 			post := func(body string) int {
 				req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body)).WithContext(ctx)
 				req.Header.Set("thread-id", "thread")
@@ -282,7 +283,7 @@ func TestResponsesExecutionAtEntry(t *testing.T) {
 				req.Header.Set("Content-Type", "application/json")
 				rec := httptest.NewRecorder()
 				router.ServeHTTP(rec, req)
-				if rec.Code == http.StatusBadRequest && (gjson.Get(rec.Body.String(), "error.code").Str != "responses_turn_active" ||
+				if rec.Code == http.StatusBadRequest && (gjson.Get(rec.Body.String(), "error.code").Str != expectedCode ||
 					gjson.Get(rec.Body.String(), "error.type").Str != "invalid_request_error" || rec.Header().Get("X-Kkai-Responses-Refusal") != "") {
 					return -1
 				}
@@ -338,7 +339,10 @@ func TestResponsesExecutionAtEntry(t *testing.T) {
 			defer release()
 			if scenario == "afterFailure" {
 				require.Equal(t, 502, post(body))
-				require.Equal(t, 409, post(body))
+				expectedCode = "responses_turn_unconfirmed"
+				require.Equal(t, http.StatusBadRequest, post(body))
+				require.Len(t, peer.calls, 2)
+				expectedCode = "responses_turn_active"
 				body = strings.ReplaceAll(body, "step", "next")
 			}
 			done := make(chan int, 1)
@@ -371,4 +375,14 @@ func TestResponsesExecutionAtEntry(t *testing.T) {
 			t.Logf("handoff_measured entry=%s first=%d second=%d calls=%v lastInput=%s", scenario, first, second, peer.calls, gjson.Get(peer.bodies[want-1], "input").Raw)
 		})
 	}
+}
+
+func TestResponsesUncertainReply(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	responsesRouteError(c, service.ErrResponsesTurnUncertain, false, func(*gin.Context, int, string, string, bool) { t.Fatal("unexpected retryable error") })
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, "responses_turn_unconfirmed", gjson.Get(w.Body.String(), "error.code").Str)
+	require.Contains(t, w.Body.String(), "may have run")
+	require.Empty(t, w.Header().Get("Retry-After"))
 }

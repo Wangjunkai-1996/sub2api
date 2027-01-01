@@ -1238,7 +1238,7 @@ func TestResponsesHTTPDispatchScope(t *testing.T) {
 // previous terminal, commit and release before letting admission proceed.
 func TestResponsesPendingToolHandoff(t *testing.T) {
 	for _, name := range []string{
-		"first", "active", "committed", "inline", "migrated",
+		"first", "ordinary", "active", "committed", "inline", "migrated",
 		"note", "steer", "note_committed", "note_late", "note_tampered", "bad_note", "multi_note", "note_file",
 		"changed_prefix", "changed_tool", "another_turn", "duplicate", "another_write",
 		"lost_owner", "missing_batch", "canceled", "no_release", "changed_owner", "wrong_binding",
@@ -1248,15 +1248,19 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 			cache := &responsesSnapshotBarrier{f.cache, make(chan struct{}, 64), make(chan struct{})}
 			f.svc.cache = cache
 			close(cache.start)
-			if name == "first" {
+			start := handoffPost
+			if name == "ordinary" {
+				start = handoffPrefix + handoffQuestion + "," + wsPinnedFinal + "," + handoffQuestion + "]}"
+			}
+			if name == "first" || name == "ordinary" {
 				f.cache.route = OpenAIWSSessionRoute{}
 			}
 			if name == "migrated" {
 				f.exhaust()
 			}
-			ctx, _, account, finish := f.selectHTTP(t, handoffPost)
+			ctx, _, account, finish := f.selectHTTP(t, start)
 			r := openAIHTTPRoute(ctx)
-			require.NotNil(t, r.attemptBody(account, []byte(handoffPost)))
+			require.NotNil(t, r.attemptBody(account, []byte(start)))
 			require.NoError(t, r.post.dispatch(ctx))
 			d := newResponsesStreamDelivery(ctx)
 			frames := handoffToolEvents(name == "inline")
@@ -1267,7 +1271,7 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 				d.observe(gjson.Get(event, "type").Str, []byte(event))
 			}
 			require.True(t, d.completed)
-			body := handoffPrefix + handoffQuestion + "," + wsPinnedTool + "," + handoffResult + "]}"
+			body := strings.TrimSuffix(start, "]}") + "," + wsPinnedTool + "," + handoffResult + "]}"
 			switch name {
 			case "committed":
 				d.commit(ctx)
@@ -1351,7 +1355,7 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 				defer got.finish()
 			}
 			switch name {
-			case "first", "active", "committed", "inline", "migrated", "note", "steer", "note_committed", "note_late":
+			case "first", "ordinary", "active", "committed", "inline", "migrated", "note", "steer", "note_committed", "note_late":
 				require.NoError(t, got.err)
 				joined := openAIHTTPRoute(got.ctx)
 				require.NotNil(t, joined)
@@ -1426,6 +1430,77 @@ func TestResponsesBoundLabels(t *testing.T) {
 			require.Equal(t, before, f.cache.route)
 			f.post(t, body, []string{handoffFinal})
 			require.True(t, f.cache.route.pinnedHistory())
+			require.Empty(t, f.cache.owners)
+		})
+	}
+}
+
+// The origin already accepted this transcript. A standalone WS replay
+// would reject its historical search event. A later HTTP delivery can
+// authenticate the unchanged prefix for one binding, not for migration.
+func TestResponsesAttestedPrefix(t *testing.T) {
+	const search = `{"type":"web_search_call","status":"completed","action":{"type":"search","query":"read"}}`
+	for _, tc := range []struct{ name, item string }{
+		{"search", search},
+		{"search_id", strings.Replace(search, `"status"`, `"id":"ws_v1","status"`, 1)},
+		{"plain_search", search},
+		{"plain_steer", `{"type":"message","role":"assistant","phase":"commentary","content":"work"},` + handoffQuestion},
+		{"steer", `{"type":"message","role":"assistant","phase":"commentary","content":"work"},` + handoffQuestion},
+		{"collision", wsPinnedTool + "," + handoffResult},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.cache.route = OpenAIWSSessionRoute{}
+			f.exhaust()
+			prefix := handoffPrefix + handoffQuestion + "," + wsPinnedReason + "," + tc.item + "," + wsPinnedFinal + "," + handoffQuestion
+			if strings.HasPrefix(tc.name, "plain_") {
+				prefix = strings.Replace(prefix, wsPinnedReason+",", "", 1)
+			}
+			// Simulate a receipt produced by the previous writer. It stored the
+			// original input regardless of whether that input was independently portable.
+			c := f.request("POST")
+			scope, _ := resolveOpenAIWSExecutionScope(c, []byte(prefix+"]}"), getAPIKeyIDFromContext(c))
+			digest := responsesInputDigest(scope, []byte(prefix+"]}"), -1)
+			batch := make(openAIWSReconnectBatch)
+			require.True(t, batch.add(gjson.Parse(wsPinnedTool)))
+			f.cache.route = OpenAIWSSessionRoute{AccountID: 902, RouteID: 43, Revision: "responses/902:43/00000000-0000-4000-8000-000000000000/" + (responsesHistory{}).receipt(digest, false) + "/tools/" + batch.digest("step")}
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			before := f.cache.route
+			body := prefix + "," + wsPinnedTool + "," + handoffResult + "]}"
+			for _, bad := range []string{
+				strings.Replace(body, "done", "altered", 1),
+				strings.Replace(body, `"edit"`, `"edited"`, 1),
+				strings.Replace(body, "step", "new", 1),
+				strings.Replace(body, "gpt-5.1", "other", 1),
+				strings.Replace(body, `"arguments":"{}"`, `"arguments":"[]"`, 1),
+				strings.Replace(body, handoffResult, handoffResult+","+handoffResult, 1),
+				strings.Replace(body, handoffResult, `{"type":"custom_tool_call_output","call_id":"old","output":"text"}`, 1),
+				strings.Replace(body, handoffResult, `{"type":"function_call_output","call_id":"old","output":[{"type":"input_file","file_id":"file_x"}]}`, 1),
+				strings.Replace(body, wsPinnedTool, search+","+wsPinnedTool, 1),
+			} {
+				require.NotEqual(t, body, bad)
+				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(bad))
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Equal(t, before, f.cache.route)
+			}
+			ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, c, []byte(body))
+			if tc.name == "collision" {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				return
+			}
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.True(t, r.post.verifiedPinned)
+			require.True(t, RequiresOpenAIResponsesBinding(ctx))
+			require.False(t, r.canMove())
+			require.False(t, r.allowsTarget("901:42"))
+			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			done()
+			require.Equal(t, before, f.cache.route)
+			f.post(t, body, []string{handoffFinal})
+			require.EqualValues(t, 902, f.cache.route.AccountID)
 			require.Empty(t, f.cache.owners)
 		})
 	}

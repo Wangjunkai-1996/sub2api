@@ -92,6 +92,10 @@ func (d *responsesStreamDelivery) commit(ctx context.Context) {
 	}
 	if d.invalidBatch {
 		d.batch = ""
+	} else if d.batch != "" && d.route.httpAffinityOnly && d.route.history.boundary(d.route.post.migrating) == 0 {
+		// A fast result must be able to join this exact dispatch. Its
+		// delivery proves continuity only on the original account/egress.
+		d.route.history.pinnedOnly = true
 	}
 	e := d.route.post
 	var err error

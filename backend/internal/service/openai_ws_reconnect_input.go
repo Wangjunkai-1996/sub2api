@@ -104,7 +104,7 @@ var openAIWSDeclarationID = regexp.MustCompile(`^at_[0-9a-f]{8}-[0-9a-f]{4}-[0-9
 // This format is never proof of an independent transcript. A POST may
 // keep these direct labels only after matching its HTTP receipt and full
 // tool batch on the original binding. Nested references still fail.
-var responsesBoundItemID = regexp.MustCompile(`^(msg|fc|fco|ctc|ctco)_[a-zA-Z0-9_-]+$`)
+var responsesBoundItemID = regexp.MustCompile(`^(msg|fc|fco|ctc|ctco|ws)_[a-zA-Z0-9_-]+$`)
 
 func responsesBoundLabel(item gjson.Result) bool {
 	kind, id := item.Get("type").Str, item.Get("id")
@@ -115,6 +115,8 @@ func responsesBoundLabel(item gjson.Result) bool {
 	switch kind {
 	case "message":
 		prefix = "msg_"
+	case "web_search_call":
+		prefix = "ws_"
 	case "function_call":
 		prefix = "fc_"
 	case "function_call_output":
@@ -148,6 +150,7 @@ type openAIWSHistoryCheck struct {
 	stripHistory    bool
 	cleanThrough    int
 	prefixItems     int
+	deliveredPrefix int
 	afterStop       bool
 	pinned          bool
 	inline          bool
@@ -280,7 +283,7 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 			if kind == "additional_tools" {
 				local = openAIWSDeclarationID.MatchString(id.Str)
 			}
-			if !local && check.boundLabels && responsesBoundLabel(item) {
+			if !local && check.boundLabels && responsesBoundLabel(item) && (kind != "web_search_call" || int(index.Int()) < check.deliveredPrefix) {
 				local, check.usedBoundLabel = true, true
 			}
 			if !local || hasDuplicateJSONObjectKeys(item) {
@@ -357,6 +360,18 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 	pending := 0
 	input.ForEach(func(index, item gjson.Result) bool {
 		end = int(index.Int()) + 1
+		if end <= check.deliveredPrefix {
+			// The previous HTTP input is immutable on the original binding.
+			// Its historical transitions are not a new set of pending calls.
+			// Retain all IDs so the suffix cannot reuse a historical call.
+			if id := item.Get("call_id").Str; id != "" {
+				calls[id] = "done"
+			}
+			if kind := item.Get("type").Str; (kind == "" || kind == "message") && item.Get("role").Str == "user" {
+				user = true
+			}
+			return true
+		}
 		afterResult := toolTail
 		current, toolTail, followup = false, false, false
 		if !item.IsObject() {
@@ -932,6 +947,49 @@ func historyInputDigest(scope string, raw []byte, limit int, public bool) respon
 		return p.count != limit
 	})
 	return p
+}
+
+// Older transcripts can contain history transitions that do not describe a
+// new WS turn. Authenticate the old prefix separately, retaining all field
+// checks, consumed call IDs, and the entire current tool proof. The caller
+// still checks the original input digest and restricts delivery to the origin.
+func checkDeliveredHTTPBatch(frame []byte, batch string) (openAIWSHistoryCheck, bool) {
+	boundary := responsesToolBoundary(frame)
+	inline := strings.Contains(batch, "/inline/")
+	if inline {
+		boundary--
+	}
+	if boundary <= 0 {
+		return openAIWSHistoryCheck{}, false
+	}
+	local := openAIWSHistoryCheck{pinned: true, boundLabels: true, deliveredPrefix: boundary}
+	if inline {
+		ok := local.pinnedTools(frame, batch) && local.prefixItems == boundary+1
+		return local, ok
+	}
+	ok := local.rejection(frame, "", batch) == "" && local.prefixItems == boundary
+	return local, ok
+}
+
+// Only a contiguous complete tool batch can follow a saved HTTP input.
+// This finds a possible boundary, not evidence. Both the original prefix
+// digest and delivered calls must still match before admission.
+func responsesToolBoundary(frame []byte) int {
+	count, outputs := 0, 0
+	parseRawJSONView(frame).Get("input").ForEach(func(_, item gjson.Result) bool {
+		count++
+		switch item.Get("type").Str {
+		case "function_call_output", "custom_tool_call_output":
+			outputs++
+		default:
+			outputs = 0
+		}
+		return true
+	})
+	if outputs < 1 || outputs > 16 || count <= 2*outputs {
+		return 0
+	}
+	return count - 2*outputs
 }
 
 // Codex assigns a local msg_<UUIDv7> to a commentary item delivered
