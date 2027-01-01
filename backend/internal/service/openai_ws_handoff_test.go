@@ -1198,6 +1198,42 @@ func TestResponsesReselectBeforeDispatch(t *testing.T) {
 	}
 }
 
+func TestResponsesHTTPDispatchScope(t *testing.T) {
+	const owner = "responses/00000000-0000-4000-a000-000000000001"
+	const nonce = "00000000-0000-4000-a000-000000000002"
+	digest := openAIWSRouteTurnDigest("step")
+	rev := "unconfirmed//" + nonce + "/turn/" + digest
+	for _, tc := range []struct {
+		name, writer, revision string
+		active                 bool
+	}{
+		{"unbound", owner, rev, true},
+		{"missing_owner", "", rev, false},
+		{"invalid_owner", "responses/invalid", rev, false},
+		{"native", strings.Replace(owner, "responses", "native", 1), rev, false},
+		{"other_turn", owner, strings.Replace(rev, digest, openAIWSRouteTurnDigest("other"), 1), false},
+		{"invalid_target", owner, strings.Replace(rev, "//", "/invalid/", 1), false},
+		{"invalid_nonce", owner, strings.Replace(rev, nonce, "unknown", 1), false},
+		{"pinned_without_target", owner, strings.Replace(rev, nonce, "pinned-"+nonce, 1), false},
+		{"proof_without_target", owner, strings.Replace(rev, nonce, nonce+"~history", 1), false},
+		{"extra", owner, rev + "/more", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := OpenAIWSSessionRoute{Owner: tc.writer, Revision: tc.revision}
+			binding, id := r.httpDispatch(digest)
+			require.Empty(t, binding)
+			if tc.active {
+				require.Equal(t, nonce, id)
+			} else {
+				require.Empty(t, id)
+			}
+			binding, id = r.httpToolWrite(digest)
+			require.Empty(t, binding)
+			require.Empty(t, id)
+		})
+	}
+}
+
 // Freeze the second handler immediately after its atomic read. Deliver the
 // previous terminal, commit and release before letting admission proceed.
 func TestResponsesPendingToolHandoff(t *testing.T) {
