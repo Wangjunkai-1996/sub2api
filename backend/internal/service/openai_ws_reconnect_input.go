@@ -101,6 +101,34 @@ func openAIWSReconnectThreadMatches(c *gin.Context, raw []byte, threadID string)
 var openAIWSReconnectItemID = regexp.MustCompile(`^(msg|fc|fco)_[a-zA-Z0-9_-]+$`)
 var openAIWSDeclarationID = regexp.MustCompile(`^at_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// This format is never proof of an independent transcript. A POST may
+// keep these direct labels only after matching its HTTP receipt and full
+// tool batch on the original binding. Nested references still fail.
+var responsesBoundItemID = regexp.MustCompile(`^(msg|fc|fco|ctc|ctco)_[a-zA-Z0-9_-]+$`)
+
+func responsesBoundLabel(item gjson.Result) bool {
+	kind, id := item.Get("type").Str, item.Get("id")
+	if kind == "" && item.Get("role").Type == gjson.String {
+		kind = "message"
+	}
+	var prefix string
+	switch kind {
+	case "message":
+		prefix = "msg_"
+	case "function_call":
+		prefix = "fc_"
+	case "function_call_output":
+		prefix = "fco_"
+	case "custom_tool_call":
+		prefix = "ctc_"
+	case "custom_tool_call_output":
+		prefix = "ctco_"
+	default:
+		return false
+	}
+	return id.Type == gjson.Null || (id.Type == gjson.String && len(id.Str) <= 128 && strings.HasPrefix(id.Str, prefix) && responsesBoundItemID.MatchString(id.Str))
+}
+
 // Codex labels inline items. Drop only the direct item ID on an account
 // change. The call_id linking each invocation to its output must survive.
 func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
@@ -111,6 +139,8 @@ func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
 // Neither validation copy nor inline reasoning ever authorizes a move.
 type openAIWSHistoryCheck struct {
 	initial         bool
+	boundLabels     bool
+	usedBoundLabel  bool
 	strictEarlier   bool
 	publicThrough   int
 	publicDecorated bool
@@ -249,6 +279,9 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 			local := matches && len(id.Str) <= 64 && openAIWSReconnectItemID.MatchString(id.Str)
 			if kind == "additional_tools" {
 				local = openAIWSDeclarationID.MatchString(id.Str)
+			}
+			if !local && check.boundLabels && responsesBoundLabel(item) {
+				local, check.usedBoundLabel = true, true
 			}
 			if !local || hasDuplicateJSONObjectKeys(item) {
 				check.invalid = "invalid_item_id"

@@ -1375,3 +1375,58 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 		})
 	}
 }
+
+// HTTP can receive a fully inline transcript with item labels that are
+// unsupported for cross-account WS recovery. Only the exact original input
+// and the delivered batch may resume, and only on the original binding.
+func TestResponsesBoundLabels(t *testing.T) {
+	for _, tc := range []struct{ name, prior, call, result string }{
+		{"long", `{"type":"message","id":"msg_` + strings.Repeat("1", 80) + `","role":"user","content":"edit"}`, wsPinnedTool, handoffResult},
+		{"custom", handoffQuestion, `{"type":"custom_tool_call","id":"ctc_example","call_id":"old","name":"patch","input":"change"}`, `{"type":"custom_tool_call_output","id":"ctco_local","call_id":"old","output":"saved"}`},
+		{"nullable", `{"role":"user","content":"edit","id":null}`, wsPinnedTool, handoffResult},
+		{"local", `{"role":"user","content":"edit","id":"msg_019deaaa-1b42-7bee-bc2b-d4aba0c00293"}`, wsPinnedTool, handoffResult},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.cache.route = OpenAIWSSessionRoute{}
+			f.exhaust()
+			events := handoffToolEvents(false)
+			for i := range events {
+				events[i] = strings.ReplaceAll(events[i], wsPinnedTool, tc.call)
+			}
+			prefix := handoffPrefix + tc.prior
+			f.post(t, prefix+"]}", events)
+			before := f.cache.route
+			require.Contains(t, before.Revision, "/tools/")
+			body := prefix + "," + tc.call + "," + tc.result + "]}"
+			require.False(t, openAIWSIndependentFrame([]byte(body), "", strings.Split(before.Revision, "/tools/")[1]))
+			for _, bad := range []string{
+				strings.Replace(body, "step", "other", 1),
+				strings.Replace(body, "gpt-5.1", "other", 1),
+				strings.Replace(body, tc.prior, `{"role":"user","content":"changed"}`, 1),
+				strings.Replace(body, `"name":`, `"name":"other","name":`, 1),
+				strings.Replace(body, `"call_id":"old"`, `"call_id":"other"`, 1),
+				strings.Replace(body, tc.result, tc.result+","+tc.result, 1),
+				strings.Replace(body, tc.result, `{"type":"item_reference","id":"rs_other"}`, 1),
+				strings.Replace(body, tc.result, `{"type":"function_call_output","call_id":"old","output":[{"type":"input_file","file_id":"file_x"}]}`, 1),
+				strings.Replace(body, tc.call, `{"type":"message","role":"assistant","content":"extra"},`+tc.call, 1),
+			} {
+				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(bad))
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.Equal(t, before, f.cache.route)
+			}
+			ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+			require.NoError(t, err)
+			r := openAIHTTPRoute(ctx)
+			require.NotNil(t, r)
+			require.False(t, r.canMove())
+			require.True(t, r.post.verifiedPinned)
+			require.True(t, RequiresOpenAIResponsesBinding(ctx))
+			done()
+			require.Equal(t, before, f.cache.route)
+			f.post(t, body, []string{handoffFinal})
+			require.True(t, f.cache.route.pinnedHistory())
+			require.Empty(t, f.cache.owners)
+		})
+	}
+}

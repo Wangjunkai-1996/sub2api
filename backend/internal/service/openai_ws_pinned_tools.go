@@ -96,7 +96,7 @@ func (check *openAIWSHistoryCheck) pinnedTools(raw []byte, batch string) bool {
 	if !inline {
 		return batch != "" && openAIWSIndependentFrame(raw, "", batch)
 	}
-	*check = openAIWSHistoryCheck{pinned: true}
+	*check = openAIWSHistoryCheck{pinned: true, boundLabels: check.boundLabels}
 	if base == "" || check.rejection(raw, "", base) != "" || !check.inline {
 		return false
 	}
