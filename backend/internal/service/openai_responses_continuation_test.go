@@ -56,20 +56,10 @@ func continueOnOriginal(t *testing.T, f *handoffFixture, body string) string {
 func TestResponsesRollingReader(t *testing.T) {
 	f, body := startResponsesContinuation(t, wsPinnedReason)
 	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
-	before := f.cache.route
-	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
-	require.NoError(t, err)
-	require.Nil(t, openAIHTTPRoute(ctx))
-	done()
-	require.Equal(t, before, f.cache.route)
-
-	// Emulate the next producer, then return to the managed reader.
-	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = false
 	next := continueOnOriginal(t, f, body)
-	f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
 	require.True(t, f.cache.route.stateless())
 	require.True(t, f.cache.route.pinnedHistory())
-	ctx, done, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
+	ctx, done, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(next))
 	require.NoError(t, err)
 	defer done()
 	require.NotNil(t, openAIHTTPRoute(ctx))

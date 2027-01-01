@@ -191,7 +191,7 @@ func (g *openAIWSRouteGuard) beforeWrite(ctx context.Context, warmup bool, turnI
 			next.RouteID = 0
 		}
 		r := openAIWSReconnectFromContext(ctx)
-		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && !r.legacyReceipts && r.history.pinnedOnly)
+		next.Revision = "unconfirmed/" + g.target + "/" + next.nonce(r != nil && r.key == g.key && r.history.pinnedOnly)
 		if turnID != "" && !g.compat {
 			next.Revision += "/turn/" + openAIWSRouteTurnDigest(turnID)
 		}
