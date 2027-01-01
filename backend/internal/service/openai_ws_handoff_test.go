@@ -1203,6 +1203,7 @@ func TestResponsesReselectBeforeDispatch(t *testing.T) {
 func TestResponsesPendingToolHandoff(t *testing.T) {
 	for _, name := range []string{
 		"first", "active", "committed", "inline", "migrated",
+		"note", "steer", "note_committed", "note_late", "note_tampered", "bad_note", "multi_note", "note_file",
 		"changed_prefix", "changed_tool", "another_turn", "duplicate", "another_write",
 		"lost_owner", "missing_batch", "canceled", "no_release", "changed_owner", "wrong_binding",
 	} {
@@ -1234,6 +1235,26 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 			switch name {
 			case "committed":
 				d.commit(ctx)
+			case "note", "steer", "note_committed", "note_late", "note_tampered", "bad_note", "multi_note", "note_file":
+				note := `{"type":"message","role":"developer","content":[{"type":"input_text","text":"more"}]}`
+				switch name {
+				case "steer":
+					note = handoffQuestion
+				case "note_committed", "note_late":
+					d.commit(ctx)
+					if name == "note_late" {
+						finish()
+					}
+				case "note_tampered":
+					body = strings.Replace(body, "edit", "changed", 1)
+				case "bad_note":
+					note = `{"role":"developer","role":"assistant","content":"ambiguous"}`
+				case "multi_note":
+					note += "," + handoffQuestion
+				case "note_file":
+					note = `{"role":"user","content":[{"type":"input_file","file_id":"file"}]}`
+				}
+				body = strings.TrimSuffix(body, "]}") + "," + note + "]}"
 			case "inline":
 				body = handoffResume
 			case "changed_prefix":
@@ -1271,7 +1292,7 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 			if name == "another_write" {
 				require.NoError(t, r.post.beforeWrite(ctx, false, "step"))
 			}
-			if name != "committed" && name != "lost_owner" {
+			if name != "committed" && name != "note_committed" && name != "note_late" && name != "lost_owner" {
 				d.commit(ctx)
 			}
 			if name == "changed_owner" {
@@ -1282,7 +1303,7 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 			if name == "wrong_binding" {
 				f.cache.route.RouteID++
 			}
-			if name != "no_release" {
+			if name != "no_release" && name != "note_late" {
 				finish()
 			}
 			if name == "canceled" {
@@ -1294,7 +1315,7 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 				defer got.finish()
 			}
 			switch name {
-			case "first", "active", "committed", "inline", "migrated":
+			case "first", "active", "committed", "inline", "migrated", "note", "steer", "note_committed", "note_late":
 				require.NoError(t, got.err)
 				joined := openAIHTTPRoute(got.ctx)
 				require.NotNil(t, joined)
