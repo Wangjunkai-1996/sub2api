@@ -110,7 +110,7 @@ func (s *defaultOpenAIWSStateStore) updateSharedSessionRoute(ctx context.Context
 	}
 	// Legacy affinity changes cannot invalidate a managed receipt, even
 	// when the numeric target happens to match.
-	if cur.managedHistory() || cur.dispatchMarker().http {
+	if cur.managedHistory() || cur.pendingTurn() {
 		return ErrOpenAIWSReconnectRejected
 	}
 	var next OpenAIWSSessionRoute
@@ -257,6 +257,12 @@ func (g *openAIWSRouteGuard) completeBridge(ctx context.Context) error {
 	}
 	g.migrating = false
 	return nil
+}
+
+// An outstanding turn is a write barrier even on older slots which did
+// not identify the transport. Interrupted turns have their own admission.
+func (r OpenAIWSSessionRoute) pendingTurn() bool {
+	return strings.HasPrefix(r.Revision, "unconfirmed/") && strings.Contains(r.Revision, "/turn/")
 }
 
 func (r OpenAIWSSessionRoute) idleLegacyBinding() bool {

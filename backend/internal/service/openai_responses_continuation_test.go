@@ -549,3 +549,35 @@ func TestResponsesUnfinishedDelivery(t *testing.T) {
 		})
 	}
 }
+
+// Old HTTP and native writes used an indistinguishable dispatch UUID.
+// Neither transport can prove that a lost response means non-execution.
+func TestResponsesLegacyDispatchFence(t *testing.T) {
+	const id = "00000000-0000-4000-a000-000000000002"
+	for _, target := range []string{"", "901:42"} {
+		t.Run("target_"+target, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			if target == "" {
+				f.cache.route = OpenAIWSSessionRoute{}
+			}
+			f.cache.route.Revision = "unconfirmed/" + target + "/" + id + "/turn/" + openAIWSRouteTurnDigest("step")
+			before := f.cache.route
+			ctx, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(handoffPost))
+			require.ErrorIs(t, err, ErrResponsesTurnUncertain)
+			require.Nil(t, openAIHTTPRoute(ctx))
+			require.Equal(t, before, f.cache.route)
+			require.Empty(t, f.cache.owners)
+			ws := strings.Replace(handoffPost, "{", `{"type":"response.create",`, 1)
+			_, err = f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(ws))
+			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+			other := strings.Replace(handoffPost, "step", "new", 1)
+			next, release, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(other))
+			require.NoError(t, err)
+			require.NotNil(t, openAIHTTPRoute(next))
+			require.False(t, openAIHTTPRoute(next).post.verifiedPinned)
+			release()
+			require.Equal(t, before, f.cache.route)
+		})
+	}
+}
