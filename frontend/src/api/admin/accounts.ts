@@ -8,6 +8,7 @@ import type { OpenAIReferralRefreshResult, OpenAIReferralSendResult } from '@/ty
 import type {
   Account,
   AccountListItem,
+  SkydiveQuota,
   CreateAccountRequest,
   UpdateAccountRequest,
   PaginatedResponse,
@@ -989,6 +990,14 @@ export interface OpenAIQuotaRefreshResult extends OpenAIQuotaUsage {
 export async function refreshOpenAIQuota(id: number): Promise<OpenAIQuotaRefreshResult> {
   const { data } = await apiClient.post<OpenAIQuotaRefreshResult>(
     `/admin/openai/accounts/${id}/quota/refresh`
+  )
+  return data
+}
+
+export async function refreshSkydiveQuota(id: number, binding: string): Promise<SkydiveQuota> {
+  const { data } = await apiClient.post<SkydiveQuota>(
+    `/admin/openai/accounts/${id}/skydive-quota/refresh`,
+    { binding }
   )
   return data
 }

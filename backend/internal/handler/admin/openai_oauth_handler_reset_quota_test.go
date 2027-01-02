@@ -38,6 +38,10 @@ type openAIQuotaWorkflowStub struct {
 	cacheCtxErr error
 }
 
+func (s *openAIQuotaWorkflowStub) RefreshSkydiveQuota(context.Context, int64, string) (*service.SkydiveQuota, error) {
+	panic("ordinary quota workflows must not query Skydive")
+}
+
 func (s *openAIQuotaWorkflowStub) ResetCredit(context.Context, int64) (*service.OpenAIQuotaResetResult, error) {
 	s.resetCalls++
 	return s.resetResult, s.resetErr

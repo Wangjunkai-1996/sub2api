@@ -2082,6 +2082,17 @@ export default {
         snapshotPending: 'No usage snapshot yet; refresh to load',
         snapshotPendingShort: 'No snapshot'
       },
+      skydiveQuota: {
+        trial: 'Trial', shared: 'Shared', unspecified: 'Unknown type',
+        remaining: '{value} left', minutes: '≈ {n} min at default speed',
+        refresh: 'Refresh Skydive quota', loading: 'Checking', empty: 'Not checked',
+        denied: 'Not allowed by upstream', exhausted: 'Exhausted', unknown: 'Unknown quota',
+        expired: 'Expired, refresh to check', rate_limited: 'Rate limited, quota unknown',
+        forbidden: 'Query denied, quota unknown', unavailable: 'Unavailable, quota unknown',
+        failed: 'Query failed, quota unknown', retry: 'Retry in {time}',
+        progress: 'Remaining Skydive quota', checked: 'Last checked', resetIn: 'Resets in {time}', noReset: 'No further reset',
+        day: '{n}d', hour: '{n}h', minute: '{n}m', second: '{n}s'
+      },
       openaiReferral: {
         available: 'Invites left',
         invite: 'Invite user',

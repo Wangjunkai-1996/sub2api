@@ -243,6 +243,11 @@
             {{ usageRefreshFeedback }}
           </div>
         </div>
+        <SkydiveQuotaCell
+          v-if="account.skydive_quota && account.parent_account_id == null"
+          :account-id="account.id"
+          :snapshot="account.skydive_quota"
+        />
       </template>
     </template>
 
@@ -824,6 +829,7 @@ import UsageProgressBar from './UsageProgressBar.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
 import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
+import SkydiveQuotaCell from './SkydiveQuotaCell.vue'
 import GrokQuotaProbeCell from './GrokQuotaProbeCell.vue'
 import CNProviderQuotaCell from './CNProviderQuotaCell.vue'
 import CNProviderBalanceCell from './CNProviderBalanceCell.vue'

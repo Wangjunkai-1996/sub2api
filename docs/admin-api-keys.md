@@ -37,7 +37,7 @@
 | `accounts.rate.write` | 创建/修改账户计费倍率 |
 | `groups.list.read` | 所选分组的 ID、名称、平台与状态，不含费率或模型配置 |
 | `groups.capacity.read` | 所选启用分组的容量；统计整个分组，不按账户类型裁剪 |
-| `openai.quota.read` | OpenAI 额度、点数及重置次数查询和展示快照刷新 |
+| `openai.quota.read` | OpenAI 额度、点数及重置次数查询和展示快照刷新，含 Skydive 专项只读查询（POST /openai/accounts/:id/skydive-quota/refresh） |
 | `openai.quota.reset` | 执行 OpenAI 上游额度重置，可能消耗可用次数 |
 | `claude.resets.read` | 查询 Claude OAuth 账户的剩余重置次数、到期时间和可清除窗口；只读，不消耗次数。兑换不对受限密钥开放 |
 | `openai.referrals.read` | 查询邀请资格与名额并刷新展示快照 |
