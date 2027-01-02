@@ -41,16 +41,6 @@ func startWSIngressTestServer(
 	account *Account,
 ) (*httptest.Server, chan error) {
 	t.Helper()
-	return startWSIngressTestServerWithHooks(t, svc, account, nil)
-}
-
-func startWSIngressTestServerWithHooks(
-	t *testing.T,
-	svc *OpenAIGatewayService,
-	account *Account,
-	hooks *OpenAIWSIngressHooks,
-) (*httptest.Server, chan error) {
-	t.Helper()
 	serverErrCh := make(chan error, 1)
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{
@@ -80,7 +70,7 @@ func startWSIngressTestServerWithHooks(
 			serverErrCh <- errors.New("unsupported websocket client message type")
 			return
 		}
-		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, nil)
 	}))
 	t.Cleanup(wsServer.Close)
 	return wsServer, serverErrCh

@@ -791,11 +791,6 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		if !accountUsesEnforcedEgressPool(ctx, s.service.settingService, account) || account.ID != route.pin.AccountID {
 			return nil, false, ErrAccountEgressConfigStale
 		}
-		if !route.released.Load() {
-			if err := route.releaseIdleReader(); err != nil {
-				return nil, false, err
-			}
-		}
 		result, acquireErr = s.service.acquirePreviousResponseAccountSlot(ctx, account, true, req.RequestedModel, req.RequireCompact)
 	} else {
 		result, acquireErr = s.service.tryAcquireAccountSlot(ctx, account, req.RequestedModel, req.RequireCompact)
@@ -2918,50 +2913,32 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 		RequiredCapability: requiredCapability, RequiredTransport: requiredTransport, RequireCompact: requireCompact,
 		UseUpstreamTokenCost: useUpstreamTokenCost, ExcludedIDs: excludedIDs,
 	}
-	route := openAIWSReconnectFromContext(ctx)
+	route := openAIHTTPRoute(ctx)
 	if route == nil || route.pin.bindingID() == "" || platform != PlatformOpenAI || previousResponseID != "" ||
-		(requiredTransport != OpenAIUpstreamTransportResponsesWebsocketV2Ingress && requiredTransport != OpenAIUpstreamTransportAny) {
+		requiredTransport != OpenAIUpstreamTransportAny {
 		return s.selectAccountWithScheduler(ctx, req)
-	}
-	ws := requiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress
-	trial := route.alternate.Load()
-	if _, excluded := excludedIDs[trial]; ws && trial != 0 && (trial < 0 || !excluded) {
-		return nil, OpenAIAccountScheduleDecision{}, ErrOpenAIWSReconnectRejected
 	}
 	selection, decision, err := s.selectAccountWithScheduler(WithRequiredAccountEgressBinding(ctx, route.pin.bindingID()), req)
 	if !route.canFallback(ctx, err) {
 		return selection, decision, err
 	}
-	if ws {
-		// Only a veto in the existing exclusion set permits a new trial.
-		if !route.alternate.CompareAndSwap(trial, -1) {
-			return nil, decision, ErrOpenAIWSReconnectRejected
-		}
-		// A trial may read HTTP affinity but must not publish a new preference.
-		ctx = context.WithValue(ctx, openAISelectionPreserveStickyBindingCtxKey{}, true)
-	}
 	req.ExcludedIDs = make(map[int64]struct{}, len(excludedIDs)+1)
 	maps.Copy(req.ExcludedIDs, excludedIDs)
 	req.ExcludedIDs[route.pin.AccountID] = struct{}{}
 	originalCooldown, _ := err.(*OpenAI429CooldownError)
-	logOpenAIWSModeInfo("responses_route outcome=alternate_selection attempt=%s", route.attempt)
+	logOpenAIWSModeInfo("responses_route outcome=alternate_selection")
 	selection, decision, err = s.selectAccountWithScheduler(ctx, req)
-	if route.bridgeCandidate && selection == nil && ctx.Err() == nil && (err == nil || errors.Is(err, ErrNoAvailableAccounts)) {
-		selection, decision, err = s.selectAccountWithScheduler(context.WithValue(ctx, openAIWSBridgeSelectionKey{}, true), req)
-	}
 	if err != nil || selection == nil || selection.Account == nil {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=no_alternate attempt=%s", route.attempt)
+		logOpenAIWSModeInfo("responses_route outcome=no_alternate")
 		// A portable tool turn may find no second account. Preserve the
 		// original admission's Retry-After instead of a generic pool 503.
-		if !ws && route.post != nil && !route.post.forwardStarted && route.requiresBoundSelection() &&
+		if !route.post.forwardStarted && route.requiresBoundSelection() &&
 			len(excludedIDs) == 0 && originalCooldown != nil && selection == nil && ctx.Err() == nil &&
 			errors.Is(err, ErrNoAvailableAccounts) {
 			err = originalCooldown
 		}
-	} else if ws {
-		route.alternate.Store(selection.Account.ID)
 	}
-	return markPreserveStickyBinding(selection, ws), decision, err
+	return selection, decision, err
 }
 
 func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImages(

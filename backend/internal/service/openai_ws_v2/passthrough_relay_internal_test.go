@@ -14,34 +14,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestWSTTFTDeltaBeforeIDUsesReadTime(t *testing.T) {
-	client := newPassthroughTestFrameConn(nil, false)
-	upstream := newPassthroughTestFrameConn([]passthroughTestFrame{
-		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.output_text.delta","delta":"first"}`)},
-		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.completed","response":{"id":"resp_early","usage":{"output_tokens":1}}}`)},
-	}, true)
-	start := time.Unix(1700000000, 0)
-	var clock atomic.Int64
-	clock.Store(125)
-	var completed RelayTurnResult
-	_, exit := RunEntry(EntryInput{Ctx: context.Background(), ClientConn: client, UpstreamConn: upstream,
-		FirstClientMessage: []byte(`{"type":"response.create","model":"gpt-5","input":[]}`),
-		Options: RelayOptions{
-			FirstTurnStartedAt: start, TTFTField: "_kkai_ttft_ms_test",
-			Now:               func() time.Time { return start.Add(time.Duration(clock.Load()) * time.Millisecond) },
-			BeforeWriteClient: func(_ coderws.MessageType, _ []byte, _ bool) error { clock.Store(820); return nil },
-			OnTurnComplete:    func(turn RelayTurnResult) { completed = turn },
-		}})
-	require.Nil(t, exit)
-	require.Equal(t, "resp_early", completed.RequestID)
-	require.NotNil(t, completed.FirstTokenMs)
-	require.Equal(t, 125, *completed.FirstTokenMs)
-	writes := client.Writes()
-	require.Len(t, writes, 2)
-	require.EqualValues(t, 125, gjson.GetBytes(writes[0].payload, "_kkai_ttft_ms_test").Int())
-	require.False(t, gjson.GetBytes(writes[1].payload, "_kkai_ttft_ms_test").Exists())
-}
-
 func TestRunEntry_DelegatesRelay(t *testing.T) {
 	t.Parallel()
 
@@ -433,10 +405,10 @@ func TestObserveUpstreamMessageBareErrorClearsTurnStateAndFinalizesUsageOnce(t *
 
 	now := time.Unix(200, 0)
 	state := &relayState{}
-	state.setPendingTurnStartedAt(now.Add(-2*time.Second), nil)
+	state.setPendingTurnStartedAt(now.Add(-2 * time.Second))
 	timing := openAIWSRelayGetOrInitTurnTiming(state, "resp_active", now.Add(-time.Second))
 	require.NotNil(t, timing)
-	state.setPendingTurnStartedAt(now.Add(-500*time.Millisecond), nil)
+	state.setPendingTurnStartedAt(now.Add(-500 * time.Millisecond))
 	parseUsageAndAccumulate(state, []byte(`{"type":"response.in_progress","usage":{"input_tokens":9,"output_tokens":4}}`), "response.in_progress", nil)
 
 	observed := observeUpstreamMessage(
@@ -471,7 +443,7 @@ func TestObserveUpstreamMessageErrorThenFailedSettlesUsageOnce(t *testing.T) {
 
 	now := time.Unix(300, 0)
 	state := &relayState{}
-	state.setPendingTurnStartedAt(now.Add(-time.Second), nil)
+	state.setPendingTurnStartedAt(now.Add(-time.Second))
 	openAIWSRelayGetOrInitTurnTiming(state, "resp_1", now)
 	parseUsageAndAccumulate(state, []byte(`{"type":"response.in_progress","usage":{"input_tokens":9,"output_tokens":4}}`), "response.in_progress", nil)
 

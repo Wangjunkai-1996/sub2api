@@ -1,29 +1,10 @@
 package service
 
 import (
-	"encoding/hex"
 	"fmt"
-	"strings"
 
 	"github.com/tidwall/gjson"
 )
-
-// Diagnostic labels only. Never copy field names, raw items or route identities
-// into the log. The route guard and the replay collector do not read this data.
-func wsObservedRoute(current OpenAIWSSessionRoute, frame []byte) string {
-	relation := "unknown"
-	parts := strings.Split(current.Revision, "/")
-	if len(parts) == 5 && parts[0] == "unconfirmed" && (parts[3] == "turn" || parts[3] == "interrupted") && len(parts[4]) == 64 {
-		turn := openAIWSReconnectTurnID(frame)
-		if _, err := hex.DecodeString(parts[4]); err == nil && turn != "" {
-			relation = "different"
-			if openAIWSRouteTurnDigest(turn) == parts[4] {
-				relation = "same"
-			}
-		}
-	}
-	return fmt.Sprintf("prior_turn=%s owner_held=%t", relation, current.Owner != "")
-}
 
 func observedOutputKind(item gjson.Result) string {
 	switch item.Get("type").Str {
@@ -110,18 +91,4 @@ func observedTerminalShape(body []byte) string {
 		return "over_limit"
 	}
 	return fmt.Sprintf("%d_%s_r%t_c%t_%s", n, tail, reasoning, commentary, extra)
-}
-
-type wsTurnObservation struct {
-	attempt, stage, raw, sent, batch string
-	done                             int
-	disconnected, written            bool
-}
-
-func (o *wsTurnObservation) finish() {
-	if o.attempt == "" {
-		return
-	}
-	logOpenAIWSModeInfo("ingress_ws_observe attempt=%s stage=%s upstream_shape=%s client_shape=%s done_count=%d batch=%s written=%t disconnected=%t",
-		o.attempt, o.stage, o.raw, o.sent, o.done, o.batch, o.written, o.disconnected)
 }

@@ -316,7 +316,7 @@ func (e *openAIHTTPExecution) dispatch(ctx context.Context) error {
 		return ErrOpenAIWSReconnectRejected
 	}
 	before := e.current
-	if err := e.beforeWrite(ctx, false, e.turnID); err != nil {
+	if err := e.beforeWrite(ctx, e.turnID); err != nil {
 		return err
 	}
 	e.pending = &before

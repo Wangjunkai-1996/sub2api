@@ -237,7 +237,7 @@ func (g *responsesToolGuard) finish(c *gin.Context, id, model string, usage Open
 	if disconnected {
 		return errResponsesToolBlocked
 	}
-	event := openAIWSBlockedToolEvent(id, model, "", g.terminal, usage)
+	event := responsesBlockedToolEvent(id, model, g.terminal, usage)
 	_, _ = fmt.Fprintf(g.dst, "event: response.incomplete\ndata: %s\n\n", event)
 	c.Writer.Flush()
 	return errResponsesToolBlocked

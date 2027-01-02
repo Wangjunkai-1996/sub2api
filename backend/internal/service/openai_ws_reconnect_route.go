@@ -1,17 +1,14 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -26,10 +23,6 @@ var ErrResponsesTurnActive = fmt.Errorf("active HTTP turn: %w", ErrOpenAIWSRecon
 // Never allow an automatic resubmission of the same turn.
 var ErrResponsesTurnUncertain = fmt.Errorf("unconfirmed HTTP delivery: %w", ErrOpenAIWSReconnectRejected)
 
-// The old turn remains unresolved. Only the new, distinct create was
-// refused before selection, so its caller may retry over HTTP.
-var ErrOpenAIWSFreshTurnNotSent = fmt.Errorf("%w: new turn not sent", ErrOpenAIWSReconnectRejected)
-
 // These refusals apply to this admission only. Neither is proof that an
 // earlier generation stopped, nor permission to resubmit it on another lane.
 var ErrResponsesRouteRead = fmt.Errorf("route read failed: %w", ErrOpenAIWSReconnectRejected)
@@ -41,31 +34,20 @@ func invalidHistoryLabel(reason string) bool {
 }
 
 type openAIWSReconnectRouteKey struct{}
-type openAIWSBridgeSelectionKey struct{}
 
 // Keep the observed revision until proxy admission. A scheduler preference
 // (including a shared parent session) is never a completion certificate.
 type openAIWSReconnectRoute struct {
-	attempt          string
 	key              openAIWSSessionPreemptKey
 	store            *defaultOpenAIWSStateStore
 	observed         OpenAIWSSessionRoute
 	pin              OpenAIWSSessionRoute
-	sessionOnly      bool
 	legacyDispatch   bool
 	httpAffinityOnly bool
 	portable         bool
 	post             *openAIHTTPExecution
 	history          responsesHistory
-	bridgeCandidate  bool
-	released         atomic.Bool
-	alternate        atomic.Int64 // selected WS candidate, negative during selection
-	freshTurn        bool
 	pinnedBatch      string
-	checkedFrame     [sha256.Size]byte
-	preserveInput    bool
-	freshBlock       string
-	freshDetail      string
 	resumeInput      []byte // verified through the last tool result, excluding follow-up instructions
 }
 
@@ -75,7 +57,7 @@ func (r *openAIWSReconnectRoute) admitted(ctx context.Context, frame []byte) con
 	// A bound tool receipt may be selected only after the stream completes.
 	// Compute the same projection that a v2 reader will use, including on
 	// the very first POST, before appending any delivered commentary.
-	if r.post != nil && r.post.inputDigest.count > 0 && (r.httpAffinityOnly || r.history.publicDigest || r.history.pinnedOnly || r.history.publicClean > 0) {
+	if r.post.inputDigest.count > 0 && (r.httpAffinityOnly || r.history.publicDigest || r.history.pinnedOnly || r.history.publicClean > 0) {
 		projected := historyInputDigest(r.key.sessionHash, frame, -1, true)
 		if projected != r.post.inputDigest {
 			r.history.publicDigest = true
@@ -85,21 +67,10 @@ func (r *openAIWSReconnectRoute) admitted(ctx context.Context, frame []byte) con
 			r.post.replayInput = frame
 		}
 	}
-	if r.needsFrameProof() {
-		r.checkedFrame = sha256.Sum256(bytes.TrimSpace(frame))
-	}
 	return context.WithValue(ctx, openAIWSReconnectRouteKey{}, r)
 }
 
-func (r *openAIWSReconnectRoute) needsFrameProof() bool {
-	return r != nil && r.post == nil && (r.portable || r.pinnedBatch != "" || r.preserveInput)
-}
-
-func (r *openAIWSReconnectRoute) checked(raw []byte) bool {
-	return r.needsFrameProof() && r.checkedFrame == sha256.Sum256(raw)
-}
-
-func openAIWSReconnectFromContext(ctx context.Context) *openAIWSReconnectRoute {
+func openAIHTTPRoute(ctx context.Context) *openAIWSReconnectRoute {
 	if ctx == nil {
 		return nil
 	}
@@ -107,15 +78,8 @@ func openAIWSReconnectFromContext(ctx context.Context) *openAIWSReconnectRoute {
 	return route
 }
 
-func openAIHTTPRoute(ctx context.Context) *openAIWSReconnectRoute {
-	if r := openAIWSReconnectFromContext(ctx); r != nil && r.post != nil {
-		return r
-	}
-	return nil
-}
-
 func pinnedOpenAIWSReconnect(ctx context.Context) *openAIWSReconnectRoute {
-	route := openAIWSReconnectFromContext(ctx)
+	route := openAIHTTPRoute(ctx)
 	if route == nil || route.pin.AccountID == 0 || RequiredAccountEgressBindingFromContext(ctx) != route.pin.bindingID() {
 		return nil
 	}
@@ -175,29 +139,18 @@ func (check *openAIWSHistoryCheck) keepOriginInput() bool {
 	return check.inline || check.usedBoundLabel || check.publicDecorated
 }
 
-// A distinct task with independent input may open a clean socket on the
+// A distinct HTTP task with independent input may reuse a legacy receipt on the
 // exact attempted binding. No migration, old socket or turn state is safe.
-func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, thread string) bool {
-	pin, ok := r.observed.distinctTurnBinding(c, frame, thread)
+func (cur OpenAIWSSessionRoute) acceptsLegacyHistory(c *gin.Context, frame []byte, thread string) bool {
+	pin, ok := cur.distinctTurnBinding(c, frame, thread)
 	if !ok {
 		return false
 	}
-	stopped := strings.Contains(r.observed.Revision, "/interrupted/")
-	pinned := !stopped && r.observed.bindingID() == pin.bindingID()
+	stopped := strings.Contains(cur.Revision, "/interrupted/")
+	pinned := !stopped && cur.bindingID() == pin.bindingID()
 	check := newWSOriginCheck(pinned)
 	check.afterStop = stopped
-	if reason := check.rejection(frame, "", ""); reason != "" {
-		r.freshBlock, r.freshDetail = reason, check.itemDetail
-		return false
-	}
-	r.preserveInput = check.keepOriginInput()
-	r.pin = pin
-	r.freshTurn = true
-	return true
-}
-
-func (s *OpenAIGatewayService) WithOpenAIWSReconnectRoute(ctx context.Context, c *gin.Context, frame []byte) (context.Context, error) {
-	return s.withResponsesRoute(ctx, c, frame, false)
+	return check.rejection(frame, "") == "" && check.keepOriginInput()
 }
 
 // BeginOpenAIHTTPResponses owns the thread for the whole handler loop.
@@ -210,19 +163,16 @@ func (s *OpenAIGatewayService) BeginOpenAIHTTPResponses(ctx context.Context, c *
 	if len(s.responsesEgress) != 0 {
 		ctx = context.WithValue(ctx, responsesEgressKey{}, &responsesPlan{routes: s.responsesEgress})
 	}
-	ctx, err := s.withResponsesRoute(ctx, c, frame, true)
-	r := openAIWSReconnectFromContext(ctx)
+	ctx, err := s.withResponsesRoute(ctx, c, frame)
+	r := openAIHTTPRoute(ctx)
 	if err != nil || r == nil || r.post == nil {
 		return ctx, func() {}, err
-	}
-	if err := r.releaseIdleOwner(ctx); err != nil {
-		return ctx, nil, err
 	}
 	g := r.post
 	// CAS against the admission snapshot with no owner. A new writer
 	// or a different revision invalidates the entire admission.
 	g.current.Owner = ""
-	if err := g.claim(ctx, "responses"); err != nil {
+	if err := g.claim(ctx); err != nil {
 		logOpenAIWSModeInfo("responses_route outcome=claim_conflict")
 		return ctx, nil, err
 	}
@@ -253,9 +203,7 @@ type responsesRequest struct {
 	tail                responsesToolTail
 }
 
-// A turn's transport determines its wire capabilities, never the
-// portability of an already delivered tool batch.
-func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Context, frame []byte, post bool) (context.Context, error) {
+func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Context, frame []byte) (context.Context, error) {
 	if s == nil || s.cfg == nil || !s.cfg.Gateway.OpenAIWS.NativeReconnectEnabled ||
 		gjson.GetBytes(frame, "previous_response_id").String() != "" {
 		return ctx, nil
@@ -272,23 +220,20 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 	}
 	turn := openAIWSReconnectTurnID(frame)
 	stateless := turn != "" && gjson.GetBytes(frame, "store").Type == gjson.False && gjson.GetBytes(frame, "input").IsArray()
-	if post {
-		// A POST has its own handshake. Header-only metadata can identify
-		// the writer, but cannot certify a transferable tool history.
-		if !gjson.GetBytes(frame, "client_metadata."+openAIWSTurnMetadataHeader).Exists() {
-			turn = openAIResponsesTurnID(gjson.Parse(c.GetHeader(openAIWSTurnMetadataHeader)), gjson.GetBytes(frame, "client_metadata.turn_id"))
-		}
-		if !verifiedResponsesClient(c, frame, turn) || !openAIWSReconnectThreadMatches(c, frame, thread) {
-			return ctx, nil
-		}
+	// A POST has its own handshake. Header-only metadata can identify
+	// the writer, but cannot certify a transferable tool history.
+	if !gjson.GetBytes(frame, "client_metadata."+openAIWSTurnMetadataHeader).Exists() {
+		turn = openAIResponsesTurnID(gjson.Parse(c.GetHeader(openAIWSTurnMetadataHeader)), gjson.GetBytes(frame, "client_metadata.turn_id"))
 	}
-	attempt := kkaiattribution.WSAttemptTag(c.GetString(kkaiattribution.WSInterruptHeader), 1)
+	if !verifiedResponsesClient(c, frame, turn) || !openAIWSReconnectThreadMatches(c, frame, thread) {
+		return ctx, nil
+	}
 	current, err := store.readReconnectRoute(ctx, key)
 	if err != nil {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=store_unavailable attempt=%s", attempt)
+		logOpenAIWSModeInfo("responses_route outcome=store_unavailable")
 		return ctx, err
 	}
-	route := &openAIWSReconnectRoute{attempt: attempt, key: key, store: store, observed: current, pin: current, sessionOnly: thread == ""}
+	route := &openAIWSReconnectRoute{key: key, store: store, observed: current, pin: current}
 	route.legacyDispatch = s.cfg.Gateway.OpenAIWS.NativeRouteManaged
 
 	// An unrelated POST has no claim on an old WS receipt. A full history
@@ -299,51 +244,49 @@ func (s *OpenAIGatewayService) withResponsesRoute(ctx context.Context, c *gin.Co
 	if stateless && (strings.HasPrefix(current.Owner, "responses/") || strings.Contains(current.Revision, "/tools/") || current.pendingTurn()) {
 		req.tail = inspectResponsesTail(frame)
 	}
-	if post {
-		if route.legacyDispatch && !current.hasResponsesState() {
-			if stateless && current.unreleasedLegacyOwner() {
-				return ctx, ErrResponsesOwnerUnresolved
+	if route.legacyDispatch && !current.hasResponsesState() {
+		if stateless && current.unreleasedLegacyOwner() {
+			return ctx, ErrResponsesOwnerUnresolved
+		}
+		if !nativeBatch || independentResponsesQuestion(frame) {
+			return ctx, nil
+		}
+		if !stateless {
+			return ctx, ErrResponsesInvalidHistory
+		}
+	}
+	if stateless && (current == (OpenAIWSSessionRoute{}) || (current.stateless() && !current.managedHistory() && !strings.Contains(current.Revision, "/tools/"))) {
+		route.httpAffinityOnly = !independentResponsesQuestion(frame)
+	}
+	if stateless && strings.HasPrefix(current.Owner, "responses/") {
+		if req.tail.results {
+			if committed := route.awaitHTTPToolCommit(ctx, turn); committed != nil {
+				current, route.observed, route.pin = *committed, *committed, *committed
+				req.lateHTTP = true
 			}
-			if !nativeBatch || independentResponsesQuestion(frame) {
-				return ctx, nil
-			}
-			if !stateless {
-				return ctx, ErrResponsesInvalidHistory
-			}
+		} else if route.activeHTTPWrite(ctx, turn) {
+			return ctx, ErrResponsesTurnActive
 		}
-		if stateless && (current == (OpenAIWSSessionRoute{}) || (current.stateless() && !current.managedHistory() && !strings.Contains(current.Revision, "/tools/"))) {
-			route.httpAffinityOnly = !independentResponsesQuestion(frame)
-		}
-		if stateless && strings.HasPrefix(current.Owner, "responses/") {
-			if req.tail.results {
-				if committed := route.awaitHTTPToolCommit(ctx, turn); committed != nil {
-					current, route.observed, route.pin = *committed, *committed, *committed
-					req.lateHTTP = true
-				}
-			} else if route.activeHTTPWrite(ctx, turn) {
-				return ctx, ErrResponsesTurnActive
-			}
-		}
-		route.post = &openAIHTTPExecution{
-			openAIWSRouteGuard: openAIWSRouteGuard{store: store, key: key, keys: key.routeKeys(), current: current, ttl: s.openAIWSSessionStickyTTL()},
-			turnID:             turn, replaySafe: openAIResetReplaySafeTools(frame),
-		}
-		if stateless {
-			route.post.inputDigest = responsesInputDigest(scope, frame, -1)
-		}
-		if current != (OpenAIWSSessionRoute{}) && !current.confirmed() {
-			return route.admitUnconfirmedHTTP(ctx, c, req)
-		}
+	}
+	route.post = &openAIHTTPExecution{
+		openAIWSRouteGuard: openAIWSRouteGuard{store: store, key: key, keys: key.routeKeys(), current: current, ttl: s.openAIWSSessionStickyTTL()},
+		turnID:             turn, replaySafe: openAIResetReplaySafeTools(frame),
+	}
+	if stateless {
+		route.post.inputDigest = responsesInputDigest(scope, frame, -1)
+	}
+	if current != (OpenAIWSSessionRoute{}) && !current.confirmed() {
+		return route.admitUnconfirmedHTTP(ctx, c, req)
 	}
 	return s.admitResponsesHistory(ctx, c, route, req)
 }
 
-// Admission uses a single snapshot across both transports. A later
+// Admission uses a single snapshot. A later
 // ownership change invalidates it at claim, before any upstream write.
 func (s *OpenAIGatewayService) admitResponsesHistory(ctx context.Context, c *gin.Context, route *openAIWSReconnectRoute, req responsesRequest) (context.Context, error) {
 	frame, thread := req.frame, req.thread
-	current, post := route.observed, route.post != nil
-	key, store, attempt := route.key, route.store, route.attempt
+	current := route.observed
+	key, store := route.key, route.store
 	if current == (OpenAIWSSessionRoute{}) {
 		// Old shared relay keys can only suggest a network path. Do not
 		// import another user's socket, turn state, revision or owner.
@@ -352,48 +295,16 @@ func (s *OpenAIGatewayService) admitResponsesHistory(ctx context.Context, c *gin
 			oldKey.sessionHash = base
 			old, err := store.readReconnectRoute(ctx, oldKey)
 			if err != nil {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=legacy_read_failed attempt=%s", attempt)
+				logOpenAIWSModeInfo("responses_route outcome=legacy_read_failed")
 				return ctx, err
 			}
 			if old.Owner != "" || strings.HasPrefix(old.Revision, "unconfirmed/") {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=legacy_conflict attempt=%s", attempt)
+				logOpenAIWSModeInfo("responses_route outcome=legacy_conflict")
 				return ctx, ErrOpenAIWSReconnectRejected
-			}
-			if !post {
-				route.pin = OpenAIWSSessionRoute{AccountID: old.AccountID, RouteID: old.RouteID}
 			}
 		}
 	}
-	// A different, self-contained turn can arrive while a failed socket is
-	// unwinding. Preview eligibility only. Never evict the old owner or use
-	// the preview for routing: admission below requires the exact readback.
-	if strings.HasPrefix(current.Revision, "unconfirmed/") && strings.HasPrefix(current.Owner, "native/") {
-		preview := current
-		preview.Owner = ""
-		if pin, ok := preview.distinctTurnBinding(c, frame, thread); ok && strings.HasPrefix(current.Owner, "native/"+pin.bindingID()+"/") {
-			released := route.waitForRelease(ctx)
-			if released == nil {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_unavailable attempt=%s %s", attempt, wsObservedRoute(current, frame))
-				return ctx, ErrOpenAIWSReconnectRejected
-			}
-			current = *released
-			route.observed = current
-		} else if committed := route.awaitToolCommit(ctx, c, frame, thread); committed != nil {
-			current, route.observed, route.pin = *committed, *committed, *committed
-			_, route.pinnedBatch, _ = strings.Cut(current.Revision, "/tools/")
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=late_tool_commit attempt=%s", route.attempt)
-		}
-	}
-	if (route.pin.RouteID != 0 && route.pin.bindingID() == "") ||
-		(strings.HasPrefix(current.Revision, "unconfirmed/") && !route.admitFreshTurn(c, frame, thread)) {
-		if _, distinct := current.distinctTurnBinding(c, frame, thread); distinct && ctx.Err() == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s %s input_reason=%s%s", route.attempt, wsObservedRoute(current, frame), route.freshBlock, route.freshDetail)
-			if invalidHistoryLabel(route.freshBlock) && !endsInToolResult(frame) {
-				return ctx, ErrResponsesInvalidHistory
-			}
-			return ctx, ErrOpenAIWSFreshTurnNotSent
-		}
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=unconfirmed attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
+	if route.pin.RouteID != 0 && route.pin.bindingID() == "" {
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
 	// A rolling restart can leave a reader on the original binding for a
@@ -407,64 +318,39 @@ func (s *OpenAIGatewayService) admitResponsesHistory(ctx context.Context, c *gin
 		if released == nil {
 			return ctx, ErrResponsesOwnerUnresolved
 		}
-		route.released.Store(true)
+
 		current, route.observed, route.pin = *released, *released, *released
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=pinned_released attempt=%s", route.attempt)
+		logOpenAIWSModeInfo("responses_route outcome=pinned_released")
 	}
-	if route.pinnedBatch != "" {
-		// A late native commit authorizes this binding only. It carries
-		// no proof of any earlier encrypted prefix.
-		route.history.pinnedOnly = true
-		return route.admitted(ctx, frame), nil
-	}
-	verified := current.confirmed() && (post || openAIWSReconnectThreadMatches(c, frame, thread))
+	verified := current.confirmed()
 	version, batch, _ := strings.Cut(current.Revision, "/tools/")
-	if batch != "" && (post || current.stateless()) && (!verified || !req.stateless || !verifiedResponsesClient(c, frame, req.turn)) {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=batch_metadata_rejected post=%t receipt=%t", post, current.stateless())
+	if batch != "" && (!verified || !req.stateless || !verifiedResponsesClient(c, frame, req.turn)) {
+		logOpenAIWSModeInfo("responses_route outcome=batch_metadata_rejected receipt=%t", current.stateless())
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
 	if verified {
 		if err := route.verifyCommittedHistory(req, version, batch); err != nil {
 			return ctx, err
 		}
-		route.bridgeCandidate = !post && route.portable && batch == "" && s.openAIWSHTTPBridgeEnabled() &&
-			s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled && s.httpUpstream != nil && openAIWSBridgeResumeInput(frame)
-	} else if route.pin.bindingID() != "" {
-		outcome := "unverified_history"
-		if route.preserveInput {
-			outcome = "origin_input"
-		} else if route.freshTurn && route.released.Load() {
-			outcome = "fresh_turn_released"
-		} else if route.freshTurn {
-			outcome = "fresh_turn"
-		}
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s attempt=%s", outcome, route.attempt)
 	}
 	if current.Owner != "" {
+		// Older gateways may still be settling this exact receipt. Never
+		// preempt an active writer or accept a changed revision.
 		if !verified || !strings.HasPrefix(current.Owner, "native/"+current.bindingID()+"/") {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_conflict attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
 			if current.unreleasedLegacyOwner() && req.stateless {
 				return ctx, ErrResponsesOwnerUnresolved
 			}
 			return ctx, ErrOpenAIWSReconnectRejected
 		}
-		if _, idle := store.idleReaders.Load(openAIWSIdleReader{key, current}); !idle {
-			// A different slot may already be draining the old socket.
-			// Never cancel that owner, or accept a different revision.
-			// An inline tool proof may already be committed while its owner
-			// is still exiting. It can never grant cross-account eligibility.
-			if !route.portable && strings.Contains(batch, "/inline/") && gjson.GetBytes(frame, "store").Type == gjson.False &&
-				gjson.GetBytes(frame, "generate").Type != gjson.False && openAIWSPinnedToolFrame(frame, batch) {
-				route.pinnedBatch = batch
-			}
-			if (!route.portable && route.pinnedBatch == "") || route.waitForRelease(ctx) == nil {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=owner_unavailable attempt=%s %s", route.attempt, wsObservedRoute(current, frame))
-				return ctx, ErrOpenAIWSReconnectRejected
-			}
-			if route.pinnedBatch != "" {
-				logOpenAIWSModeInfo("ingress_ws_reconnect outcome=inline_owner_released attempt=%s", route.attempt)
-			}
+		if !route.portable && !(strings.Contains(batch, "/inline/") && req.stateless &&
+			gjson.GetBytes(frame, "generate").Type != gjson.False && openAIWSPinnedToolFrame(frame, batch)) {
+			return ctx, ErrOpenAIWSReconnectRejected
 		}
+		released, err := route.waitForOwnerExit(ctx, "", "", 400*time.Millisecond)
+		if err != nil || released == nil {
+			return ctx, ErrOpenAIWSReconnectRejected
+		}
+		route.observed = *released
 	}
 	return route.admitted(ctx, frame), nil
 }
@@ -473,7 +359,7 @@ func (s *OpenAIGatewayService) admitResponsesHistory(ctx context.Context, c *gin
 // HTTP receipt, a cleanup boundary, or an active owner's claim.
 func (r *openAIWSReconnectRoute) closedOriginTask(req responsesRequest, version, batch string) bool {
 	cur := r.observed
-	if r.post == nil || r.post.inputDigest.count == 0 || !req.stateless || req.lateHTTP || req.tail.results || cur.Owner != "" || cur.cleanupReceipt() != "" {
+	if r.post.inputDigest.count == 0 || !req.stateless || req.lateHTTP || req.tail.results || cur.Owner != "" || cur.cleanupReceipt() != "" {
 		return false
 	}
 	if cur.stateless() {
@@ -486,7 +372,7 @@ func (r *openAIWSReconnectRoute) closedOriginTask(req responsesRequest, version,
 	return closedHTTPTask(req.frame, req.turn, batch)
 }
 
-// Both transports use the same proof. Ignore an appended instruction only
+// Ignore an appended instruction only
 // for matching the delivered calls. Send and commit the entire client frame.
 func (r *openAIWSReconnectRoute) verifyCommittedHistory(req responsesRequest, version, batch string) error {
 	frame, turn, tail := req.frame, req.turn, req.tail
@@ -520,8 +406,7 @@ func (r *openAIWSReconnectRoute) verifyCommittedHistory(req responsesRequest, ve
 		return nil
 	}
 	if err := r.checkHistory(proof, version, expected, tail); err != nil {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=history_rejected post=%t receipt=%t tools=%t", r.post != nil, cur.stateless(), batch != "")
-		if batch != "" && cur.Owner == "" && (note || (!cur.stateless() && r.post != nil)) {
+		if batch != "" && cur.Owner == "" && (note || !cur.stateless()) {
 			return ErrResponsesInvalidHistory
 		}
 		return err
@@ -533,12 +418,10 @@ func (r *openAIWSReconnectRoute) verifyCommittedHistory(req responsesRequest, ve
 	if note {
 		r.resumeInput = proof
 	}
-	if r.post != nil {
-		if batch != "" && tail.results {
-			r.post.replayInput = proof
-		}
-		r.post.verifiedPinned = r.history.pinnedOnly && r.post.inputDigest.count > 0
+	if batch != "" && tail.results {
+		r.post.replayInput = proof
 	}
+	r.post.verifiedPinned = r.history.pinnedOnly && r.post.inputDigest.count > 0
 	return nil
 }
 
@@ -553,7 +436,7 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, c *gi
 		// A well-formed marker for this turn proves an attempt, not its
 		// transport or outcome. Do not infer permission to resend it.
 		if cur.Owner == "" && marker.nonce != "" {
-			logOpenAIWSModeInfo("responses_route outcome=previous_delivery_unknown attempt=%s same_turn=%t", r.attempt, same)
+			logOpenAIWSModeInfo("responses_route outcome=previous_delivery_unknown same_turn=%t", same)
 			return ctx, ErrResponsesTurnUncertain
 		}
 		logOpenAIWSModeInfo("responses_route outcome=unresolved_write active=%t http=%t same_turn=%t tool_tail=%t stateless=%t", cur.Owner != "", strings.HasPrefix(cur.Owner, "responses/"), same, endsInToolResult(frame), stateless)
@@ -562,17 +445,16 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, c *gi
 	// A legacy marker doesn't attest the transport. Only a different,
 	// fully closed task on the exact previous binding can preserve input.
 	if stateless && marker.nonce != "" && !marker.http && !cur.managedHistory() && cur.bindingID() != "" {
-		preview := openAIWSReconnectRoute{observed: cur}
-		if preview.admitFreshTurn(c, frame, thread) && preview.preserveInput {
+		if cur.acceptsLegacyHistory(c, frame, thread) {
 			r.httpAffinityOnly, r.history.pinnedOnly = true, true
 			r.post.verifiedPinned = r.post.inputDigest.count > 0
 			return r.admitted(ctx, frame), nil
 		}
 	}
 	check := openAIWSHistoryCheck{initial: true}
-	reason := check.rejection(frame, "", "")
+	reason := check.rejection(frame, "")
 	if invalidHistoryLabel(reason) && cur.bindingID() != "" {
-		logOpenAIWSModeInfo("responses_route outcome=invalid_history attempt=%s input_reason=%s%s", r.attempt, reason, check.itemDetail)
+		logOpenAIWSModeInfo("responses_route outcome=invalid_history input_reason=%s%s", reason, check.itemDetail)
 		return ctx, ErrResponsesInvalidHistory
 	}
 	valid := reason == ""
@@ -585,7 +467,7 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, c *gi
 		return r.admitted(ctx, frame), nil
 	}
 	if (marker.http && !independent) || (cur.bindingID() != "" && (!valid || check.stripHistory || check.publicDecorated || (cur.managedHistory() && !independent))) {
-		logOpenAIWSModeInfo("responses_route outcome=unconfirmed_history attempt=%s tool_tail=%t input_reason=%s%s", r.attempt, req.tail.results, reason, check.itemDetail)
+		logOpenAIWSModeInfo("responses_route outcome=unconfirmed_history tool_tail=%t input_reason=%s%s", req.tail.results, reason, check.itemDetail)
 		// A follow-up carrying unresolved results still depends on the
 		// previous write, even if the client gave it another turn ID.
 		if stateless && marker.nonce != "" && !valid && req.tail.results {
@@ -600,7 +482,7 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, c *gi
 	return r.admitted(ctx, frame), nil
 }
 
-// A single admission path serves both transports. A native receipt proves
+// A native receipt proves
 // the batch only. An HTTP receipt also certifies the prefix, verified below.
 func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch string, tail responsesToolTail) error {
 	stateless := r.observed.stateless()
@@ -611,21 +493,21 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 	}
 	r.history.pinnedOnly = r.history.pinnedOnly || r.observed.pinnedHistory()
 	tool := batch != "" && !strings.HasPrefix(batch, "stopped/")
-	bound := stateless && r.post != nil && tool
-	check := openAIWSHistoryCheck{initial: r.post != nil && batch == "" || stateless && batch != "", boundLabels: bound,
-		publicTools: !stateless && r.post != nil && tool && !note}
-	reason := check.rejection(frame, "", batch)
+	bound := stateless && tool
+	check := openAIWSHistoryCheck{initial: batch == "" || stateless, boundLabels: bound,
+		publicTools: !stateless && tool && !note}
+	reason := check.rejection(frame, batch)
 	r.portable = reason == ""
 	prefix := check.prefixItems
 	if r.portable && check.stripHistory {
 		r.history.onMove = int(gjson.GetBytes(frame, "input.#").Int())
 	}
 	if reason != "" {
-		if batch == "" || (!stateless && r.post == nil && !note) {
+		if batch == "" {
 			if stateless && r.observed.managedHistory() && !r.history.match(r.key.sessionHash, frame, version, -1) {
 				return ErrOpenAIWSReconnectRejected
 			}
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s attempt=%s%s", reason, r.attempt, check.itemDetail)
+			logOpenAIWSModeInfo("responses_route outcome=%s%s", reason, check.itemDetail)
 			return nil
 		}
 		if !tool {
@@ -649,7 +531,7 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 			if !check.pinnedTools(frame, batch) {
 				return ErrOpenAIWSReconnectRejected
 			}
-		} else if why := check.rejection(frame, "", batch); why != "" || (!check.keepOriginInput() && check.deliveredPrefix == 0) {
+		} else if why := check.rejection(frame, batch); why != "" || (!check.keepOriginInput() && check.deliveredPrefix == 0) {
 			return ErrOpenAIWSReconnectRejected
 		}
 		prefix = check.prefixItems
@@ -671,7 +553,7 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 				}
 			}
 		} else if !r.history.matchToolPrefix(r.key.sessionHash, frame, version, prefix) {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=prefix_rejected")
+			logOpenAIWSModeInfo("responses_route outcome=prefix_rejected")
 			return ErrOpenAIWSReconnectRejected
 		}
 	}
@@ -680,7 +562,7 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 	}
 	r.history.publicDigest = check.publicThrough > 0
 	if check.publicDecorated || (check.publicThrough > 0 && r.observed.managedHistory()) {
-		if r.post != nil && (r.post.inputDigest.count <= 0 || !gjson.GetBytes(frame, "client_metadata."+openAIWSTurnMetadataHeader).Exists()) {
+		if r.post.inputDigest.count <= 0 || !gjson.GetBytes(frame, "client_metadata."+openAIWSTurnMetadataHeader).Exists() {
 			return ErrOpenAIWSReconnectRejected
 		}
 		r.history.publicThrough = check.publicThrough
@@ -690,7 +572,7 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 	}
 	r.history.pinnedOnly = r.history.pinnedOnly || r.pinnedBatch != ""
 
-	if r.history.pinnedOnly || (r.post == nil && check.publicDecorated) {
+	if r.history.pinnedOnly {
 		// The newly recognized shape may move only over guarded HTTP.
 		// The original WS binding can still accept the unmodified frame.
 		r.portable = false
@@ -745,50 +627,7 @@ func (r *openAIWSReconnectRoute) canAwaitPinnedRelease(c *gin.Context, frame []b
 	// The writer must release exactly this revision. A stale slot, a
 	// changed target or a different owner can never qualify by timing out.
 	check := newWSOriginCheck(openAIWSReconnectTurnID(frame) != "")
-	if check.rejection(frame, "", "") != "" {
-		return false
-	}
-	r.preserveInput = check.keepOriginInput()
-	return true
-}
-
-// Only publish the reader after the terminal event, usage callback and route
-// commit. The next inbound frame and a reconnect compete for a single entry.
-// A reader that lost this race must never start another turn.
-type openAIWSIdleReader struct {
-	key   openAIWSSessionPreemptKey
-	route OpenAIWSSessionRoute
-}
-
-func (g *openAIWSRouteGuard) readNext(ctx context.Context, read func(context.Context) ([]byte, error)) ([]byte, error) {
-	if g == nil || !g.current.confirmed() || g.current.Owner == "" || g.migrating {
-		return read(ctx)
-	}
-	entry := openAIWSIdleReader{g.key, g.current}
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g.store.idleReaders.Store(entry, cancel)
-	msg, err := read(readCtx)
-	if _, ours := g.store.idleReaders.LoadAndDelete(entry); !ours {
-		return nil, errOpenAIWSSessionPreempted
-	}
-	return msg, err
-}
-
-func (r *openAIWSReconnectRoute) releaseIdleReader() error {
-	if r.observed.Owner == "" {
-		return nil
-	}
-	cancel, ok := r.store.idleReaders.LoadAndDelete(openAIWSIdleReader{r.key, r.observed})
-	if !ok {
-		return ErrOpenAIWSReconnectRejected
-	}
-	cancel.(context.CancelFunc)()
-	return nil
-}
-
-func (r *openAIWSReconnectRoute) needsCleanSocket() bool {
-	return r != nil && (r.freshTurn || r.preserveInput || r.pinnedBatch != "" || (r.portable && r.observed.stateless()))
+	return check.rejection(frame, "") == ""
 }
 
 // Split off user instructions only for proof and replay checks. Never
@@ -913,44 +752,6 @@ func (r *openAIWSReconnectRoute) awaitHTTPToolCommit(ctx context.Context, turn s
 	return completed
 }
 
-// A fast tool can return before its matching terminal is committed. Join
-// only that exact write and only for a full, attested next tool step. An
-// empty owner, a different completion or an old request is insufficient.
-func (r *openAIWSReconnectRoute) awaitToolCommit(ctx context.Context, c *gin.Context, frame []byte, thread string) *OpenAIWSSessionRoute {
-	turn := openAIWSReconnectTurnID(frame)
-	if turn == "" || !openAIWSReconnectThreadMatches(c, frame, thread) ||
-		gjson.GetBytes(frame, "store").Type != gjson.False || gjson.GetBytes(frame, "generate").Type == gjson.False {
-		return nil
-	}
-	nonce := r.observed.nativeWriteNonce(openAIWSRouteTurnDigest(turn))
-	if nonce == "" {
-		return nil
-	}
-	if !endsInToolResult(frame) {
-		return nil
-	}
-	prefix := "native/" + r.observed.bindingID() + "/" + nonce + "/tools/"
-	committed, _ := r.waitForOwnerExit(ctx, prefix, r.observed.bindingID(), 400*time.Millisecond)
-	if committed == nil {
-		return nil
-	}
-	batch := strings.TrimPrefix(committed.Revision, prefix)
-	if !openAIWSPinnedToolFrame(frame, batch) || ctx.Err() != nil {
-		return nil
-	}
-	return committed
-}
-
-// Cancellation only stops a local reader. Wait for the owner to actually
-// leave the shared store; neither a timeout nor a cache miss proves release.
-func (r *openAIWSReconnectRoute) waitForRelease(ctx context.Context) *OpenAIWSSessionRoute {
-	released, _ := r.waitForOwnerExit(ctx, "", "", 400*time.Millisecond)
-	if released != nil {
-		r.released.Store(true)
-	}
-	return released
-}
-
 func (r *openAIWSReconnectRoute) waitForOwnerExit(parent context.Context, toolPrefix, commitBinding string, limit time.Duration) (*OpenAIWSSessionRoute, error) {
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
@@ -993,18 +794,7 @@ func (r *openAIWSReconnectRoute) waitForOwnerExit(parent context.Context, toolPr
 }
 
 func (r *openAIWSReconnectRoute) canMove() bool {
-	return r.portable && !r.history.pinnedOnly && (r.observed.Owner == "" || r.released.Load())
-}
-
-func (r *openAIWSReconnectRoute) matches(key openAIWSSessionPreemptKey, cur OpenAIWSSessionRoute, target string) bool {
-	if r.key != key {
-		return false
-	}
-	expected := r.observed
-	if cur.Owner == "" || r.released.Load() {
-		expected.Owner = "" // idle reader exited during admission
-	}
-	return cur == expected && r.allowsTarget(target)
+	return r.portable && !r.history.pinnedOnly && r.observed.Owner == ""
 }
 
 func (r *openAIWSReconnectRoute) allowsTarget(target string) bool {
@@ -1015,29 +805,13 @@ func (r *openAIWSReconnectRoute) allowsTarget(target string) bool {
 	return ok && r.canMove() && id != r.pin.AccountID
 }
 
-// HTTP claims before selection, including a verified same-binding continuation.
-// Native sockets that must stay pinned release during slot acquisition.
-func (r *openAIWSReconnectRoute) releaseIdleOwner(ctx context.Context) error {
-	if (r.post != nil || r.portable) && r.observed.Owner != "" && !r.released.Load() {
-		if ctx.Err() != nil || r.releaseIdleReader() != nil || r.waitForRelease(ctx) == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=handoff_conflict attempt=%s", r.attempt)
-			return ErrOpenAIWSReconnectRejected
-		}
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=idle_released attempt=%s", r.attempt)
-	}
-	return nil
-}
-
 // Run through the normal sticky account checks on both scheduler variants.
 // All egress acquisitions, including queue polls, must require the same route.
 func (s *OpenAIGatewayService) selectBoundResponsesAccount(ctx context.Context, route *openAIWSReconnectRoute, req OpenAIAccountScheduleRequest) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	decision := OpenAIAccountScheduleDecision{Layer: openAIAccountScheduleLayerSessionSticky}
 	if s.checkChannelPricingRestriction(ctx, req.GroupID, req.RequestedModel) {
-		logOpenAIWSModeInfo("ingress_ws_reconnect outcome=channel_restricted attempt=%s", route.attempt)
+		logOpenAIWSModeInfo("responses_route outcome=channel_restricted")
 		return nil, decision, ErrOpenAIWSReconnectRejected
-	}
-	if err := route.releaseIdleOwner(ctx); err != nil {
-		return nil, decision, err
 	}
 	req.StickyAccountID = route.pin.AccountID
 	req.SessionHash = route.key.sessionHash
@@ -1048,11 +822,11 @@ func (s *OpenAIGatewayService) selectBoundResponsesAccount(ctx context.Context, 
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrAccountEgressCapacityFull):
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=capacity_full attempt=%s", route.attempt)
+			logOpenAIWSModeInfo("responses_route outcome=capacity_full")
 		case errors.Is(err, ErrAccountEgressNoRoute):
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=egress_unavailable attempt=%s", route.attempt)
+			logOpenAIWSModeInfo("responses_route outcome=egress_unavailable")
 		default:
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=selection_error attempt=%s", route.attempt)
+			logOpenAIWSModeInfo("responses_route outcome=selection_error")
 		}
 		return nil, decision, s.boundResponsesFailure(ctx, route, err)
 	}
@@ -1063,9 +837,9 @@ func (s *OpenAIGatewayService) selectBoundResponsesAccount(ctx context.Context, 
 			selected.ReleaseFunc()
 		}
 		if selected == nil || selected.Account == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=original_unavailable attempt=%s", route.attempt)
+			logOpenAIWSModeInfo("responses_route outcome=original_unavailable")
 		} else {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=binding_unavailable attempt=%s", route.attempt)
+			logOpenAIWSModeInfo("responses_route outcome=binding_unavailable")
 			if !same {
 				return nil, decision, ErrAccountEgressNoRoute
 			}
@@ -1086,76 +860,13 @@ func (r *openAIWSReconnectRoute) canFallback(ctx context.Context, err error) boo
 		(cooling || errors.Is(err, ErrAccountEgressNoRoute) || errors.Is(err, ErrAccountEgressCapacityFull))
 }
 
-// The bridge can resume a full new question, never an empty prewarm or a
-// tool continuation. Native WS owns command replay protection across moves.
-func openAIWSBridgeResumeInput(raw []byte) bool {
-	if gjson.GetBytes(raw, "generate").Type == gjson.False || openAIWSReconnectTurnID(raw) == "" ||
-		!ResponsesWSBridgeReplayInputFits(raw, ResponsesWSBridgeHistoryLimit) {
-		return false
-	}
-	ok := true
-	parseRawJSONView(raw).Get("input").ForEach(func(_, item gjson.Result) bool {
-		switch item.Get("type").Str {
-		case "", "message", "additional_tools":
-		default:
-			ok = false
-		}
-		return ok
-	})
-	return ok
-}
-
-// Exhaust native candidates before considering explicitly configured
-// HTTP bridges. Never turn a disabled, passthrough or API-key route into one.
 func (s *OpenAIGatewayService) openAIWSReconnectTransportAllowed(ctx context.Context, account *Account) bool {
 	if !isBoundResponsesCandidate(ctx, account) {
 		return false
 	}
-	r := openAIWSReconnectFromContext(ctx)
+	r := openAIHTTPRoute(ctx)
 	if r == nil || r.pin.AccountID == 0 || account.ID == r.pin.AccountID {
 		return true
 	}
-	if !r.canMove() {
-		return false
-	}
-	if r.post != nil {
-		return true
-	}
-	if !accountSupportsEgressPoolRuntime(account) || account.EgressMode != EgressModePool {
-		return false
-	}
-	mode := account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
-	if ctx.Value(openAIWSBridgeSelectionKey{}) == true {
-		return r.bridgeCandidate && mode == OpenAIWSIngressModeHTTPBridge
-	}
-	return !s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled || mode == OpenAIWSIngressModeCtxPool
-}
-
-// A session-only prewarm owns no business history. If the actual thread
-// arrives later, never replace a live owner or carry an old response handle.
-func (s *OpenAIGatewayService) claimOpenAIWSWarmThread(ctx context.Context, c *gin.Context, warm *openAIWSRouteGuard, scope, thread string, first, next []byte, warmID string) (*openAIWSRouteGuard, error) {
-	if warmID == "" || gjson.GetBytes(first, "generate").Type != gjson.False ||
-		!openAIWSIndependentFrame(first, "", "") || !openAIWSReconnectThreadMatches(c, next, thread) ||
-		gjson.GetBytes(next, "generate").Type == gjson.False {
-		return nil, ErrOpenAIWSReconnectRejected
-	}
-	if prev := gjson.GetBytes(next, "previous_response_id").String(); prev != "" && prev != warmID {
-		return nil, ErrOpenAIWSReconnectRejected
-	}
-	key := warm.key
-	key.sessionHash = scope
-	guard, err := s.readNativeWSRoute(ctx, warm.store, key, warm.target)
-	if err != nil || guard.current.Owner != "" || guard.migrating || strings.HasPrefix(guard.current.Revision, "unconfirmed/") {
-		return nil, ErrOpenAIWSReconnectRejected
-	}
-	if guard.current.bindingID() != "" {
-		_, batch, _ := strings.Cut(guard.current.Revision, "/tools/")
-		if !openAIWSIndependentFrame(next, warmID, batch) {
-			return nil, ErrOpenAIWSReconnectRejected
-		}
-	}
-	if err := guard.claim(ctx, "native"); err != nil {
-		return nil, err
-	}
-	return guard, nil
+	return r.canMove()
 }
