@@ -2925,6 +2925,9 @@ func normalizeCompletedImageGenerationStatus(data []byte) ([]byte, bool) {
 // because it never sees the whole body at once; this collector gives it one.
 type responsesStreamOutputItems struct {
 	items map[int]json.RawMessage
+	// Optional passthrough bounds must hold across events, including replacements.
+	maxBytes, retained int64
+	maxItems           int
 }
 
 func newResponsesStreamOutputItems() *responsesStreamOutputItems {
@@ -2935,7 +2938,7 @@ func newResponsesStreamOutputItems() *responsesStreamOutputItems {
 // raw JSON is kept byte for byte so vendor extensions and future fields survive
 // the rebuild.
 func (r *responsesStreamOutputItems) Observe(data []byte) {
-	if r == nil || len(data) == 0 || !gjson.ValidBytes(data) {
+	if r == nil || r.items == nil || len(data) == 0 || !gjson.ValidBytes(data) {
 		return
 	}
 	if strings.TrimSpace(gjson.GetBytes(data, "type").String()) != "response.output_item.done" {
@@ -2946,6 +2949,16 @@ func (r *responsesStreamOutputItems) Observe(data []byte) {
 		return
 	}
 	index := int(gjson.GetBytes(data, "output_index").Int())
+	if r.maxBytes > 0 {
+		old, exists := r.items[index]
+		size := r.retained - int64(len(old)) + int64(len(item.Raw))
+		if size > r.maxBytes || (!exists && len(r.items) >= r.maxItems) {
+			// A partial set would fabricate an incomplete terminal response.
+			r.items = nil
+			return
+		}
+		r.retained = size
+	}
 	r.items[index] = json.RawMessage(append([]byte(nil), item.Raw...))
 }
 

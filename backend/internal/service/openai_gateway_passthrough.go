@@ -2722,7 +2722,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
-	streamDoneItems := newResponsesStreamOutputItems()
 	var firstTokenMs *int
 	responseID := ""
 	ttftMode := s.openAITTFTMode(ctx)
@@ -2911,6 +2910,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	limits := newSSEEventLimits(s.cfg, maxLineSize)
+	streamDoneItems := newResponsesStreamOutputItems()
+	streamDoneItems.maxBytes = min(limits.maxBytes, int64(maxLineSize))
+	streamDoneItems.maxItems = limits.maxLines
+	var eventPrefixBytes int64
 	defer putSSEScannerBuf64K(scanBuf)
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
@@ -3130,8 +3134,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			if !suppressCurrentEvent {
 				streamDoneItems.Observe(dataBytes)
-				if output := gjson.GetBytes(dataBytes, "response.output"); output.IsArray() && len(output.Array()) == 0 && gjson.ValidBytes(dataBytes) {
-					if filledData, filled := normalizeResponsesStreamingTerminalOutput(dataBytes, nil, streamDoneItems, nil); filled {
+				if output := gjson.GetBytes(dataBytes, "response.output"); streamDoneItems.HasItems() && output.IsArray() && len(output.Array()) == 0 && gjson.ValidBytes(dataBytes) {
+					if filledData, filled := normalizeResponsesStreamingTerminalOutput(dataBytes, nil, streamDoneItems, nil); filled &&
+						int64(len(filledData)+len("data: ")+1) <= min(int64(maxLineSize), limits.maxBytes-eventPrefixBytes) {
 						// Reconstructed output is useful to clients but cannot prove tool delivery.
 						delivery.invalidBatch = true
 						dataBytes = filledData
@@ -3174,7 +3179,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 		}
-		if line == "" {
+		// Include event, id and comment lines already emitted for this event.
+		if line != "" {
+			eventPrefixBytes += int64(len(line) + 1)
+		} else {
+			eventPrefixBytes = 0
 			pendingSSEEventType = ""
 			if suppressCurrentEvent {
 				suppressCurrentEvent = false

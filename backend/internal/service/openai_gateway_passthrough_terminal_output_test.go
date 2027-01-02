@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,7 @@ func passthroughTerminal(eventType, output string) string {
 	return `{"type":"` + eventType + `","response":{"id":"resp_1","status":"completed",` + output + `"usage":{"input_tokens":10,"output_tokens":1}}}`
 }
 
-func runPassthroughTerminalOutput(t *testing.T, upstream, originalModel, mappedModel string, setup func(*gin.Context)) (string, *openaiStreamingResultPassthrough, error) {
+func runPassthroughTerminalOutput(t *testing.T, cfg *config.Config, upstream, originalModel, mappedModel string, setup func(*gin.Context)) (string, *openaiStreamingResultPassthrough, error) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -42,7 +43,7 @@ func runPassthroughTerminalOutput(t *testing.T, upstream, originalModel, mappedM
 		Body:       io.NopCloser(strings.NewReader(upstream)),
 	}
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
-	result, err := (&OpenAIGatewayService{}).handleStreamingResponsePassthrough(context.Background(), resp, c, account, time.Now(), originalModel, mappedModel)
+	result, err := (&OpenAIGatewayService{cfg: cfg}).handleStreamingResponsePassthrough(context.Background(), resp, c, account, time.Now(), originalModel, mappedModel)
 	return recorder.Body.String(), result, err
 }
 
@@ -91,7 +92,7 @@ func TestOpenAIStreamingPassthroughFillsTerminalOutput(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			body, result, err := runPassthroughTerminalOutput(t, tt.upstream, "gpt-5.4", "gpt-5.4", nil)
+			body, result, err := runPassthroughTerminalOutput(t, nil, tt.upstream, "gpt-5.4", "gpt-5.4", nil)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, body)
 			require.Equal(t, "resp_1", result.responseID)
@@ -128,7 +129,7 @@ func TestOpenAIStreamingPassthroughLeavesTerminalAlone(t *testing.T) {
 		{"no completed item", passthroughStream(delta, passthroughTerminal("response.completed", `"output":[],`))},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			body, _, err := runPassthroughTerminalOutput(t, tt.upstream, "gpt-5.4", "gpt-5.4", nil)
+			body, _, err := runPassthroughTerminalOutput(t, nil, tt.upstream, "gpt-5.4", "gpt-5.4", nil)
 			require.NoError(t, err)
 			require.Equal(t, tt.upstream, body)
 		})
@@ -136,7 +137,7 @@ func TestOpenAIStreamingPassthroughLeavesTerminalAlone(t *testing.T) {
 
 	t.Run("response.failed", func(t *testing.T) {
 		upstream := passthroughStream(message, `{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"boom"},"output":[]}}`)
-		body, _, err := runPassthroughTerminalOutput(t, upstream, "gpt-5.4", "gpt-5.4", nil)
+		body, _, err := runPassthroughTerminalOutput(t, nil, upstream, "gpt-5.4", "gpt-5.4", nil)
 		require.Error(t, err)
 		require.Equal(t, passthroughStream(message, `{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"boom"}}}`), body)
 	})
@@ -183,7 +184,7 @@ func TestOpenAIStreamingPassthroughFillsTerminalOutputAfterRestoring(t *testing.
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			body, result, err := runPassthroughTerminalOutput(t, passthroughStream(passthroughItemDone("0", tt.item), empty), "client-model", "upstream-model", tt.in)
+			body, result, err := runPassthroughTerminalOutput(t, nil, passthroughStream(passthroughItemDone("0", tt.item), empty), "client-model", "upstream-model", tt.in)
 			require.NoError(t, err)
 			events := collectSSEDataPayloads(t, body)
 			require.Len(t, events, 2)
@@ -191,6 +192,34 @@ func TestOpenAIStreamingPassthroughFillsTerminalOutputAfterRestoring(t *testing.
 			require.JSONEq(t, passthroughTerminal("response.completed", `"model":"client-model","output":[`+tt.want+`],`), events[1])
 			require.Equal(t, 10, result.usage.InputTokens)
 			require.Equal(t, strings.Count(tt.want, "image_generation_call"), result.imageCount)
+		})
+	}
+}
+
+func TestPassthroughTerminalOutputRespectsEventBudget(t *testing.T) {
+	first := passthroughItemDone("0", passthroughMessageItem)
+	second := passthroughItemDone("1", passthroughMessageItem)
+	third := passthroughItemDone("2", passthroughMessageItem)
+	empty := passthroughTerminal("response.completed", `"output":[],`)
+	for _, tc := range []struct {
+		name     string
+		maxBytes int64
+		maxItems int
+		upstream string
+	}{
+		{"event prefix", int64(len(empty) + len(passthroughMessageItem) + len("data: ") + 1), 10,
+			passthroughStream(first) + "event: response.completed\nid: terminal\n: note\n" + passthroughStream(empty)},
+		{"aggregate", 400, 10, passthroughStream(first, second, third, first, empty)},
+		{"envelope", 280, 10, passthroughStream(first, empty)},
+		{"item count", 1024, 2, passthroughStream(first, second, third, empty)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Gateway.SSEEventMaxBytes = tc.maxBytes
+			cfg.Gateway.SSEEventMaxLines = tc.maxItems
+			body, _, err := runPassthroughTerminalOutput(t, cfg, tc.upstream, "gpt-5.4", "gpt-5.4", nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.upstream, body)
 		})
 	}
 }
