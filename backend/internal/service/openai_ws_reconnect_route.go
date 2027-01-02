@@ -65,6 +65,7 @@ type openAIWSReconnectRoute struct {
 	checkedFrame     [sha256.Size]byte
 	preserveInput    bool
 	freshBlock       string
+	freshDetail      string
 	resumeInput      []byte // verified through the last tool result, excluding follow-up instructions
 }
 
@@ -186,7 +187,7 @@ func (r *openAIWSReconnectRoute) admitFreshTurn(c *gin.Context, frame []byte, th
 	check := newWSOriginCheck(pinned)
 	check.afterStop = stopped
 	if reason := check.rejection(frame, "", ""); reason != "" {
-		r.freshBlock = reason
+		r.freshBlock, r.freshDetail = reason, check.itemDetail
 		return false
 	}
 	r.preserveInput = check.keepOriginInput()
@@ -386,7 +387,7 @@ func (s *OpenAIGatewayService) admitResponsesHistory(ctx context.Context, c *gin
 	if (route.pin.RouteID != 0 && route.pin.bindingID() == "") ||
 		(strings.HasPrefix(current.Revision, "unconfirmed/") && !route.admitFreshTurn(c, frame, thread)) {
 		if _, distinct := current.distinctTurnBinding(c, frame, thread); distinct && ctx.Err() == nil {
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s %s input_reason=%s", route.attempt, wsObservedRoute(current, frame), route.freshBlock)
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=fresh_turn_not_sent attempt=%s %s input_reason=%s%s", route.attempt, wsObservedRoute(current, frame), route.freshBlock, route.freshDetail)
 			if invalidHistoryLabel(route.freshBlock) && !endsInToolResult(frame) {
 				return ctx, ErrResponsesInvalidHistory
 			}
@@ -552,7 +553,7 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, c *gi
 		// A well-formed marker for this turn proves an attempt, not its
 		// transport or outcome. Do not infer permission to resend it.
 		if cur.Owner == "" && marker.nonce != "" {
-			logOpenAIWSModeInfo("responses_route outcome=previous_delivery_unknown")
+			logOpenAIWSModeInfo("responses_route outcome=previous_delivery_unknown attempt=%s same_turn=%t", r.attempt, same)
 			return ctx, ErrResponsesTurnUncertain
 		}
 		logOpenAIWSModeInfo("responses_route outcome=unresolved_write active=%t http=%t same_turn=%t tool_tail=%t stateless=%t", cur.Owner != "", strings.HasPrefix(cur.Owner, "responses/"), same, endsInToolResult(frame), stateless)
@@ -571,6 +572,7 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, c *gi
 	check := openAIWSHistoryCheck{initial: true}
 	reason := check.rejection(frame, "", "")
 	if invalidHistoryLabel(reason) && cur.bindingID() != "" {
+		logOpenAIWSModeInfo("responses_route outcome=invalid_history attempt=%s input_reason=%s%s", r.attempt, reason, check.itemDetail)
 		return ctx, ErrResponsesInvalidHistory
 	}
 	valid := reason == ""
@@ -583,12 +585,12 @@ func (r *openAIWSReconnectRoute) admitUnconfirmedHTTP(ctx context.Context, c *gi
 		return r.admitted(ctx, frame), nil
 	}
 	if (marker.http && !independent) || (cur.bindingID() != "" && (!valid || check.stripHistory || check.publicDecorated || (cur.managedHistory() && !independent))) {
+		logOpenAIWSModeInfo("responses_route outcome=unconfirmed_history attempt=%s tool_tail=%t input_reason=%s%s", r.attempt, req.tail.results, reason, check.itemDetail)
 		// A follow-up carrying unresolved results still depends on the
 		// previous write, even if the client gave it another turn ID.
 		if stateless && marker.nonce != "" && !valid && req.tail.results {
 			return ctx, ErrResponsesTurnUncertain
 		}
-		logOpenAIWSModeInfo("responses_route outcome=unconfirmed_history")
 		return ctx, ErrOpenAIWSReconnectRejected
 	}
 	r.pin = OpenAIWSSessionRoute{}
@@ -623,7 +625,7 @@ func (r *openAIWSReconnectRoute) checkHistory(frame []byte, version, batch strin
 			if stateless && r.observed.managedHistory() && !r.history.match(r.key.sessionHash, frame, version, -1) {
 				return ErrOpenAIWSReconnectRejected
 			}
-			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s attempt=%s", reason, r.attempt)
+			logOpenAIWSModeInfo("ingress_ws_reconnect outcome=%s attempt=%s%s", reason, r.attempt, check.itemDetail)
 			return nil
 		}
 		if !tool {

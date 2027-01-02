@@ -2610,22 +2610,36 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				unpinSessionConn(sessionConnID)
 			}
 		}
-		if account.IsOpenAIOAuthLike() && sessionLease.initializedWithoutWebSearch() && openAIWSWebSearchDeclared(currentPayload) {
+		// The pool skips leased sockets. Rotate between turns, before marking
+		// this write as attempted, and only on the managed OAuth route.
+		age := sessionLease.conn.age(time.Now())
+		expiring := routeGuard != nil && age >= pool.maxConnAge()-time.Minute
+		if account.IsOpenAIOAuthLike() && (expiring || sessionLease.initializedWithoutWebSearch() && openAIWSWebSearchDeclared(currentPayload)) {
 			if warmupID != "" {
 				return routeUnavailable(true)
 			}
 			fullPayload, safe, err := buildOpenAIWSCurrentTurnRetryPayload(currentPayload, currentTurnReplayInput, currentTurnReplayInputExists, "")
 			if err != nil {
-				return fmt.Errorf("rebuild websocket input for web search activation: %w", err)
+				return fmt.Errorf("rebuild input for fresh websocket: %w", err)
+			}
+			if expiring {
+				logOpenAIWSModeInfo("ingress_ws_rotation attempt=%s age_s=%d complete=%t replay_safe=%t",
+					kkaiattribution.WSAttemptTag(attemptField, turn), age/time.Second, currentTurnReplayInputComplete, safe)
 			}
 			if !safe || !currentTurnReplayInputComplete {
+				if expiring {
+					resetSessionLease(true)
+					return routeUnavailable(currentTurnReplayInputComplete && !routeGuard.migrating)
+				}
 				return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "web search activation requires complete input history; please reconnect with full input", nil)
 			}
-			logOpenAIWSModeInfo("ingress_ws_web_search_activation account_id=%d turn=%d action=reconnect", account.ID, turn)
+			if !expiring {
+				logOpenAIWSModeInfo("ingress_ws_web_search_activation account_id=%d turn=%d action=reconnect", account.ID, turn)
+			}
 			resetSessionLease(true)
 			acquiredLease, acquireErr := acquireTurnLease(turn, "", false, true)
 			if acquireErr != nil {
-				return fmt.Errorf("acquire upstream websocket for web search activation: %w", acquireErr)
+				return fmt.Errorf("acquire fresh upstream websocket: %w", acquireErr)
 			}
 			sessionLease = acquiredLease
 			sessionConnID = strings.TrimSpace(sessionLease.ConnID())
