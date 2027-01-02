@@ -1372,3 +1372,49 @@ func joinJSONLLines(lines []string) string {
 	}
 	return out
 }
+
+func TestBatchImagePricingFailsClosedOnChannelLookupFailure(t *testing.T) {
+	for _, stage := range []string{"channels", "platforms"} {
+		t.Run(stage, func(t *testing.T) {
+			price := 0.05
+			group := &Group{ID: 11, Platform: PlatformGemini, ImagePrice1K: &price, AllowImageGeneration: true, AllowBatchImageGeneration: true, RateMultiplier: 1, BatchImageDiscountMultiplier: 0.5, BatchImageHoldMultiplier: 0.6}
+			groups := map[int64]*Group{group.ID: group}
+			resolver := newRealBatchImagePricingResolverForTest(t, nil, groups, nil, nil)
+			cs := resolver.Resolver.channelService
+			loads := 0
+			failed := true
+			cs.repo = &mockChannelRepository{
+				listAllFn: func(context.Context) ([]Channel, error) {
+					loads++
+					if !failed {
+						return nil, nil
+					}
+					if stage == "channels" {
+						return nil, fmt.Errorf("channels unavailable")
+					}
+					return []Channel{{ID: 1, Status: StatusActive, GroupIDs: []int64{group.ID}, RestrictModels: true}}, nil
+				},
+				getGroupPlatformsFn: func(context.Context, []int64) (map[int64]string, error) {
+					return nil, fmt.Errorf("platforms unavailable")
+				},
+			}
+			svc, _, _, _, _ := newTestBatchImagePublicService(true)
+			svc.GroupRepo = &publicBatchImageGroupRepo{groups: groups}
+			svc.Pricing = resolver
+			owner := BatchImageOwner{UserID: 11, APIKeyID: 22, GroupID: &group.ID}
+			req := validBatchImageSubmitRequest()
+			req.Model = "gemini-2.5-flash-image"
+			for range 2 {
+				got, err := svc.Submit(t.Context(), owner, req, "")
+				require.ErrorIs(t, err, ErrBatchImageSettlementPricingMissing)
+				require.Nil(t, got)
+			}
+			require.Equal(t, 1, loads)
+			failed = false
+			cs.InvalidateCache()
+			got, err := svc.Submit(t.Context(), owner, req, "")
+			require.NoError(t, err)
+			require.InDelta(t, 0.05, got.EstimatedCost, 1e-12)
+		})
+	}
+}

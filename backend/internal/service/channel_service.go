@@ -512,6 +512,14 @@ func (s *ChannelService) GetChannelForGroup(ctx context.Context, groupID int64) 
 // GetChannelForGroupStrict 与 GetChannelForGroup 类似，但在数据库加载失败后的短时
 // error-backoff 空缓存窗口期内仍返回错误，供安全/特性开关实现 fail-closed 策略。
 func (s *ChannelService) GetChannelForGroupStrict(ctx context.Context, groupID int64) (*Channel, error) {
+	lk, err := s.lookupGroupChannelStrict(ctx, groupID)
+	if err != nil || lk == nil {
+		return nil, err
+	}
+	return lk.channel.Clone(), nil
+}
+
+func (s *ChannelService) lookupGroupChannelStrict(ctx context.Context, groupID int64) (*channelLookup, error) {
 	cache, err := s.loadCache(ctx)
 	if err != nil {
 		return nil, err
@@ -519,11 +527,7 @@ func (s *ChannelService) GetChannelForGroupStrict(ctx context.Context, groupID i
 	if cache.isErrorFallback {
 		return nil, fmt.Errorf("channel cache is in error backoff state")
 	}
-	ch, ok := cache.channelByGroupID[groupID]
-	if !ok || !ch.IsActive() {
-		return nil, nil
-	}
-	return ch.Clone(), nil
+	return cache.lookupGroup(ctx, groupID), nil
 }
 
 // ResponseModelExposedChannels 返回给定渠道 ID 中开启了"向用户显示实际响应模型"的集合。
@@ -571,15 +575,19 @@ func (s *ChannelService) lookupGroupChannel(ctx context.Context, groupID int64) 
 	if err != nil {
 		return nil, err
 	}
+	return cache.lookupGroup(ctx, groupID), nil
+}
+
+func (cache *channelCache) lookupGroup(ctx context.Context, groupID int64) *channelLookup {
 	ch, ok := cache.channelByGroupID[groupID]
 	if !ok || !ch.IsActive() {
-		return nil, nil
+		return nil
 	}
 	return &channelLookup{
 		cache:    cache,
 		channel:  ch,
 		platform: channelLookupPlatform(ctx, cache.groupPlatform[groupID]),
-	}, nil
+	}
 }
 
 // GetChannelModelPricing 获取指定分组+模型的渠道定价（热路径 O(1)）。
