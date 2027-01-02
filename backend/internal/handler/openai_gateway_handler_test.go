@@ -2392,6 +2392,7 @@ func TestOpenAIWSNativeCompactionPreservedAcrossFailover(t *testing.T) {
 type openAIResponsesWSUsageLogCase struct {
 	restrictTo             []string
 	disableAfterFirst      bool
+	disableOnCapacityError bool
 	simpleModeRejectAtRead int64
 	compositeResolver      *service.CompositeRouteResolver
 	accountPlatform        string
@@ -3440,9 +3441,10 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	if strings.TrimSpace(tc.secondPayload) != "" {
 		turnCount++
 	}
-	upstreamPayloadCh := make(chan []byte, turnCount)
+	upstreamPayloadCh := make(chan []byte, turnCount+1)
 	upstreamErrCh := make(chan error, 1)
 	var channelSvc *service.ChannelService
+	accountRepo := &openAIWSUsageHandlerAccountRepoStub{}
 	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if tc.accountPlatform == service.PlatformGrok {
 			payload, err := io.ReadAll(r.Body)
@@ -3491,6 +3493,10 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 				turn,
 				gjson.GetBytes(payload, "model").String(),
 			)
+			if tc.disableOnCapacityError {
+				accountRepo.disabled.Store(true)
+				response = `{"type":"response.failed","response":{"id":"resp_retry","status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}}`
+			}
 			writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
 			writeErr := conn.Write(writeCtx, coderws.MessageText, []byte(response))
 			cancelWrite()
@@ -3543,7 +3549,11 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
-	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: account}
+	if tc.disableOnCapacityError {
+		account.Credentials["pool_mode"] = true
+		account.Credentials["pool_mode_retry_count"] = float64(1)
+	}
+	accountRepo.account = account
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, turnCount)}
 
 	if len(tc.channelMapping) > 0 || len(tc.restrictTo) > 0 {
@@ -3672,7 +3682,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	if tc.closeStatus == 0 {
 		tc.closeStatus = coderws.StatusPolicyViolation
 	}
-	if tc.firstFrameCloseExpected {
+	if tc.firstFrameCloseExpected || tc.disableOnCapacityError {
 		readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
 		_, _, readErr := clientConn.Read(readCtx)
 		cancelRead()
@@ -3689,7 +3699,11 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 			reason = "not available for this group"
 		}
 		require.Contains(t, closeErr.Reason, reason)
-		require.Empty(t, upstreamPayloadCh, "rejected first frame must not reach upstream")
+		if tc.disableOnCapacityError {
+			require.Len(t, upstreamPayloadCh, 1, "a disabled account must not receive the retry")
+		} else {
+			require.Empty(t, upstreamPayloadCh, "rejected first frame must not reach upstream")
+		}
 		_ = clientConn.CloseNow()
 		return openAIResponsesWSUsageLogResult{}
 	}
