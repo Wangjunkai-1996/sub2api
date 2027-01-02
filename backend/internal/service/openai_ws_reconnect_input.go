@@ -176,6 +176,14 @@ type openAIWSHistoryCheck struct {
 	pinned          bool
 	inline          bool
 	invalid         string
+	itemDetail      string // Log only. Never used to authorize a retry.
+}
+
+// Keep the admission code stable. Only a zero-based position and fixed
+// diagnostic labels may leave the validator, never a client-supplied value.
+func (check *openAIWSHistoryCheck) rejectItem(index, item gjson.Result, issue string) bool {
+	check.itemDetail = fmt.Sprintf(" item_index=%d item_issue=%s item_kind=%s", index.Int(), issue, observedOutputKind(item))
+	return false
 }
 
 var openAIWSReasoningID = regexp.MustCompile("^rs_[a-zA-Z0-9_-]{1,125}$")
@@ -362,7 +370,7 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 			if label == invalidLabel || hasDuplicateJSONObjectKeys(item) {
 				check.invalid = "invalid_item_id"
 				valid = false
-				return false
+				return check.rejectItem(index, item, "invalid_item_id")
 			}
 			if (check.originalTask && check.pinned || check.publicTools) && id.Str != "" {
 				if labels == nil {
@@ -370,7 +378,7 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 				}
 				if labels[id.Str] {
 					check.invalid, valid = "duplicate_item_id", false
-					return false
+					return check.rejectItem(index, item, "duplicate_item_id")
 				}
 				labels[id.Str] = true
 			}
@@ -474,10 +482,10 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 		afterResult := toolTail
 		current, toolTail, followup = false, false, false
 		if !item.IsObject() {
-			return false
+			return check.rejectItem(index, item, "not_object")
 		}
 		if status := item.Get("status"); status.Exists() && status.String() != "completed" {
-			return false
+			return check.rejectItem(index, item, "status_not_completed")
 		}
 		kind := item.Get("type").String()
 		switch kind {
@@ -487,18 +495,18 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 				// turn. It cannot certify the current tool continuation.
 				summaryPending = true
 				reply, awaitingReply = false, true
-				return user && pending == 0
-			}
-			if check.inline {
+			} else if check.inline {
 				// Unlike an acknowledged stop, an unresolved turn still needs
 				// a final assistant reply before a distinct user task.
 				reply, awaitingReply = false, true
 			}
-			return (check.afterStop || check.inline) && user && pending == 0
+			if !user || pending != 0 {
+				return check.rejectItem(index, item, "reasoning_order")
+			}
 		case "web_search_call":
 			if (!check.originalTask && !(check.publicTools && publicSearch(item))) || !user || pending != 0 || item.Get("status").Str != "completed" ||
 				!item.Get("action").IsObject() || !openAIWSOnlyFields(item, "type", "status", "action") {
-				return false
+				return check.rejectItem(index, item, "web_search")
 			}
 			check.usedBoundLabel = !check.publicTools
 			summaryPending = true
@@ -506,44 +514,49 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 		case "additional_tools":
 			// A declaration is neither history nor a tool result. Accept the
 			// Codex prefix only. Never splice declarations into a pending turn.
-			return index.Int() == 0 && openAIWSInlineDeclaration(item, root.Get("tools"))
+			if index.Int() != 0 || !openAIWSInlineDeclaration(item, root.Get("tools")) {
+				return check.rejectItem(index, item, "tool_declaration")
+			}
 		case "", "message":
 			if item.Get("call_id").Exists() || !openAIWSIndependentContent(item.Get("content")) {
-				return false
+				return check.rejectItem(index, item, "message_content")
 			}
 			role := item.Get("role").String()
 			switch role {
 			case "user":
 				if pending != 0 || (awaitingReply && !afterResult) {
-					return false
+					return check.rejectItem(index, item, "user_order")
 				}
 				current, followup = (reply || check.afterStop || (check.initial && !user)) && !awaitingReply, afterResult
 				if summaryPending {
 					if !current {
-						return false
+						return check.rejectItem(index, item, "open_summary")
 					}
 					summaryPending = false
 				}
 				user = true
 			case "assistant":
 				if !user || pending != 0 {
-					return false
+					return check.rejectItem(index, item, "assistant_order")
 				}
 				phase := item.Get("phase")
 				reply = !phase.Exists() || phase.Str == "final_answer"
 				awaitingReply = !reply
 			case "developer", "system":
 			default:
-				return false
+				return check.rejectItem(index, item, "message_role")
 			}
 		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
 			id := item.Get("call_id")
 			if !user || item.Get("role").Exists() || id.Type != gjson.String || id.Str == "" || strings.TrimSpace(id.Str) != id.Str {
-				return false
+				return check.rejectItem(index, item, "tool_identity")
 			}
 			if call, output := strings.CutSuffix(kind, "_output"); output {
-				if calls[id.Str] != call || !openAIWSIndependentContent(item.Get("output")) {
-					return false
+				if calls[id.Str] != call {
+					return check.rejectItem(index, item, "unmatched_result")
+				}
+				if !openAIWSIndependentContent(item.Get("output")) {
+					return check.rejectItem(index, item, "result_content")
 				}
 				calls[id.Str] = "done"
 				pending--
@@ -553,8 +566,11 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 				if kind == "custom_tool_call" {
 					arg = "input"
 				}
-				if calls[id.Str] != "" || strings.TrimSpace(item.Get("name").Str) == "" || item.Get(arg).Type != gjson.String {
-					return false
+				if calls[id.Str] != "" {
+					return check.rejectItem(index, item, "duplicate_call")
+				}
+				if strings.TrimSpace(item.Get("name").Str) == "" || item.Get(arg).Type != gjson.String {
+					return check.rejectItem(index, item, "tool_arguments")
 				}
 				if expectedBatch != "" {
 					if pending == 0 {
@@ -568,7 +584,7 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 				pending++
 			}
 		default:
-			return false
+			return check.rejectItem(index, item, "unsupported_type")
 		}
 		return true
 	})

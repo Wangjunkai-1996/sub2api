@@ -37,3 +37,39 @@ func TestWSObservedRouteRelation(t *testing.T) {
 	route.Revision = "native/1:2/unique"
 	require.Equal(t, "prior_turn=unknown owner_held=false", wsObservedRoute(route, []byte(frame)))
 }
+
+func TestWSFallbackHistoryDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, item, issue string
+	}{
+		{"partial", `{"type":"message","role":"assistant","status":"incomplete","content":"private_body"}`, "status_not_completed"},
+		{"origin_label", `{"type":"message","role":"assistant","id":"msg_` + strings.Repeat("x", 68) + `","status":"incomplete","content":"private_body"}`, "status_not_completed"},
+		{"unknown", `{"type":"private_kind","content":"private_body"}`, "unsupported_type"},
+		{"unmatched", `{"type":"function_call_output","call_id":"private_id","output":"private_result"}`, "unmatched_result"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs, restore := captureStructuredLog(t)
+			defer restore()
+			f := newHandoffFixture(t)
+			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+			f.cache.route.Revision = "unconfirmed/901:42/00000000-0000-4000-a000-000000000001/turn/" + openAIWSRouteTurnDigest("earlier")
+			post := handoffPrefix + handoffQuestion + "," + tc.item + "," + handoffQuestion + "]}"
+			ws := strings.Replace(post, "{", `{"type":"response.create",`, 1)
+			_, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(ws))
+			require.ErrorIs(t, err, ErrOpenAIWSFreshTurnNotSent)
+			require.True(t, logs.ContainsMessage("input_reason=invalid_history_item item_index=1 item_issue="+tc.issue))
+			_, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(post))
+			if finish != nil {
+				defer finish()
+			}
+			if tc.name == "origin_label" {
+				require.ErrorIs(t, err, ErrResponsesInvalidHistory)
+				require.True(t, logs.ContainsMessage("input_reason=invalid_item_id item_index=1"))
+			} else {
+				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
+				require.True(t, logs.ContainsMessage("responses_route outcome=unconfirmed_history"))
+			}
+			require.False(t, logs.ContainsMessage("private_"))
+		})
+	}
+}
