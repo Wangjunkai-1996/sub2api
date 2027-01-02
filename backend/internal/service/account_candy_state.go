@@ -114,7 +114,7 @@ func (s *AccountTestService) UpdateCandySettings(ctx context.Context, p CandySet
 type CandyState struct {
 	PlusLateness int   `json:"plus_lateness,omitempty"`
 	PlusHeldAt   int64 `json:"plus_held_at,omitempty"`
-	// ReviewID binds recovery progress to one rate-limit incident. The Redis
+	// ReviewID binds the next retry to one rate-limit incident. The Redis
 	// marker is read before probing and compared again at commit.
 	ReviewID       string `json:"review_id,omitempty"`
 	ReviewPending  bool   `json:"review_pending,omitempty"`

@@ -73,7 +73,7 @@ func (s *AccountTestService) candySummaries(ctx context.Context, accounts []Acco
 			st.PlusHeldAt = states[id].plusHoldSince()
 		}
 		if p.Enabled && !st.AutoStopped {
-			st.prepareReview(p)
+			st.prepareReview()
 		} else {
 			st.ReviewPending = false
 		}

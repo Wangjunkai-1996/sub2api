@@ -95,8 +95,15 @@ func acquireAccountSlotForSelectionWithBinding(
 
 func (s *SettingService) schedulingPool(account *Account) (AccountEgressPoolConfig, error) {
 	pool, err := AccountEgressPoolConfigForRuntime(account, 0)
-	if s != nil && s.cfg != nil {
-		pool.TrialRouteID = s.cfg.Gateway.OpenAIResponsesTrialRouteID
+	if err == nil && s != nil && s.cfg != nil {
+		// Trial enrollment is supplemental. An explicitly assigned primary
+		// must supply ordinary capacity for both ranking and slot acquisition.
+		for _, candidate := range pool.Candidates {
+			if !candidate.Primary && candidate.RouteID == s.cfg.Gateway.OpenAIResponsesTrialRouteID {
+				pool.TrialRouteID = candidate.RouteID
+				break
+			}
+		}
 	}
 	return pool, err
 }
