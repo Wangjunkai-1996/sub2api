@@ -34,6 +34,13 @@ type Account struct {
 	ProxyID                 *int64
 	ProxyFallbackOriginID   *int64
 	ProxyFallbackOriginName *string // 仅展示用
+	EgressMode              string
+	EgressRevision          int64
+	EgressBindings          []AccountEgressBinding
+	SelectedEgress          *ResolvedAccountEgress        `json:"-"` // request-local only; never persisted or cached
+	LegacyEgressAdmission   *LegacyAccountEgressAdmission `json:"-"` // request-local rollout-off identity fence
+	OpenAI429Attempt        *OpenAI429Attempt             `json:"-"` // request-local recovery generation and probe lease
+	EgressPoolWrite         *ReplaceAccountPoolInput      `json:"-"` // request-local admin write intent
 	Concurrency             int
 	Priority                int
 	// RateMultiplier 账号计费倍率（>=0，允许 0 表示该账号计费为 0）。
@@ -207,6 +214,13 @@ func (a *Account) EffectiveLoadFactor() int {
 		return a.Concurrency
 	}
 	return 1
+}
+
+func (a *Account) ConcurrencyPerEgress() int {
+	if a == nil {
+		return 0
+	}
+	return a.Concurrency
 }
 
 func (a *Account) IsSchedulable() bool {
@@ -2126,6 +2140,29 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	}
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
+	case OpenAIEndpointCapabilitySkydive, skydivePoolCapability:
+		// Pool access is opt-in via explicit membership of a dedicated group.
+		// An account-level opt-out or malformed override always wins.
+		enabled, present := a.Extra["skydive_enabled"]
+		if capability == skydivePoolCapability {
+			if !a.IsOpenAIOAuth() || (present && enabled != true) || a.IsSyntheticUITest() {
+				return false
+			}
+		} else if enabled != true {
+			return false
+		}
+		if a.Platform != PlatformOpenAI || a.IsShadow() || a.Concurrency < 1 {
+			return false
+		}
+		switch a.Type {
+		case AccountTypeOAuth:
+			return !a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() &&
+				strings.TrimSpace(a.GetChatGPTAccountID()) != ""
+		case AccountTypeAPIKey:
+			return strings.HasPrefix(a.GetCredential("base_url"), "https://")
+		default:
+			return false
+		}
 	case OpenAIEndpointCapabilityLive:
 		return a.Platform == PlatformOpenAI &&
 			a.Type == AccountTypeOAuth &&

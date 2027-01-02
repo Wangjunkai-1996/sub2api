@@ -334,11 +334,7 @@ const codexLocalCatalogToml = computed(() => codexModelCatalogMode.value === 'fi
 let codexModelManifestController: AbortController | null = null
 let codexModelManifestRequestID = 0
 
-const showCodexModelCatalog = computed(() =>
-  props.show &&
-  (activeClientTab.value === 'codex' ||
-    (props.platform === 'openai' && activeClientTab.value === 'codex-ws'))
-)
+const showCodexModelCatalog = computed(() => props.show && activeClientTab.value === 'codex')
 
 const codexModelCatalogPath = computed(() => {
   const isWindows = activeTab.value === 'windows'
@@ -471,7 +467,6 @@ const clientTabs = computed((): TabConfig[] => {
     case 'openai': {
       const tabs: TabConfig[] = [
         { id: 'codex', label: t('keys.useKeyModal.cliTabs.codexCli'), icon: TerminalIcon },
-        { id: 'codex-ws', label: t('keys.useKeyModal.cliTabs.codexCliWs'), icon: TerminalIcon },
       ]
       if (props.allowMessagesDispatch) {
         tabs.push({ id: 'claude', label: t('keys.useKeyModal.cliTabs.claudeCode'), icon: TerminalIcon })
@@ -537,12 +532,12 @@ const showShellTabs = computed(() => activeClientTab.value !== 'opencode')
 
 const showCodexAuthMode = computed(() =>
   props.platform === 'openai' &&
-  (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
+  activeClientTab.value === 'codex'
 )
 
 const currentTabs = computed(() => {
   if (!showShellTabs.value) return []
-  if (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws' || activeClientTab.value === 'grok') {
+  if (activeClientTab.value === 'codex' || activeClientTab.value === 'grok') {
     return openaiTabs
   }
   return shellTabs
@@ -782,9 +777,6 @@ const currentFiles = computed((): FileConfig[] => {
       if (activeClientTab.value === 'claude') {
         // Anthropic clients append /v1/messages themselves.
         return generateAnthropicFiles(baseRoot, apiKey)
-      }
-      if (activeClientTab.value === 'codex-ws') {
-        return generateOpenAIWsFiles(apiBase, apiKey)
       }
       // Codex appends /responses directly and does not add /v1.
       return generateOpenAIFiles(apiBase, apiKey)
@@ -1373,35 +1365,6 @@ supports_websockets = false${codexModelCatalogMode.value === 'remote' ? '\n\n[fe
       )
     }
   ]
-}
-
-function generateOpenAIWsFiles(baseUrl: string, apiKey: string): FileConfig[] {
-  const isWindows = activeTab.value === 'windows'
-  const configDir = isWindows ? '%userprofile%\\.codex' : '~/.codex'
-  const model = selectCodexCatalogModel('gpt-6.1-sol')
-  const reasoningEffortLine = codexReasoningEffortTomlLine(model)
-
-  // config.toml content with WebSocket v2
-  const configContent = `model_provider = "OpenAI"
-model = "${model}"
-review_model = "${model}"
-web_search = "live"
-${reasoningEffortLine}${codexLocalCatalogToml.value}
-[sandbox_workspace_write]
-network_access = true
-
-[model_providers.OpenAI]
-name = "OpenAI"
-base_url = "${baseUrl}"
-${codexModelCatalogMode.value === 'remote' ? `model_catalog_url = "${escapeTomlBasicString(buildCodexModelCatalogUrl(baseUrl))}"\n` : ''}wire_api = "responses"
-supports_websockets = true
-${generateCodexProviderAuthConfig(apiKey)}
-
-[features]
-${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}${codexAuthMode.value === 'api-key' ? 'image_generation = true\n' : ''}responses_websockets_v2 = true
-goals = true`
-
-  return buildOpenAICodexFileConfigs(configDir, configContent, apiKey)
 }
 
 function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: string, pathLabel?: string): FileConfig {

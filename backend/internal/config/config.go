@@ -4,6 +4,7 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -1073,8 +1074,22 @@ const (
 	ImageConcurrencyOverflowModeWait   = "wait"
 )
 
+const (
+	DefaultOpenAIRequestBudgetSeconds                = 900
+	DefaultOpenAIHighEffortFirstOutputTimeoutSeconds = 600
+	DefaultOpenAIRetryBudgetSeconds                  = 300
+)
+
+// NewAPIAttributionConfig identifies trusted relay origins and their signing key.
+type NewAPIAttributionConfig struct {
+	Origins []string `mapstructure:"origins"`
+	Secret  string   `mapstructure:"secret"`
+}
+
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
+	// NewAPIAttribution verifies end-user identities supplied by a trusted NewAPI relay.
+	NewAPIAttribution NewAPIAttributionConfig `mapstructure:"newapi_attribution"`
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
 	MinOutputTokens int `mapstructure:"min_output_tokens"`
@@ -1094,8 +1109,14 @@ type GatewayConfig struct {
 	// 0 表示回退到 OpenAIFirstOutputTimeoutSeconds。
 	OpenAIHighEffortFirstOutputTimeoutSeconds int `mapstructure:"openai_high_effort_first_output_timeout_seconds"`
 	// OpenAIFirstOutputTimeoutMaxSwitches: 首个语义输出超时后最多切换账号次数，默认 1，范围 1-3。
-	// HTTP Responses 的其他出字前切换（如空闲超时）共用此预算；零值 Config（未经 Load 加载）按默认 1 处理。
+	// 仅计首字超时导致的换号，其他出字前失败受普通重试预算限制；零值 Config（未经 Load 加载）按默认 1 处理。
 	OpenAIFirstOutputTimeoutMaxSwitches int `mapstructure:"openai_first_output_timeout_max_switches"`
+	// OpenAIRequestBudgetSeconds: native HTTP Responses 从入口、排队到全部重试共用的总预算（秒）。
+	// 0 使用安全默认值 900 秒；0 不能禁用硬预算。
+	OpenAIRequestBudgetSeconds int `mapstructure:"openai_request_budget_seconds"`
+	// OpenAIRetryBudgetSeconds: 请求入口后的错误重试/换号资格窗口（秒）。
+	// 0 自动使用 min(300, OpenAIRequestBudgetSeconds 的有效值)，不会禁用重试窗口。
+	OpenAIRetryBudgetSeconds int `mapstructure:"openai_retry_budget_seconds"`
 	// 请求体最大字节数，用于网关请求体大小限制
 	MaxBodySize int64 `mapstructure:"max_body_size"`
 	// RequestBodyMemoryBudgetBytes bounds buffered ingress allocations per instance; 0 disables it.
@@ -1115,6 +1136,9 @@ type GatewayConfig struct {
 	ProxyProbeResponseReadMaxBytes int64 `mapstructure:"proxy_probe_response_read_max_bytes"`
 	// Gemini 上游响应头调试日志开关（默认关闭，避免高频日志开销）
 	GeminiDebugResponseHeaders bool `mapstructure:"gemini_debug_response_headers"`
+	// OpenAINetworkTraceEnabled emits numeric HTTP transport diagnostics for the
+	// OpenAI gateway. Disabled by default; excludes plugins and native WebSockets.
+	OpenAINetworkTraceEnabled bool `mapstructure:"openai_network_trace_enabled"`
 	// GeminiCachedContentMaxTTLSeconds: Gemini 显式缓存单次可设置的最长有效期（秒），<=0 时按 86400 处理
 	GeminiCachedContentMaxTTLSeconds int `mapstructure:"gemini_cached_content_max_ttl_seconds"`
 	// ConnectionPoolIsolation: 上游连接池隔离策略（proxy/account/account_proxy）
@@ -1163,6 +1187,11 @@ type GatewayConfig struct {
 	OpenAIScheduler GatewayOpenAISchedulerConfig `mapstructure:"openai_scheduler"`
 	// OpenAIHTTP2: OpenAI HTTP 上游协议策略（默认启用 HTTP/2，可按代理能力回退 HTTP/1.1）
 	OpenAIHTTP2 GatewayOpenAIHTTP2Config `mapstructure:"openai_http2"`
+
+	// Reserve a supplemental route independently of traffic grants or upload pacing.
+	OpenAIResponsesTrialRouteID int64         `mapstructure:"openai_responses_trial_route_id"`
+	OpenAIResponsesEgress       map[int64]int `mapstructure:"openai_responses_egress"`
+
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
@@ -1272,6 +1301,28 @@ type GatewayConfig struct {
 	CNProviders GatewayCNProvidersConfig `mapstructure:"cn_providers"`
 }
 
+// EffectiveOpenAIRequestBudgetSeconds returns the non-zero hard budget used by
+// the Responses gateway. Zero is retained as a compatibility-safe default.
+func (c GatewayConfig) EffectiveOpenAIRequestBudgetSeconds() int {
+	if c.OpenAIRequestBudgetSeconds == 0 {
+		return DefaultOpenAIRequestBudgetSeconds
+	}
+	return c.OpenAIRequestBudgetSeconds
+}
+
+// EffectiveOpenAIRetryBudgetSeconds returns the error retry/failover window.
+// Zero derives the smaller of the default retry window and hard budget.
+func (c GatewayConfig) EffectiveOpenAIRetryBudgetSeconds() int {
+	budget := c.EffectiveOpenAIRequestBudgetSeconds()
+	if c.OpenAIRetryBudgetSeconds == 0 {
+		if budget < DefaultOpenAIRetryBudgetSeconds {
+			return budget
+		}
+		return DefaultOpenAIRetryBudgetSeconds
+	}
+	return c.OpenAIRetryBudgetSeconds
+}
+
 // GatewayGrokConfig holds Grok-specific gateway scheduling knobs.
 //
 // Free-quota soft gate keys (gateway.grok.*):
@@ -1322,6 +1373,10 @@ type GatewayLiveConfig struct {
 // GatewayOpenAIHTTP2Config OpenAI HTTP 上游协议配置。
 // 默认启用 HTTP/2；在部分代理不兼容时按策略回退 HTTP/1.1。
 type GatewayOpenAIHTTP2Config struct {
+	// Empty lists preserve the deployed policy. Only native text Responses SSE
+	// on selected HTTP(S) egress routes participates. Enable probes on one replica.
+	HTTP1RouteIDs    []int64 `mapstructure:"http1_route_ids"`
+	RecoveryRouteIDs []int64 `mapstructure:"recovery_route_ids"`
 	// Enabled: 是否启用 OpenAI HTTP/2 优先策略
 	Enabled bool `mapstructure:"enabled"`
 	// AllowProxyFallbackToHTTP1: HTTP/HTTPS 代理出现明确 H2 兼容错误时，临时回退 HTTP/1.1
@@ -1339,6 +1394,8 @@ type GatewayOpenAIHTTP2Config struct {
 // Entries are scoped to the account that owned the stream, so one account
 // cannot quarantine other accounts that share the same egress proxy.
 type GatewayOpenAIProxyStreamCircuitConfig struct {
+	// Optional read-only gateway pressure snapshot. Empty keeps monitoring passive.
+	PressureFile string `mapstructure:"pressure_file"`
 	// Disabled: 完全关闭账号+代理断流熔断（默认开启）。
 	Disabled bool `mapstructure:"disabled"`
 	// FailureThreshold: 统计窗口内多少次断流后隔离该账号在该代理上的熔断项。
@@ -1397,6 +1454,10 @@ const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
 // 注意：默认全局开启；如需回滚可使用 force_http 或关闭 enabled。
 type GatewayOpenAIWSConfig struct {
+	// NativeReconnectEnabled 沿用旧配置名，控制 HTTP Responses 的会话归属与工具回执校验。
+	NativeReconnectEnabled bool `mapstructure:"native_reconnect_enabled"`
+	// 蓝绿交接期间即使禁止跨账号，也要与另一槽共用版本校验和连接归属保护。
+	NativeRouteManaged bool `mapstructure:"-"`
 	// ModeRouterV2Enabled: 新版 WS mode 路由开关（默认 false；关闭时保持 legacy 行为）
 	ModeRouterV2Enabled bool `mapstructure:"mode_router_v2_enabled"`
 	// IngressModeDefault: ingress 默认模式（off/ctx_pool/passthrough/http_bridge）
@@ -2016,6 +2077,25 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
 	}
+	// AutomaticEnv cannot discover or decode a route-ID map on its own.
+	if raw, ok := os.LookupEnv("GATEWAY_OPENAI_RESPONSES_EGRESS"); ok {
+		if viper.InConfig("gateway.openai_responses_egress") {
+			return nil, fmt.Errorf("GATEWAY_OPENAI_RESPONSES_EGRESS conflicts with config file")
+		}
+		if err := json.Unmarshal([]byte(raw), &cfg.Gateway.OpenAIResponsesEgress); err != nil || cfg.Gateway.OpenAIResponsesEgress == nil {
+			return nil, fmt.Errorf("GATEWAY_OPENAI_RESPONSES_EGRESS requires a JSON object of route IDs and rates")
+		}
+	}
+	switch mode := os.Getenv("KKAI_WS_ROUTE_MODE"); mode {
+	case "":
+	case "compat", "native":
+		cfg.Gateway.OpenAIWS.NativeRouteManaged = true
+		if mode == "compat" {
+			cfg.Gateway.OpenAIWS.NativeReconnectEnabled = false
+		}
+	default:
+		return nil, fmt.Errorf("invalid KKAI_WS_ROUTE_MODE, expected compat or native")
+	}
 	if trustedProxiesEnvConfigured {
 		cfg.Server.TrustedProxies = normalizeStringSlice(strings.Split(trustedProxiesEnv, ","))
 	}
@@ -2498,6 +2578,8 @@ func setDefaults() {
 
 	// JWT
 	viper.SetDefault("jwt.secret", "")
+	viper.SetDefault("gateway.newapi_attribution.origins", []string{})
+	viper.SetDefault("gateway.newapi_attribution.secret", "")
 	viper.SetDefault("jwt.expire_hour", 24)
 	viper.SetDefault("jwt.access_token_expire_minutes", 0) // 0 表示回退到 expire_hour
 	viper.SetDefault("jwt.refresh_token_expire_days", 30)  // 30天Refresh Token有效期
@@ -2603,8 +2685,12 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
 	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
-	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 0)
-	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
+	viper.SetDefault("gateway.openai_responses_trial_route_id", 0)
+	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 120)
+	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", DefaultOpenAIHighEffortFirstOutputTimeoutSeconds)
+	viper.SetDefault("gateway.openai_request_budget_seconds", DefaultOpenAIRequestBudgetSeconds)
+	// Zero preserves compatibility with older configs and derives min(300, effective hard budget).
+	viper.SetDefault("gateway.openai_retry_budget_seconds", 0)
 	viper.SetDefault("gateway.openai_first_output_timeout_max_switches", 1)
 	viper.SetDefault("gateway.log_upstream_error_body", true)
 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
@@ -2637,6 +2723,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.force_http", false)
 	viper.SetDefault("gateway.openai_ws.allow_store_recovery", false)
 	viper.SetDefault("gateway.openai_ws.ingress_previous_response_recovery_enabled", true)
+	viper.SetDefault("gateway.openai_ws.native_reconnect_enabled", true)
 	viper.SetDefault("gateway.openai_ws.store_disabled_conn_mode", "strict")
 	viper.SetDefault("gateway.openai_ws.store_disabled_force_new_conn", true)
 	viper.SetDefault("gateway.openai_ws.prewarm_generate_enabled", false)
@@ -2684,10 +2771,13 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.scheduler_score_weights.session_sticky", 3.0)
 	// OpenAI HTTP upstream protocol strategy
 	viper.SetDefault("gateway.openai_http2.enabled", true)
+	viper.SetDefault("gateway.openai_http2.http1_route_ids", []int64{})
+	viper.SetDefault("gateway.openai_http2.recovery_route_ids", []int64{})
 	viper.SetDefault("gateway.openai_http2.allow_proxy_fallback_to_http1", true)
 	viper.SetDefault("gateway.openai_http2.fallback_error_threshold", 2)
 	viper.SetDefault("gateway.openai_http2.fallback_window_seconds", 60)
 	viper.SetDefault("gateway.openai_http2.fallback_ttl_seconds", 600)
+	viper.SetDefault("gateway.openai_proxy_stream_circuit.pressure_file", "")
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.disabled", false)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.failure_threshold", 2)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.window_seconds", 60)
@@ -2724,6 +2814,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.models_list_read_max_bytes", DefaultModelsListReadMaxBytes)
 	viper.SetDefault("gateway.proxy_probe_response_read_max_bytes", int64(1024*1024))
 	viper.SetDefault("gateway.gemini_debug_response_headers", false)
+	viper.SetDefault("gateway.openai_network_trace_enabled", false)
 	viper.SetDefault("gateway.gemini_cached_content_max_ttl_seconds", 86400)
 	viper.SetDefault("gateway.connection_pool_isolation", ConnectionPoolIsolationAccountProxy)
 	// HTTP 上游连接池配置（针对 5000+ 并发用户优化）
@@ -2842,6 +2933,9 @@ func setDefaults() {
 // environment. Any subsystem that wants a richer default still applies it after
 // unmarshal, exactly as before.
 func setEnvReachableDefaults() {
+	// This is an effective true default: existing single-container and text
+	// deployments must continue to run the worker unless they opt into the
+	// image-only role explicitly.
 	viper.SetDefault("gateway.forced_codex_instructions_template_file", "")
 	viper.SetDefault("gateway.session_idle_timeout_minutes", 0)
 	viper.SetDefault("gateway.user_message_queue.mode", "")
@@ -3614,6 +3708,21 @@ func (c *Config) Validate() error {
 	if c.Gateway.OpenAIFirstOutputTimeoutMaxSwitches < 1 || c.Gateway.OpenAIFirstOutputTimeoutMaxSwitches > 3 {
 		return fmt.Errorf("gateway.openai_first_output_timeout_max_switches must be between 1-3")
 	}
+	if c.Gateway.OpenAIRequestBudgetSeconds < 0 || c.Gateway.OpenAIRequestBudgetSeconds > DefaultOpenAIRequestBudgetSeconds ||
+		(c.Gateway.OpenAIRequestBudgetSeconds > 0 && c.Gateway.OpenAIRequestBudgetSeconds < 60) {
+		return fmt.Errorf("gateway.openai_request_budget_seconds must be 0 or between 60-900 seconds")
+	}
+	effectiveOpenAIRequestBudget := c.Gateway.OpenAIRequestBudgetSeconds
+	if effectiveOpenAIRequestBudget == 0 {
+		effectiveOpenAIRequestBudget = DefaultOpenAIRequestBudgetSeconds
+	}
+	if c.Gateway.OpenAIRetryBudgetSeconds < 0 || c.Gateway.OpenAIRetryBudgetSeconds > 600 ||
+		(c.Gateway.OpenAIRetryBudgetSeconds > 0 && c.Gateway.OpenAIRetryBudgetSeconds < 60) {
+		return fmt.Errorf("gateway.openai_retry_budget_seconds must be 0 or between 60-600 seconds")
+	}
+	if c.Gateway.OpenAIRetryBudgetSeconds > effectiveOpenAIRequestBudget {
+		return fmt.Errorf("gateway.openai_retry_budget_seconds must not exceed effective gateway.openai_request_budget_seconds (%d)", effectiveOpenAIRequestBudget)
+	}
 	if c.Gateway.Live.MaxSessionDurationSeconds <= 0 {
 		c.Gateway.Live.MaxSessionDurationSeconds = 3600
 	}
@@ -3826,6 +3935,15 @@ func (c *Config) Validate() error {
 	if c.Gateway.OpenAIWS.StickyPreviousResponseTTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_ws.sticky_previous_response_ttl_seconds must be non-negative")
 	}
+	seenRoutes := map[int64]bool{}
+	for _, ids := range [][]int64{c.Gateway.OpenAIHTTP2.HTTP1RouteIDs, c.Gateway.OpenAIHTTP2.RecoveryRouteIDs} {
+		for _, id := range ids {
+			if id <= 0 || seenRoutes[id] {
+				return fmt.Errorf("gateway.openai_http2 route IDs must be positive and unique across both lists")
+			}
+			seenRoutes[id] = true
+		}
+	}
 	if c.Gateway.OpenAIHTTP2.FallbackErrorThreshold < 0 {
 		return fmt.Errorf("gateway.openai_http2.fallback_error_threshold must be non-negative")
 	}
@@ -3834,6 +3952,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIHTTP2.FallbackTTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_http2.fallback_ttl_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIResponsesTrialRouteID < 0 {
+		return fmt.Errorf("gateway.openai_responses_trial_route_id must be non-negative")
+	}
+	for id, rate := range c.Gateway.OpenAIResponsesEgress {
+		if id <= 0 || rate < 0 || rate > 1024 {
+			return fmt.Errorf("gateway.openai_responses_egress requires positive route IDs and 0..1024 MiB/s")
+		}
 	}
 	if c.Gateway.OpenAIProxyStreamCircuit.FailureThreshold < 0 {
 		return fmt.Errorf("gateway.openai_proxy_stream_circuit.failure_threshold must be non-negative")

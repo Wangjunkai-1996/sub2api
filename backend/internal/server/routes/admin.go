@@ -69,6 +69,9 @@ func RegisterAdminRoutes(
 		// 代理管理
 		registerProxyRoutes(admin, h, stepUpAuth)
 
+		// 出口路由/静态 IP 管理（凭据只在服务端探测，响应为脱敏投影）
+		registerEgressRouteRoutes(admin, h)
+
 		// 卡密管理
 		registerRedeemCodeRoutes(admin, h)
 
@@ -132,6 +135,16 @@ func RegisterAdminRoutes(
 
 		// 操作审计日志
 		registerAuditLogRoutes(admin, h, stepUpAuth)
+	}
+}
+
+func registerEgressRouteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	egressRoutes := admin.Group("/egress-routes")
+	{
+		egressRoutes.GET("/assignable", h.Admin.EgressRoute.ListAssignable)
+		// Keep the fixed verify path before the parameterized confirmation path.
+		egressRoutes.POST("/verify", h.Admin.EgressRoute.Verify)
+		egressRoutes.POST("/:id/confirm-identity", h.Admin.EgressRoute.ConfirmIdentity)
 	}
 }
 
@@ -364,6 +377,12 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 	accounts := admin.Group("/accounts")
 	{
 		accounts.GET("", h.Admin.Account.List)
+		accounts.GET("/candy/settings", h.Admin.Account.CandySettings)
+		accounts.PUT("/candy/settings", h.Admin.Account.UpdateCandySettings)
+		accounts.GET("/candy/stats", h.Admin.Account.CandyStats)
+		accounts.PUT("/candy/auto", h.Admin.Account.SetCandyAuto)
+		accounts.GET("/:id/candy", h.Admin.Account.CandyAccount)
+		accounts.POST("/:id/candy/:operation", h.Admin.Account.CandyAccount)
 		accounts.GET("/upstream-billing-rates", h.Admin.Account.GetUpstreamBillingRates)
 		accounts.GET("/upstream-billing-probe/settings", h.Admin.Account.GetUpstreamBillingProbeSettings)
 		accounts.PUT("/upstream-billing-probe/settings", h.Admin.Account.UpdateUpstreamBillingProbeSettings)
@@ -379,6 +398,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.POST("/:id/claude/reset-credits/redeem", h.Admin.Account.RedeemClaudeResetCredit)
 		accounts.POST("", h.Admin.Account.Create)
 		accounts.POST("/:id/duplicate", h.Admin.Account.Duplicate)
+		accounts.POST("/:id/skydive-group", h.Admin.Account.AppendSkydiveGroup)
 		accounts.POST("/check-mixed-channel", h.Admin.Account.CheckMixedChannel)
 		accounts.POST("/import/codex-session", h.Admin.Account.ImportCodexSession)
 		accounts.POST("/sync/crs", h.Admin.Account.SyncFromCRS)
@@ -398,6 +418,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.POST("/:id/opencode-go-usage/refresh", h.Admin.Account.RefreshOpenCodeGoUsage)
 		accounts.DELETE("/:id", h.Admin.Account.Delete)
 		accounts.POST("/:id/test", h.Admin.Account.Test)
+		accounts.POST("/:id/probe", h.Admin.Account.Probe)
 		accounts.POST("/:id/recover-state", h.Admin.Account.RecoverState)
 		accounts.POST("/:id/refresh", h.Admin.Account.Refresh)
 		accounts.POST("/:id/apply-oauth-credentials", h.Admin.Account.ApplyOAuthCredentials)
@@ -527,6 +548,7 @@ func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 	{
 		proxies.GET("", h.Admin.Proxy.List)
 		proxies.GET("/all", h.Admin.Proxy.GetAll)
+		proxies.GET("/options", h.Admin.Proxy.GetOptions)
 		// 代理导出泄露账号密码原文——要求 step-up 2FA
 		proxies.GET("/data", gin.HandlerFunc(stepUpAuth), h.Admin.Proxy.ExportData)
 		proxies.POST("/data", h.Admin.Proxy.ImportData)

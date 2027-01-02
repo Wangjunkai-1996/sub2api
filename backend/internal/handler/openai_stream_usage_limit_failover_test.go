@@ -57,8 +57,8 @@ func TestOpenAIMessagesUsageLimitFailover(t *testing.T) {
 			failure: httpFailure, wantHits: []int64{9201, 9202},
 		},
 		{
-			name: "ordinary stream rate limit still retries the same account", accounts: 2, failures: 1,
-			failure: streamFailure(preContentRateLimitFailed), wantHits: []int64{9201, 9201},
+			name: "transient OAuth 429 rotates without bypassing recovery admission", accounts: 2, failures: 1,
+			failure: streamFailure(preContentRateLimitFailed), wantHits: []int64{9201, 9202},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

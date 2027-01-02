@@ -222,6 +222,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	bearerToken string,
 	userAgent string,
 	grokCacheIdentity string,
+	firstOutputGuards ...*openAITextFirstOutputGuard,
 ) (*http.Response, error) {
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
 	// Responses→CC 回退在加密-only / 缺 reasoning item 且缓存未命中时会漏掉该
@@ -239,9 +240,14 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		return nil, err
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	if len(firstOutputGuards) > 0 && firstOutputGuards[0] != nil {
+		// The caller already detached and owns the first-output cancellation.
+		releaseUpstreamCtx()
+		upstreamCtx, releaseUpstreamCtx = ctx, func() {}
+	}
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
-	releaseUpstreamCtx()
 	if err != nil {
+		releaseUpstreamCtx()
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 	// 记录本次实际选择的协议端点，供错误日志和用量日志在没有
@@ -292,7 +298,25 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		releaseUpstreamCtx()
+		if len(firstOutputGuards) > 0 && firstOutputGuards[0].timedOut() {
+			return nil, err
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
+	if resp == nil || resp.Body == nil {
+		releaseUpstreamCtx()
+		return resp, nil
+	}
+	// The response is consumed by the caller (including streaming fallbacks), so
+	// keep the detached context alive until that body is closed. Releasing it
+	// when this helper returns would cancel the request before the first chunk.
+	resp.Body = &openAIRequestContextReadCloser{
+		ReadCloser: resp.Body,
+		cleanup:    releaseUpstreamCtx,
 	}
 	return resp, nil
 }
@@ -329,6 +353,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
 	var st ccStreamScanState
+	var terminal openAIRawStreamTerminalState
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 	// handleLine 处理一行上游 SSE；返回 true 表示读到 [DONE] 哨兵，停止读取。
@@ -368,6 +393,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 			return false
 		}
+		terminal.ObserveDataLine(payload)
+		observeOpenAI429RecoveryOutput(c.Request.Context(), account, []byte(payload), "")
 		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
 			ms := int(time.Since(startTime).Milliseconds())
 			st.FirstTokenMs = &ms
@@ -403,6 +430,10 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 	}
 
+	completed := st.SawDone || terminal.Terminated()
+	if completed {
+		s.clearOpenAIProxyStreamDisconnect(account)
+	}
 	if errors.Is(st.Err, errAnthropicNativeStreamIdle) {
 		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。
 		_ = resp.Body.Close()
@@ -416,6 +447,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 	} else if err := st.Err; err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			if !completed {
+				s.recordOpenAIProxyStreamDisconnect(account, err, requestID)
+			}
 			logger.L().Warn(logPrefix+": stream read error",
 				zap.Error(err),
 				zap.String("request_id", requestID),

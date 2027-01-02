@@ -12,6 +12,18 @@
       <span class="text-[11px] text-gray-400 dark:text-gray-500">{{ overloadCountdown }}</span>
     </div>
 
+    <div v-else-if="recovery" class="flex flex-col items-center gap-1 whitespace-nowrap">
+      <span class="badge" :class="recovery.phase === 'ramping' ? 'badge-primary' : 'badge-warning'">
+        {{ t(`admin.accounts.status.recovery429.${recoveryPhase}`) }}
+      </span>
+      <span
+        v-if="remainingSeconds && (recovery.phase === 'cooldown' || recovery.phase === 'ramping')"
+        class="text-[11px] tabular-nums text-gray-600 dark:text-gray-300"
+      >
+        {{ t(recovery.phase === 'cooldown' ? 'admin.accounts.status.recovery429.probeIn' : 'admin.accounts.status.recovery429.fullIn', { seconds: remainingSeconds }) }}
+      </span>
+    </div>
+
     <!-- Main Status Badge (shown when not rate limited/overloaded) -->
     <template v-else>
       <div v-if="!hasError && isTempUnschedulable" class="flex flex-col items-center gap-1">
@@ -159,7 +171,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
@@ -297,6 +309,31 @@ const isQuotaExceeded = computed(() => {
     exceeded(props.account.quota_weekly_used, props.account.quota_weekly_limit)
   )
 })
+
+const recovery = computed(() =>
+  props.account.status === 'active' && props.account.schedulable && !isTempUnschedulable.value && !isQuotaExceeded.value
+    ? props.account.openai_429
+    : undefined
+)
+
+// Count down locally. Only a fresh server snapshot can confirm probe success.
+const remainingSeconds = ref(0)
+watch(() => recovery.value?.until_ms, (until, _, onCleanup) => {
+  const tick = () => {
+    remainingSeconds.value = until ? Math.max(0, Math.ceil((until - Date.now()) / 1000)) : 0
+  }
+  tick()
+  if (!remainingSeconds.value) return
+  const timer = window.setInterval(() => {
+    tick()
+    if (!remainingSeconds.value) window.clearInterval(timer)
+  }, 1000)
+  onCleanup(() => window.clearInterval(timer))
+}, { immediate: true })
+
+const recoveryPhase = computed(() =>
+  recovery.value?.until_ms && !remainingSeconds.value ? 'refresh' : recovery.value?.phase
+)
 
 // Computed: countdown text for rate limit (429)
 const rateLimitCountdown = computed(() => {

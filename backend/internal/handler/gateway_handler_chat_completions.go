@@ -253,6 +253,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					cls.Message = "No available accounts: " + err.Error()
 				}
 				cls = customizeCompositeNoAccountResponse(c, schedAPIKey, err, cls)
+				if !c.Writer.Written() {
+					cls.applyRetryAfter(c)
+				}
 				h.chatCompletionsStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 				return
 			}
@@ -285,6 +288,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 						cls.Message = "No available accounts: " + err.Error()
 					}
 					cls = customizeCompositeNoAccountResponse(c, schedAPIKey, err, cls)
+					cls.applyRetryAfter(c)
 					h.chatCompletionsStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 				} else if streamStarted {
 					h.handleStreamingAwareError(c, http.StatusBadGateway, "server_error", "All available accounts exhausted", true)

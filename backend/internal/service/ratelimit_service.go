@@ -1059,6 +1059,19 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 }
 
 func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
+	return s.handleOpenAI403WithPermanentHandler(ctx, account, upstreamMsg, responseBody, "openai_403_temp", func(message string) {
+		s.handleAuthError(ctx, account, message)
+	})
+}
+
+func (s *RateLimitService) handleOpenAI403WithPermanentHandler(
+	ctx context.Context,
+	account *Account,
+	upstreamMsg string,
+	responseBody []byte,
+	runtimeBlockReason string,
+	handlePermanent func(string),
+) (shouldDisable bool) {
 	// 上游代理 / CDN 在请求到达 OpenAI API 之前就拦下时，回的是 HTML 403 页面而不是
 	// {"error":{...}} 结构化错误。这类响应描述的是「这条链路 / 这个端点被挡了」，
 	// 不构成账号凭据或权限失效的证据——例如无效的 /v1/responses 子路径（#5334）。
@@ -1088,29 +1101,29 @@ func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account
 	)
 
 	if s.openAI403CounterCache == nil {
-		s.handleAuthError(ctx, account, msg)
+		handlePermanent(msg)
 		return true
 	}
 
 	count, err := s.openAI403CounterCache.IncrementOpenAI403Count(ctx, account.ID, openAI403CounterWindowMinutes)
 	if err != nil {
 		slog.Warn("openai_403_increment_failed", "account_id", account.ID, "error", err)
-		s.handleAuthError(ctx, account, msg)
+		handlePermanent(msg)
 		return true
 	}
 
 	if count >= openAI403DisableThreshold {
 		msg = fmt.Sprintf("%s | consecutive_403=%d/%d", msg, count, openAI403DisableThreshold)
-		s.handleAuthError(ctx, account, msg)
+		handlePermanent(msg)
 		return true
 	}
 
 	until := time.Now().Add(time.Duration(openAI403CooldownMinutesDefault) * time.Minute)
 	reason := fmt.Sprintf("OpenAI 403 temporary cooldown (%d/%d): %s", count, openAI403DisableThreshold, msg)
-	s.notifyAccountSchedulingBlocked(account, until, "openai_403_temp")
+	s.notifyAccountSchedulingBlocked(account, until, runtimeBlockReason)
 	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); err != nil {
 		slog.Warn("openai_403_set_temp_unschedulable_failed", "account_id", account.ID, "error", err)
-		s.handleAuthError(ctx, account, msg)
+		handlePermanent(msg)
 		return true
 	}
 
@@ -1245,15 +1258,10 @@ func (s *RateLimitService) handleCustomErrorCode(ctx context.Context, account *A
 // handle429 处理429限流错误
 // 解析响应头获取重置时间，标记账号为限流状态
 func (s *RateLimitService) handle429(ctx context.Context, account *Account, headers http.Header, responseBody []byte) {
-	// OpenAI OAuth stays on the same account for the gateway's bounded retry
-	// window. Persisting a rate-limit reset on the first 429 would make the next
-	// retry ineligible and silently turn same-account recovery into a switch.
-	if account != nil && isOpenAIOAuthAccount(account) && s.runtimeBlocker != nil {
-		if checker, ok := s.runtimeBlocker.(interface {
-			ShouldRetryOpenAIOAuth429(*Account, http.Header, []byte) bool
-		}); ok && checker.ShouldRetryOpenAIOAuth429(account, headers, responseBody) {
-			return
-		}
+	// Shared recovery already owns transient OAuth 429 admission. Do not stack
+	// the generic persistent fallback on top of its short recovery rounds.
+	if usesOpenAI429RecoveryAdmission(ctx, account, headers, responseBody) {
+		return
 	}
 	// Spark 影子：限流/熔断状态 100% 由 QueryUsage(/wham/usage body 的 codex_bengalfox)驱动。
 	// /responses 的 429 携带的 x-codex-*/usage_limit_reached 是 global codex 道(plan/spec §8),
@@ -1288,7 +1296,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		notifyOpenAIAutoReset(account.ID)
 		if resetAt := s.calculateOpenAI429ResetTime(headers); resetAt != nil {
 			s.notifyAccountSchedulingBlocked(account, *resetAt, "429")
-			if err := s.accountRepo.SetRateLimited(ctx, account.ID, *resetAt); err != nil {
+			if err := s.persistOpenAI429Reset(ctx, account, *resetAt); err != nil {
 				slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 				return
 			}
@@ -1327,10 +1335,10 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		switch account.Platform {
 		case PlatformOpenAI:
 			// 尝试解析 OpenAI 的 usage_limit_reached 错误
-			if resetAt := parseOpenAIRateLimitResetTime(responseBody); resetAt != nil {
+			if resetAt := parseOpenAIResetTime(responseBody, isOpenAIQuotaOAuthAccount(account)); resetAt != nil {
 				resetTime := time.Unix(*resetAt, 0)
 				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
-				if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {
+				if err := s.persistOpenAI429Reset(ctx, account, resetTime); err != nil {
 					slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 					return
 				}
@@ -1396,6 +1404,20 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	slog.Info("account_rate_limited", "account_id", account.ID, "reset_at", resetAt)
 }
 
+// accountRateLimitExtender extends (never shrinks) an account-level
+// rate limit via the concrete repository (SetRateLimitedIfLater).
+type accountRateLimitExtender interface {
+	SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error
+}
+
+// A late OAuth 429 must not shorten another group's active cooldown.
+func (s *RateLimitService) persistOpenAI429Reset(ctx context.Context, account *Account, resetAt time.Time) error {
+	if extender, ok := s.accountRepo.(accountRateLimitExtender); ok && isOpenAIQuotaOAuthAccount(account) {
+		return extender.SetRateLimitedIfLater(ctx, account.ID, resetAt)
+	}
+	return s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
+}
+
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
 	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 	if !enabled {
@@ -1408,7 +1430,7 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
 	// 兜底时长只是猜测，不得缩短并发请求已写入的明确重置时间。
 	setRateLimited := s.accountRepo.SetRateLimited
-	if extender, ok := s.accountRepo.(ollamaCloudUsageRateLimitExtender); ok {
+	if extender, ok := s.accountRepo.(accountRateLimitExtender); ok {
 		setRateLimited = extender.SetRateLimitedIfLater
 	}
 	if err := setRateLimited(ctx, account.ID, resetAt); err != nil {
@@ -1900,19 +1922,33 @@ func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, accou
 //	  }
 //	}
 func parseOpenAIRateLimitResetTime(body []byte) *int64 {
+	return parseOpenAIResetTime(body, false)
+}
+
+// Only OpenAI OAuth consumes nested Responses quota events. Other providers
+// share the original parser and may use the same codes for other limits.
+func parseOpenAIResetTime(body []byte, quotaEvents bool) *int64 {
 	var parsed map[string]any
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil
 	}
 
 	errObj, ok := parsed["error"].(map[string]any)
+	if quotaEvents && !ok && parsed["type"] == "response.failed" {
+		response, _ := parsed["response"].(map[string]any)
+		errObj, ok = response["error"].(map[string]any)
+		if errObj["type"] != "usage_limit_reached" && errObj["code"] != "usage_limit_reached" {
+			return nil
+		}
+	}
 	if !ok {
 		return nil
 	}
 
 	// 检查是否为已知的账号用量限制类型。
 	errType, _ := errObj["type"].(string)
-	if errType != "usage_limit_reached" && errType != "rate_limit_exceeded" && errType != "GoUsageLimitError" {
+	quotaEvent := quotaEvents && (parsed["type"] == "error" || parsed["type"] == "response.failed") && errObj["code"] == "usage_limit_reached"
+	if !quotaEvent && errType != "usage_limit_reached" && errType != "rate_limit_exceeded" && errType != "GoUsageLimitError" {
 		return nil
 	}
 

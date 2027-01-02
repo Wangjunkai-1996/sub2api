@@ -144,9 +144,11 @@ describe('EditAccountModal 账号自动停调阈值覆盖（套餐平台）', ()
       updateAccountMock.mockResolvedValue(account)
       const wrapper = mountModal(account)
 
-      expect(wrapper.find('[data-testid="account-scheduling-threshold-section"]').exists()).toBe(true)
+      expect(wrapper.findAll('[data-testid="account-scheduling-threshold-section"]')).toHaveLength(1)
+      expect(wrapper.findAll('[data-testid="account-scheduling-threshold-override-enabled"]')).toHaveLength(1)
 
       await wrapper.get('[data-testid="account-scheduling-threshold-override-enabled"]').setValue(true)
+      expect(wrapper.findAll('[data-testid="account-scheduling-threshold-override-value"]')).toHaveLength(1)
       await wrapper.get('[data-testid="account-scheduling-threshold-override-value"]').setValue('50')
       await wrapper.get('form#edit-account-form').trigger('submit.prevent')
       await flushPromises()

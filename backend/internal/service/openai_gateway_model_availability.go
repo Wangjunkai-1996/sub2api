@@ -82,6 +82,7 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 		diag := ModelAvailabilityDiagnosis{}
 		supporting := make([]cachedModelAvailabilityAccountCooldown, 0, len(accounts))
 		now := time.Now()
+		privateImagesOnly := !poolActive && cachePlatform == PlatformOpenAI && IsGPTImageGenerationModel(requestedModel)
 		for i := range accounts {
 			diag.HasAccountsInPool = true
 			if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
@@ -95,6 +96,12 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 			}
 			if supported {
 				diag.HasModelSupport = true
+				if privateImagesOnly {
+					account := &accounts[i]
+					private, valid := privateImageBaseURL(account.GetOpenAIBaseURL())
+					privateImagesOnly = account.IsOpenAIApiKey() && private && valid &&
+						!account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses)
+				}
 				canonicalModel := canonicalOpenAIAccountSchedulingModel(&accounts[i], requestedModel)
 				supporting = append(supporting, cachedModelAvailabilityAccountCooldown{
 					accountID:         accounts[i].ID,
@@ -103,6 +110,7 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 				})
 			}
 		}
+		diag.PrivateImagesOnly = diag.HasModelSupport && privateImagesOnly
 		return modelAvailabilityDiagnosisSnapshot{
 			diagnosis:          diag,
 			supportingAccounts: supporting,

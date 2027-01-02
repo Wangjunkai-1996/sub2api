@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -143,6 +144,29 @@ func openAIWSExecutionScopeSeed(apiKeyID int64, identity, value, lane string) st
 // 两种身份都没有时返回空作用域：按请求内容推导的粘性种子只服务账号亲和，
 // 不是可靠身份，不参与抢占。
 func resolveOpenAIWSExecutionScope(c *gin.Context, body []byte, apiKeyID int64) (scope, threadID string) {
+	scope, threadID = openAIWSBaseExecutionScope(c, body, apiKeyID)
+	if scope != "" && c != nil && c.Request != nil {
+		// A relay key can serve many end users. Only the verified attribution
+		// middleware sets these values. Never take them from client headers.
+		user, token, origin := openAIWSRelayIdentity(c)
+		if user > 0 && origin != "" {
+			scope, _ = deriveOpenAISessionHashes(fmt.Sprintf("ws-relay:%d:%s:%d:%d:%s", len(origin), origin, user, token, scope))
+		}
+	}
+	return scope, threadID
+}
+
+func openAIWSRelayIdentity(c *gin.Context) (user, token int64, origin string) {
+	if c != nil && c.Request != nil {
+		ctx := c.Request.Context()
+		user, _ = ctx.Value(ctxkey.NewAPIUserID).(int64)
+		token, _ = ctx.Value(ctxkey.NewAPITokenID).(int64)
+		origin, _ = ctx.Value(ctxkey.NewAPIOrigin).(string)
+	}
+	return
+}
+
+func openAIWSBaseExecutionScope(c *gin.Context, body []byte, apiKeyID int64) (scope, threadID string) {
 	lane := resolveOpenAIWSExecutionLane(c, body)
 	if threadID = resolveOpenAIWSClientThreadID(c, body); threadID != "" {
 		scope, _ = deriveOpenAISessionHashes(openAIWSExecutionScopeSeed(apiKeyID, "thread", threadID, lane))

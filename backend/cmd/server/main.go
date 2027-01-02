@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,9 +21,11 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/sysutil"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/drain"
 	"github.com/Wei-Shaw/sub2api/internal/server/graceful"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
 	"github.com/Wei-Shaw/sub2api/internal/web"
 
@@ -59,6 +62,7 @@ func main() {
 	setupMode := flag.Bool("setup", false, "Run setup wizard in CLI mode")
 	showVersion := flag.Bool("version", false, "Show version information")
 	gracefulCheck := flag.Bool(graceful.CheckFlag, false, "Internal probe for zero-downtime reload support")
+	showMigrationContract := flag.Bool("migration-contract", false, "Print the embedded migration compatibility contract")
 	flag.Parse()
 
 	if *gracefulCheck {
@@ -74,7 +78,18 @@ func main() {
 		return
 	}
 
-	// CLI setup mode runs directly without spawning a background supervisor.
+	if *showMigrationContract {
+		contract, err := repository.EmbeddedMigrationContract()
+		if err != nil {
+			log.Fatalf("Build migration contract: %v", err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(contract); err != nil {
+			log.Fatalf("Print migration contract: %v", err)
+		}
+		return
+	}
+
+	// CLI setup mode
 	if *setupMode {
 		if err := setup.RunCLI(); err != nil {
 			log.Fatalf("Setup failed: %v", err)
@@ -199,6 +214,8 @@ func runMainServer(rt *graceful.Runtime) {
 		BuildType: BuildType,
 	}
 
+	stopImageStats := service.StartPrivateImageHTTPStats()
+	defer stopImageStats()
 	app, err := initializeApplication(buildInfo)
 	if err != nil {
 		log.Fatalf("Failed to initialize application: %v", err)
@@ -209,6 +226,7 @@ func runMainServer(rt *graceful.Runtime) {
 			log.Printf("Plugin manager started in degraded state: %v", err)
 		}
 	}
+
 	if app.PromptAudit != nil {
 		if err := app.PromptAudit.Start(context.Background()); err != nil {
 			// Startup continues so unrelated APIs stay up. Fail-closed (unavailable)

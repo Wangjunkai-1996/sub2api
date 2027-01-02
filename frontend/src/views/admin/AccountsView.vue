@@ -14,9 +14,12 @@
           <AccountTableActions
             :loading="loading"
             @refresh="handleManualRefresh"
-            @create="showCreate = true"
+            @create="openCreate"
           >
             <template #after>
+              <button class="btn btn-secondary" type="button" @click="showCandyStats = true">
+                {{ t('admin.accounts.candy.stats') }}
+              </button>
               <!-- Auto Refresh Dropdown -->
               <div class="relative" ref="autoRefreshDropdownRef">
                 <button
@@ -189,6 +192,8 @@
           @clear="clearSelection"
           @select-page="selectPage"
           @select-all-results="handleSelectAllResults"
+          :candy-busy="candyBusy"
+          @toggle-candy="handleBulkCandy"
           @toggle-schedulable="handleBulkToggleSchedulable"
         />
         <div ref="accountTableRef" class="flex min-h-0 flex-1 flex-col overflow-hidden" :aria-busy="loading" :inert="loading && accounts.length > 0">
@@ -262,6 +267,14 @@
               >
                 {{ accountDisplayEmail(row) }}
               </span>
+              <AccountCandyHistory
+                v-if="row.candy_checks || row.candy_state"
+                :key="row.id"
+                :checks="row.candy_checks ?? []"
+                :state="row.candy_state"
+                @open="candyAccount = { id: row.id, name: row.name }"
+                :name="row.name"
+              />
             </div>
           </template>
           <template #cell-notes="{ value }">
@@ -341,18 +354,46 @@
             />
           </template>
           <template #cell-proxy="{ row }">
-            <div class="flex flex-col gap-1">
-              <div v-if="row.proxy" class="flex items-center gap-2">
-                <span class="text-sm text-gray-700 dark:text-gray-300">{{ row.proxy.name }}</span>
-                <span v-if="row.proxy.country_code" class="text-xs text-gray-500 dark:text-gray-400">
-                  ({{ row.proxy.country_code }})
+            <div class="flex min-w-[9rem] flex-col gap-1">
+              <span
+                v-if="isInheritedEgress(row)"
+                class="inline-flex w-fit items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:bg-sky-900/30 dark:text-sky-300"
+              >
+                <Icon name="link" size="xs" />
+                {{ t('admin.accounts.egressPool.inherited') }}
+              </span>
+              <div v-if="accountEgressRoutes(row).length" class="flex max-w-[15rem] flex-wrap gap-1">
+                <span
+                  v-for="route in accountEgressRoutes(row).slice(0, 2)"
+                  :key="route.id"
+                  class="inline-flex min-w-0 max-w-[7rem] items-center gap-1 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-700 dark:bg-dark-700 dark:text-gray-200"
+                  :title="egressRouteTitle(route)"
+                >
+                  <Icon :name="route.kind === 'direct' ? 'server' : 'globe'" size="xs" class="shrink-0" />
+                  <span class="truncate">{{ route.name }}</span>
+                </span>
+                <span
+                  v-if="accountEgressRoutes(row).length > 2"
+                  class="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600 dark:bg-dark-700 dark:text-gray-300"
+                >
+                  +{{ accountEgressRoutes(row).length - 2 }}
                 </span>
               </div>
-              <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
-              <div v-if="row.proxy && row.proxy.expires_at" class="flex items-center gap-2 text-xs">
-                <span class="text-gray-600 dark:text-gray-300">{{ formatDateTime(row.proxy.expires_at) }}</span>
-                <span :class="proxyExpiryBadge(row.proxy)">{{ proxyExpiryText(row.proxy) }}</span>
+              <span v-else-if="configuredEgressCount(row) > 0" class="text-xs text-gray-600 dark:text-gray-300">
+                {{ t('admin.accounts.egressPool.routeCount', { count: configuredEgressCount(row) }) }}
+              </span>
+              <div v-else-if="row.proxy" class="flex items-center gap-2">
+                <span class="text-sm text-gray-700 dark:text-gray-300">{{ row.proxy.name }}</span>
+                <span v-if="row.proxy.country_code" class="text-xs text-gray-500 dark:text-gray-400">({{ row.proxy.country_code }})</span>
               </div>
+              <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
+              <span
+                v-if="degradedEgressCount(row) > 0"
+                class="inline-flex w-fit items-center gap-1 text-xs text-amber-700 dark:text-amber-300"
+              >
+                <Icon name="exclamationTriangle" size="xs" />
+                {{ t('admin.accounts.egressPool.degraded') }}
+              </span>
               <div v-if="row.proxy_fallback_origin_id" class="flex items-center gap-1">
                 <span class="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200" :title="t('admin.accounts.fallbackActiveTip', { origin: row.proxy_fallback_origin_name })">
                   {{ t('admin.accounts.fallbackActive') }}
@@ -468,8 +509,35 @@
       </template>
       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
     </TablePageLayout>
-    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
-    <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
+    <CandyDetailDialog v-if="candyAccount" v-bind="candyAccount" @changed="load()" @close="candyAccount = null" />
+    <CandyStatsDialog v-if="showCandyStats" @filter="filterCandyExit" @close="showCandyStats = false" />
+    <CreateAccountModal
+      :show="showCreate"
+      :proxies="proxyOptions"
+      :egress-routes="egressRoutes"
+      :default-egress-route-id="egressDefaultRouteId"
+      :default-egress-concurrency="egressDefaultConcurrency"
+      :egress-mutation-enabled="egressMutationEnabled"
+      :egress-verifying-route-id="egressVerifyingRouteId"
+      :egress-verify-errors="egressVerifyErrors"
+      :groups="groups"
+      @close="showCreate = false"
+      @created="handleAccountsCreated"
+      @verify-egress-route="verifyEgressRoute"
+    />
+    <EditAccountModal
+      :show="showEdit"
+      :account="edAcc"
+      :proxies="proxyOptions"
+      :egress-routes="egressRoutes"
+      :egress-mutation-enabled="egressMutationEnabled"
+      :egress-verifying-route-id="egressVerifyingRouteId"
+      :egress-verify-errors="egressVerifyErrors"
+      :groups="groups"
+      @close="showEdit = false"
+      @updated="handleAccountUpdated"
+      @verify-egress-route="verifyEgressRoute"
+    />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
@@ -483,10 +551,17 @@
       :selected-platforms="selPlatforms"
       :selected-types="selTypes"
       :target="bulkEditTarget ?? undefined"
-      :proxies="proxies"
+      :proxies="proxyOptions"
+      :egress-routes="egressRoutes"
+      :default-egress-route-id="egressDefaultRouteId"
+      :default-egress-concurrency="egressDefaultConcurrency"
+      :egress-mutation-enabled="egressMutationEnabled"
+      :egress-verifying-route-id="egressVerifyingRouteId"
+      :egress-verify-errors="egressVerifyErrors"
       :groups="groups"
       @close="showBulkEdit = false"
       @updated="handleBulkUpdated"
+      @verify-egress-route="verifyEgressRoute"
     />
     <TempUnschedStatusModal :show="showTempUnsched" :account="tempUnschedAcc" @close="showTempUnsched = false" @reset="handleTempUnschedReset" />
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.accounts.deleteAccount')" :message="t('admin.accounts.deleteConfirm', { name: deletingAcc?.name })" :confirm-text="t('common.delete')" :cancel-text="t('common.cancel')" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
@@ -510,10 +585,12 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
+import { candyAPI } from '@/api/admin/candy'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
+import { useAccountEgressCatalog } from '@/composables/useAccountEgressCatalog'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -530,6 +607,9 @@ import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
+import CandyDetailDialog from '@/components/admin/account/CandyDetailDialog.vue'
+import CandyStatsDialog from '@/components/admin/account/CandyStatsDialog.vue'
+import AccountCandyHistory from '@/components/admin/account/AccountCandyHistory.vue'
 import AccountStatsModal from '@/components/admin/account/AccountStatsModal.vue'
 import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.vue'
 import type { SelectOption } from '@/components/common/Select.vue'
@@ -545,20 +625,37 @@ import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
 import { fetchAllAccountIds } from '@/utils/accountSelection'
-import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
-import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { sanitizeUrl } from '@/utils/url'
 import { getFloatingPanelPosition } from '@/utils/floatingPanel'
-import { formatMultiplier } from '@/utils/formatters'
-import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
+import { formatMultiplier, maskIPAddress } from '@/utils/formatters'
+import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, AccountUsageRequestResult, AssignableEgressRoute, AdminGroup, ProxyOption, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 
-const proxies = ref<AccountProxy[]>([])
+const {
+  routes: egressRoutes,
+  capabilities: egressCapabilities,
+  defaultRouteId: egressDefaultRouteId,
+  defaultConcurrency: egressDefaultConcurrency,
+  loading: egressCatalogLoading,
+  verifyingRouteId: egressVerifyingRouteId,
+  verifyErrors: egressVerifyErrors,
+  refresh: refreshAssignableEgressRoutes,
+  verify: verifyEgressRoute
+} = useAccountEgressCatalog()
+const egressMutationEnabled = computed(
+  () => !egressCatalogLoading.value && egressCapabilities.value.mutation_enabled
+)
+const lastProxyOptions = ref<ProxyOption[]>([])
+const staleProxyOptions = ref(false)
+const proxyOptions = computed(() => staleProxyOptions.value
+  ? lastProxyOptions.value.map(option => ({ ...option, selectable: false }))
+  : lastProxyOptions.value)
 const groups = ref<AdminGroup[]>([])
 const groupsByID = computed(() => new Map(groups.value.map(group => [group.id, group])))
 const accountGroupsForRow = (account: Pick<AccountListItem, 'group_ids'>): AdminGroup[] => {
@@ -607,6 +704,8 @@ const selTypes = computed<AccountType[]>(() => {
   )
   return [...types]
 })
+const showCandyStats = ref(false)
+const candyAccount = ref<{ id: number; name: string } | null>(null)
 const showCreate = ref(false)
 const showEdit = ref(false)
 const showSync = ref(false)
@@ -624,33 +723,9 @@ const showStats = ref(false)
 const showErrorPassthrough = ref(false)
 const showTLSFingerprintProfiles = ref(false)
 
-// Proxy account counts change whenever accounts are created, deleted, imported
-// or rebound, so reload them each time a proxy-picking dialog opens. Only a
-// response newer than the last applied one is used, so a slow older response
-// never overwrites fresher counts, while a failed newer request does not
-// discard an older success; a failed refresh keeps the previous list.
-let proxiesLoadSeq = 0
-let proxiesAppliedSeq = 0
-const loadProxies = async (): Promise<void> => {
-  const seq = ++proxiesLoadSeq
-  try {
-    const list: AccountProxy[] = await adminAPI.proxies.getAllWithCount()
-    if (seq > proxiesAppliedSeq) {
-      proxiesAppliedSeq = seq
-      proxies.value = list
-    }
-  } catch (error: unknown) {
-    console.error('Failed to load proxies:', error)
-  }
-}
-watch([showCreate, showEdit, showBulkEdit], (open: boolean[], wasOpen: boolean[] | undefined) => {
-  if (open.some((isOpen: boolean, i: number) => isOpen && !wasOpen?.[i])) void loadProxies()
-})
-// Batch creation can partially succeed and keep the dialog open for the
-// remaining items, so refresh counts on every successful creation too.
 const handleAccountsCreated = (): void => {
   void reload()
-  void loadProxies()
+  void refreshProxyOptions().catch(error => console.error('Failed to refresh proxy options:', error))
 }
 
 const edAcc = ref<Account | null>(null)
@@ -796,8 +871,36 @@ const usageBatchCache = new Map<number, { data: AccountUsageInfo; ts: number; re
 const USAGE_BATCH_CACHE_TTL = 5 * 60 * 1000
 const pendingUsageBatchIds = new Set<number>()
 const pendingForcedUsageBatchIds = new Set<number>()
+const usageBatchWaiters = new Map<
+  number,
+  Array<{ token: number; resolve: (result: AccountUsageRequestResult) => void }>
+>()
 let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
 let usageBatchRequestToken = 0
+let usageBatchDisposed = false
+
+const settleUsageBatchWaiters = (
+  accountID: number,
+  requestToken: number,
+  result: AccountUsageRequestResult
+) => {
+  const waiters = usageBatchWaiters.get(accountID)
+  if (!waiters?.length) return
+
+  const pending = [] as typeof waiters
+  for (const waiter of waiters) {
+    if (waiter.token <= requestToken) {
+      waiter.resolve(result)
+    } else {
+      pending.push(waiter)
+    }
+  }
+  if (pending.length > 0) {
+    usageBatchWaiters.set(accountID, pending)
+  } else {
+    usageBatchWaiters.delete(accountID)
+  }
+}
 
 const buildDefaultTodayStats = (): WindowStats => ({
   requests: 0,
@@ -854,6 +957,16 @@ const flushUsageBatchGroup = async (
     return acc
   }, {})
 
+  // A list refresh can replace a row before its component queues the next batch.
+  const currentRows = () => new Map(accounts.value.map(account => [account.id, buildAccountUsageRefreshKey(account)]))
+  const accepts = (accountID: number, rows: Map<number, string>) => {
+    const token = requestTokensByAccount[String(accountID)]
+    if (!usageBatchDisposed && usageBatchRequestTokenByAccountId.value[String(accountID)] === token &&
+        rows.has(accountID) && rows.get(accountID) === refreshKeys.get(accountID)) return true
+    settleUsageBatchWaiters(accountID, token, { usage: null, error: null })
+    return false
+  }
+
   try {
     const result = await adminAPI.accounts.getBatchUsage(accountIDs, force)
 
@@ -864,11 +977,10 @@ const flushUsageBatchGroup = async (
     const nextErrors = { ...usageBatchErrorByAccountId.value }
     const nextLoading = { ...usageBatchLoadingByAccountId.value }
 
+    const rows = currentRows()
     for (const accountID of accountIDs) {
       const key = String(accountID)
-      if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
-        continue
-      }
+      if (!accepts(accountID, rows)) continue
       const usage = usageMap[key] ?? null
       nextUsage[key] = usage
       nextErrors[key] = errorMap[key] ?? null
@@ -878,6 +990,10 @@ const flushUsageBatchGroup = async (
       } else {
         usageBatchCache.delete(accountID)
       }
+      settleUsageBatchWaiters(accountID, requestTokensByAccount[key], {
+        usage,
+        error: nextErrors[key]
+      })
     }
 
     usageBatchByAccountId.value = nextUsage
@@ -886,13 +1002,16 @@ const flushUsageBatchGroup = async (
   } catch (error) {
     const nextErrors = { ...usageBatchErrorByAccountId.value }
     const nextLoading = { ...usageBatchLoadingByAccountId.value }
+    const rows = currentRows()
     for (const accountID of accountIDs) {
       const key = String(accountID)
-      if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
-        continue
-      }
+      if (!accepts(accountID, rows)) continue
       nextErrors[key] = 'Failed'
       nextLoading[key] = false
+      settleUsageBatchWaiters(accountID, requestTokensByAccount[key], {
+        usage: null,
+        error: 'Failed'
+      })
     }
     usageBatchErrorByAccountId.value = nextErrors
     usageBatchLoadingByAccountId.value = nextLoading
@@ -918,9 +1037,13 @@ const flushQueuedUsageBatch = async () => {
   await Promise.all(tasks)
 }
 
-const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
-  if (!isDesktopViewport.value) return
-  if (!accountSupportsBatchUsage(account)) return
+const queueBatchedUsage = (
+  account: Account,
+  options?: { force?: boolean }
+): Promise<AccountUsageRequestResult> => {
+  if (usageBatchDisposed || !isDesktopViewport.value || !accountSupportsBatchUsage(account)) {
+    return Promise.resolve({ usage: null, error: null })
+  }
 
   const force = options?.force === true
   const cacheKey = account.id
@@ -933,7 +1056,7 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
     if (cached && cached.refreshKey === buildAccountUsageRefreshKey(account) && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
       setUsageBatchState(cacheKey, cached.data, null)
       setUsageBatchLoading(cacheKey, false)
-      return
+      return Promise.resolve({ usage: cached.data, error: null })
     }
   }
 
@@ -941,9 +1064,10 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
     ...usageBatchErrorByAccountId.value,
     [key]: null
   }
+  const requestToken = ++usageBatchRequestToken
   usageBatchRequestTokenByAccountId.value = {
     ...usageBatchRequestTokenByAccountId.value,
-    [key]: ++usageBatchRequestToken
+    [key]: requestToken
   }
   setUsageBatchLoading(cacheKey, true)
   if (force) {
@@ -953,10 +1077,18 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
     pendingUsageBatchIds.add(cacheKey)
   }
 
-  if (usageBatchFlushTimer !== null) return
-  usageBatchFlushTimer = setTimeout(() => {
-    void flushQueuedUsageBatch()
-  }, 0)
+  const completion = new Promise<AccountUsageRequestResult>((resolve) => {
+    const waiters = usageBatchWaiters.get(cacheKey) ?? []
+    waiters.push({ token: requestToken, resolve })
+    usageBatchWaiters.set(cacheKey, waiters)
+  })
+
+  if (usageBatchFlushTimer === null) {
+    usageBatchFlushTimer = setTimeout(() => {
+      void flushQueuedUsageBatch()
+    }, 0)
+  }
+  return completion
 }
 
 const refreshTodayStatsBatch = async () => {
@@ -1176,6 +1308,7 @@ const {
   fetchFn: adminAPI.accounts.list,
   initialParams: {
     ...loadInitialAccountFilterValues(),
+    candy_status: '', candy_exit: '', candy_model: '', candy_hours: undefined,
     type: '',
     privacy_mode: '',
     group: '',
@@ -1339,7 +1472,7 @@ const applyUpstreamBillingRateSnapshots = async (
 }
 
 const refreshUpstreamBillingRates = async (force = false) => {
-  if (upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
+  if (candyFiltered.value || upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
   if (!force && (
     probingUpstreamBilling.size > 0 ||
     isAnyModalOpen.value ||
@@ -1403,6 +1536,15 @@ const debouncedReload = () => {
   baseDebouncedReload()
 }
 
+function filterCandyExit(exit: string, hours: number, model: string) {
+  Object.assign(params, {
+    platform: 'openai', type: '', group: '', status: '', privacy_mode: '', search: '',
+    candy_status: '', candy_exit: exit, candy_hours: hours, candy_model: model
+  })
+  showCandyStats.value = false
+  debouncedReload()
+}
+
 const handlePageChange = (page: number) => {
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
@@ -1463,6 +1605,7 @@ watch(accounts, (rows) => {
 
 const isAnyModalOpen = computed(() => {
   return (
+    showCandyStats.value || !!candyAccount.value ||
     showCreate.value ||
     showEdit.value ||
     showSync.value ||
@@ -1489,10 +1632,26 @@ const inAutoRefreshSilentWindow = () => {
   return Date.now() < autoRefreshSilentUntil.value
 }
 
+const egressCapacityBreakdownKey = (account: Account) => (
+  JSON.stringify(account.egress_summary?.bindings ?? [])
+)
+
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
+    JSON.stringify(current.group_ids) !== JSON.stringify(next.group_ids) ||
+    JSON.stringify(current.candy_state) !== JSON.stringify(next.candy_state) ||
+    current.candy_checks?.[current.candy_checks.length - 1]?.at !== next.candy_checks?.[next.candy_checks.length - 1]?.at ||
+    current.candy_checks?.length !== next.candy_checks?.length ||
     current.current_concurrency !== next.current_concurrency ||
+    JSON.stringify(current.openai_concurrency) !== JSON.stringify(next.openai_concurrency) ||
+    current.openai_429?.phase !== next.openai_429?.phase ||
+    current.openai_429?.until_ms !== next.openai_429?.until_ms ||
+    current.egress_summary?.current_concurrency !== next.egress_summary?.current_concurrency ||
+    current.egress_summary?.effective_capacity !== next.egress_summary?.effective_capacity ||
+    current.egress_summary?.eligible_route_count !== next.egress_summary?.eligible_route_count ||
+    egressCapacityBreakdownKey(current) !== egressCapacityBreakdownKey(next) ||
+    current.egress_revision !== next.egress_revision ||
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||
     current.schedulable !== next.schedulable ||
@@ -1500,8 +1659,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
-    buildAccountUsageRefreshKey(current) !== buildAccountUsageRefreshKey(next) ||
-    buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
+    buildAccountUsageRefreshKey(current) !== buildAccountUsageRefreshKey(next)
   )
 }
 
@@ -1902,7 +2060,7 @@ const allColumns = computed(() => {
   }
   c.push({ key: 'usage', label: t('admin.accounts.columns.usageWindows'), sortable: false })
   c.push(
-    { key: 'proxy', label: t('admin.accounts.columns.proxy'), sortable: false },
+    { key: 'proxy', label: t('admin.accounts.columns.egress'), sortable: false },
     { key: 'priority', label: t('admin.accounts.columns.priority'), sortable: true },
     { key: 'scheduler_score', label: t('admin.accounts.columns.schedulerScore'), sortable: false },
     { key: 'rate_multiplier', label: t('admin.accounts.columns.billingRateMultiplier'), sortable: true },
@@ -1928,6 +2086,48 @@ const cols = computed(() =>
   )
 )
 
+let proxyLoadSeq = 0
+let proxyAppliedSeq = 0
+const refreshProxyOptions = async () => {
+  const sequence = ++proxyLoadSeq
+  try {
+    const options = await adminAPI.proxies.getOptions()
+    if (sequence > proxyAppliedSeq) {
+      proxyAppliedSeq = sequence
+      lastProxyOptions.value = options
+      if (sequence === proxyLoadSeq) staleProxyOptions.value = false
+    }
+  } catch (error) {
+    if (sequence === proxyLoadSeq) {
+      staleProxyOptions.value = true
+      const status = typeof error === 'object' && error !== null && 'status' in error ? error.status : undefined
+      if (status === 401 || status === 403) {
+        proxyAppliedSeq = sequence
+        lastProxyOptions.value = []
+      }
+    }
+    throw error
+  }
+}
+
+const refreshAccountAssignmentCatalogs = async () => {
+  const [catalogResult, proxyResult] = await Promise.allSettled([
+    refreshAssignableEgressRoutes(),
+    refreshProxyOptions()
+  ])
+  if (catalogResult.status === 'rejected') {
+    console.error('Failed to load assignable egress routes:', catalogResult.reason)
+  }
+  if (proxyResult.status === 'rejected') {
+    console.error('Failed to load proxy options:', proxyResult.reason)
+  }
+}
+
+const openCreate = async () => {
+  await refreshAccountAssignmentCatalogs()
+  showCreate.value = true
+}
+
 const accountDetailLoading = new Set<number>()
 const loadAccountDetails = async (account: Pick<AccountListItem, 'id'>): Promise<Account | null> => {
   if (accountDetailLoading.has(account.id)) return null
@@ -1943,10 +2143,29 @@ const loadAccountDetails = async (account: Pick<AccountListItem, 'id'>): Promise
   }
 }
 
-const handleEdit = async (a: AccountListItem) => {
-  const account = await loadAccountDetails(a)
-  if (!account) return
-  edAcc.value = account
+let editRequestGeneration = 0
+const handleEdit = async (a: Account) => {
+  const requestGeneration = ++editRequestGeneration
+  const [catalogResult, proxyResult, accountResult] = await Promise.allSettled([
+    refreshAssignableEgressRoutes(),
+    refreshProxyOptions(),
+    adminAPI.accounts.getById(a.id)
+  ])
+  if (requestGeneration !== editRequestGeneration) return
+
+  if (catalogResult.status === 'rejected') {
+    console.error('Failed to load assignable egress routes:', catalogResult.reason)
+  }
+  if (proxyResult.status === 'rejected') {
+    console.error('Failed to load proxy options:', proxyResult.reason)
+  }
+  if (accountResult.status === 'rejected') {
+    console.error('Failed to load account details:', accountResult.reason)
+    appStore.showError(extractApiErrorMessage(accountResult.reason, t('admin.accounts.failedToLoad')))
+    return
+  }
+
+  edAcc.value = accountResult.value
   showEdit.value = true
 }
 const openMenu = (a: Account, e: MouseEvent) => {
@@ -2114,6 +2333,38 @@ const normalizeBulkSchedulableResult = (
     hasCounts: hasExplicitCounts
   }
 }
+const candyBusy = ref(false)
+const handleBulkCandy = async (enabled: boolean) => {
+  const ids = [...selIds.value]
+  if (candyBusy.value || !ids.length) return
+  const key = 'admin.accounts.candy.'
+  if (!confirm(t(key + (enabled ? 'confirmResume' : 'confirmStop'), { count: ids.length }))) return
+
+  candyBusy.value = true
+  let updated = 0
+  let busy = 0
+  let skipped = 0
+  try {
+    for (let start = 0; start < ids.length; start += 500) {
+      const result = await candyAPI.setAuto(ids.slice(start, start + 500), enabled)
+      updated += result.updated_ids.length
+      busy += result.busy_ids.length
+      skipped += result.skipped_ids.length
+      removeSelectedAccounts([...result.updated_ids, ...result.skipped_ids])
+    }
+    if (busy || skipped) {
+      appStore.showInfo(t(key + 'partial', { updated, busy, skipped }))
+    } else {
+      appStore.showSuccess(t(key + (enabled ? 'resumed' : 'stoppedCount'), { count: updated }))
+    }
+  } catch {
+    appStore.showError(t(key + 'updateFailed', { updated }))
+  } finally {
+    candyBusy.value = false
+    await load({ refreshTodayStats: false })
+  }
+}
+
 const handleBulkToggleSchedulable = async (schedulable: boolean) => {
   const accountIds = [...selIds.value]
   try {
@@ -2151,6 +2402,7 @@ const handleBulkToggleSchedulable = async (schedulable: boolean) => {
     appStore.showError(t('common.error'))
   }
 }
+const candyFiltered = computed(() => !!(params.candy_status || params.candy_exit))
 const buildBulkEditFilterSnapshot = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const sortOrder: AccountSortOrder = rawParams.sort_order === 'desc' ? 'desc' : 'asc'
@@ -2162,7 +2414,11 @@ const buildBulkEditFilterSnapshot = () => {
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
     sort_by: typeof rawParams.sort_by === 'string' ? rawParams.sort_by : '',
-    sort_order: sortOrder
+    sort_order: sortOrder,
+    ...(candyFiltered.value ? {
+      candy_status: params.candy_status, candy_exit: params.candy_exit,
+      candy_hours: params.candy_hours, candy_model: params.candy_model
+    } : {})
   }
 }
 
@@ -2198,7 +2454,8 @@ const collectSelectionMetadata = (rows: Account[]) => {
   return { selectedPlatforms, selectedTypes }
 }
 
-const openBulkEditSelected = () => {
+const openBulkEditSelected = async () => {
+  await refreshAccountAssignmentCatalogs()
   bulkEditTarget.value = {
     mode: 'selected',
     accountIds: [...selIds.value],
@@ -2209,8 +2466,19 @@ const openBulkEditSelected = () => {
 }
 
 const openBulkEditFiltered = async () => {
+  // The bulk mutation API only understands persisted account fields.
+  // Freeze the runtime selection to explicit IDs before opening the editor.
+  if (candyFiltered.value) {
+    clearSelection()
+    await handleSelectAllResults()
+    if (selIds.value.length) await openBulkEditSelected()
+    return
+  }
   const filters = buildBulkEditFilterSnapshot()
-  const preview = await adminAPI.accounts.list(1, 100, filters)
+  const [preview] = await Promise.all([
+    adminAPI.accounts.list(1, 100, filters),
+    refreshAccountAssignmentCatalogs()
+  ])
   const { selectedPlatforms, selectedTypes } = collectSelectionMetadata(preview.items)
   bulkEditTarget.value = {
     mode: 'filtered',
@@ -2286,9 +2554,14 @@ const accountMatchesCurrentFilters = (account: Account) => {
 }
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...updatedAccount,
+  candy_state: updatedAccount.candy_state ?? oldAccount.candy_state,
+  candy_checks: updatedAccount.candy_checks ?? oldAccount.candy_checks,
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
+  openai_concurrency: updatedAccount.openai_concurrency ?? oldAccount.openai_concurrency,
+  egress_summary: updatedAccount.egress_summary ?? oldAccount.egress_summary,
+  egress_pool: updatedAccount.egress_pool ?? oldAccount.egress_pool,
   current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,
-  active_sessions: updatedAccount.active_sessions ?? oldAccount.active_sessions
+  active_sessions: updatedAccount.active_sessions ?? oldAccount.active_sessions,
 })
 
 const syncPaginationAfterLocalRemoval = () => {
@@ -2324,6 +2597,7 @@ const patchAccountInList = (updatedAccount: Account) => {
   accounts.value = nextAccounts
   syncAccountRefs(mergedAccount)
 }
+
 const patchUpstreamBillingSnapshot = (accountID: number, snapshot: UpstreamBillingProbeSnapshot) => {
   const account = accounts.value.find(item => item.id === accountID)
   if (!account) return
@@ -2397,9 +2671,14 @@ const handleExportData = async () => {
   if (exportingData.value) return
   exportingData.value = true
   try {
+    const runtimeFilter = candyFiltered.value
+    const ids = !selIds.value.length && runtimeFilter
+      ? await fetchAllAccountIds((page, size, filters) => adminAPI.accounts.list(page, size, filters), buildBulkEditFilterSnapshot())
+      : [...selIds.value]
+    if (!ids.length && runtimeFilter) throw new Error(t('admin.accounts.candy.empty'))
     const dataPayload = await accountExportStepUp.run(() => adminAPI.accounts.exportData(
-      selIds.value.length > 0
-        ? { ids: selIds.value, includeProxies: includeProxyOnExport.value }
+      ids.length > 0
+        ? { ids, includeProxies: includeProxyOnExport.value }
         : {
             includeProxies: includeProxyOnExport.value,
             filters: buildAccountQueryFilters()
@@ -2630,11 +2909,43 @@ const isExpired = (value: number | null) => {
   if (!value) return false
   return value * 1000 <= Date.now()
 }
-// 所绑定代理的有效期(逻辑同 /admin/proxies,见 utils/proxyExpiry)
-const proxyExpiryBadge = (p: AccountProxy): string => proxyExpiryBadgeClass(p.expires_at, p.status)
-const proxyExpiryText = (p: AccountProxy): string => {
-  const { key, params } = proxyExpiryLabelKey(p.expires_at, p.status)
-  return params ? t(key, params) : t(key)
+const accountEgressRoutes = (account: Account): AssignableEgressRoute[] => {
+  const embedded = account.egress_summary?.routes ?? account.egress_pool?.routes ?? []
+  if (embedded.length > 0) return embedded
+  const routeIDs = account.egress_pool?.route_ids ?? []
+  return routeIDs
+    .map((id) => egressRoutes.value.find((route) => route.id === id))
+    .filter((route): route is AssignableEgressRoute => route != null)
+}
+
+const configuredEgressCount = (account: Account): number =>
+  account.egress_summary?.configured_route_count
+  ?? account.egress_pool?.route_ids?.length
+  ?? accountEgressRoutes(account).length
+
+const degradedEgressCount = (account: Account): number => {
+  if (account.egress_summary?.degraded_route_count != null) {
+    return account.egress_summary.degraded_route_count
+  }
+  const configured = account.egress_summary?.configured_route_count
+  const eligible = account.egress_summary?.eligible_route_count
+  return configured != null && eligible != null ? Math.max(0, configured - eligible) : 0
+}
+
+const isInheritedEgress = (account: Account): boolean =>
+  account.parent_account_id != null
+  || account.egress_mode === 'inherited'
+  || account.egress_summary?.inherited === true
+  || account.egress_pool?.inherited === true
+
+const egressRouteTitle = (route: AssignableEgressRoute): string => {
+  const parts = [
+    route.name,
+    maskIPAddress(route.observed_ip || route.public_ip || route.ip_address),
+    route.country_code || route.country
+  ]
+  if (route.probe_latency_ms != null) parts.push(`${route.probe_latency_ms}ms`)
+  return parts.filter((part): part is string => Boolean(part)).join(' / ')
 }
 
 // 表格滚动时关闭行操作菜单，并让顶部工具菜单继续贴紧触发按钮。
@@ -2675,10 +2986,17 @@ onMounted(async () => {
 
   load()
   loadUpstreamBillingProbeGlobalState()
-  const [, groupsResult] = await Promise.allSettled([
-    loadProxies(),
+  const [egressResult, proxyResult, groupsResult] = await Promise.allSettled([
+    refreshAssignableEgressRoutes(),
+    refreshProxyOptions(),
     adminAPI.groups.getAll()
   ])
+  if (egressResult.status === 'rejected') {
+    console.error('Failed to load assignable egress routes:', egressResult.reason)
+  }
+  if (proxyResult.status === 'rejected') {
+    console.error('Failed to load proxy options:', proxyResult.reason)
+  }
   if (groupsResult.status === 'fulfilled') {
     groups.value = groupsResult.value
   } else {
@@ -2704,6 +3022,10 @@ onUnmounted(() => {
   }
   pendingUsageBatchIds.clear()
   pendingForcedUsageBatchIds.clear()
+  usageBatchDisposed = true
+  for (const accountID of usageBatchWaiters.keys()) {
+    settleUsageBatchWaiters(accountID, usageBatchRequestToken, { usage: null, error: null })
+  }
   window.removeEventListener('scroll', handleScroll, true)
   window.removeEventListener('resize', handleViewportResize)
   document.removeEventListener('click', handleClickOutside)

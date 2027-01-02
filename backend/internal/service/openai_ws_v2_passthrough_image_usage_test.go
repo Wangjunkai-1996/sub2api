@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,5 +100,81 @@ func TestOpenAIWSPassthroughTurnResultCarriesImageUsage(t *testing.T) {
 		require.Equal(t, 55, result.Usage.ImageOutputTokens, "tool_usage.image_gen fills the missing image output counter")
 	case <-time.After(5 * time.Second):
 		t.Fatal("passthrough turn result was not reported")
+	}
+}
+
+func TestOpenAIWSPassthroughInterruptedTurnAccountsOnlyDeliveredImages(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, responseID string
+		sendImage        bool
+	}{
+		{"delivered", "resp_second", true},
+		{"preview_only", "resp_second", false},
+		{"missing_id", "", true},
+		{"previous_id", "resp_first", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			upstream := newStagedPassthroughConn()
+			svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+			type callback struct {
+				turn   int
+				result *OpenAIForwardResult
+				err    error
+			}
+			var turns []callback
+			server, done := startPassthroughLifecycleServerWithHooks(t, ctx, svc, passthroughLifecycleAccount(), func(*gin.Context) *OpenAIWSIngressHooks {
+				return &OpenAIWSIngressHooks{AfterTurn: func(turn int, result *OpenAIForwardResult, err error) {
+					turns = append(turns, callback{turn, result, err})
+				}}
+			})
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer client.CloseNow()
+			send := func(payload string) {
+				t.Helper()
+				upstream.Send(payload)
+				got, err := readPassthroughLifecycleFrame(t, client, 2*time.Second)
+				require.NoError(t, err)
+				require.JSONEq(t, payload, string(got))
+			}
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			send(`{"type":"response.completed","response":{"id":"resp_first","model":"gpt-5.1","usage":{"input_tokens":10,"output_tokens":12},"output":[{"type":"image_generation_call","id":"img_first","size":"1024x1024","result":"first"}]}}`)
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":"second"}`)))
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			send(`{"type":"response.created","response":{"id":"` + tc.responseID + `","model":"gpt-5.4"}}`)
+			send(`{"type":"response.image_generation_call.partial_image","partial_image_index":0,"partial_image_b64":"preview"}`)
+			if tc.sendImage {
+				send(`{"type":"response.output_item.done","item":{"id":"img_second","type":"image_generation_call","status":"completed","size":"2048x2048","result":"second"}}`)
+			}
+			upstream.Fail(io.EOF)
+			_, err := readPassthroughLifecycleFrame(t, client, 2*time.Second)
+			require.Error(t, err)
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Len(t, turns, 2)
+			require.NoError(t, turns[0].err)
+			require.Equal(t, 1, turns[0].result.ImageCount)
+			require.Equal(t, 2, turns[1].turn)
+			require.Error(t, turns[1].err)
+			partial := turns[1].result
+			if !tc.sendImage || tc.responseID != "resp_second" {
+				require.Nil(t, partial)
+				return
+			}
+			require.NotNil(t, partial)
+			require.Equal(t, "resp_second", partial.RequestID)
+			require.Equal(t, "gpt-5.4", partial.Model)
+			require.Equal(t, 1, partial.ImageCount)
+			require.Equal(t, []string{"2048x2048"}, partial.ImageOutputSizes)
+			require.Zero(t, partial.Usage)
+			require.False(t, partial.SucceededForScheduling())
+		})
 	}
 }

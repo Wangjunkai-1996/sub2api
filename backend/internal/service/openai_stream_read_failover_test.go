@@ -70,6 +70,7 @@ func TestChatStreamReadErrorBeforeOutputFailsOver(t *testing.T) {
 		{"http2 reset, buffered role chunk", streamReadFailoverCreated, errStreamReadFailoverHTTP2, 0, OpenAIUpstreamHTTP2StreamErrorCode},
 		{"http2 reset, keepalive loop", streamReadFailoverCreated, errStreamReadFailoverHTTP2, 30, OpenAIUpstreamHTTP2StreamErrorCode},
 		{"unexpected EOF", streamReadFailoverCreated, io.ErrUnexpectedEOF, 0, OpenAIUpstreamStreamReadErrorCode},
+		{"line limit before output", streamReadFailoverCreated, bufio.ErrTooLong, 0, OpenAIUpstreamStreamReadErrorCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, rec := newStreamReadFailoverContext(context.Background(), "/v1/chat/completions")
@@ -97,7 +98,9 @@ func TestCompatReadErrorFailoverKeepsTempUnschedRuleScope(t *testing.T) {
 	for name, handle := range map[string]handleFunc{
 		"messages stream":   (*OpenAIGatewayService).handleAnthropicStreamingResponse,
 		"messages buffered": (*OpenAIGatewayService).handleAnthropicBufferedStreamingResponse,
-		"chat buffered":     (*OpenAIGatewayService).handleChatBufferedStreamingResponse,
+		"chat buffered": func(s *OpenAIGatewayService, resp *http.Response, c *gin.Context, account *Account, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
+			return s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		},
 		"chat stream": func(s *OpenAIGatewayService, resp *http.Response, c *gin.Context, account *Account, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
 			return s.handleChatStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, 70*1024)
 		},
@@ -162,7 +165,7 @@ func TestChatStreamReadErrorAfterOutputIsOnlyRecorded(t *testing.T) {
 	}
 }
 
-func TestChatStreamReadErrorDoesNotFailOverOnClientCancelOrLineLimit(t *testing.T) {
+func TestChatStreamReadErrorDoesNotFailOverOnClientCancel(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tc := range []struct {
@@ -172,7 +175,7 @@ func TestChatStreamReadErrorDoesNotFailOverOnClientCancelOrLineLimit(t *testing.
 	}{
 		{"canceled read", context.Background(), context.Canceled},
 		{"transport error after client cancel", canceled, errStreamReadFailoverHTTP2},
-		{"local line limit", context.Background(), bufio.ErrTooLong},
+		{"line limit after client cancel", canceled, bufio.ErrTooLong},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, rec := newStreamReadFailoverContext(tc.ctx, "/v1/chat/completions")

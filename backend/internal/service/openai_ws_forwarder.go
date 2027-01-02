@@ -171,12 +171,9 @@ func isOpenAIWSIngressTurnRetryable(err error) bool {
 	if turnErr.wroteDownstream {
 		return false
 	}
-	switch turnErr.stage {
-	case "write_upstream", "read_upstream":
-		return true
-	default:
-		return false
-	}
+	// Only a local closed-lease error proves that the frame did not
+	// reach the writer.
+	return turnErr.stage == "write_upstream" && errors.Is(turnErr.cause, errOpenAIWSConnClosed)
 }
 
 func openAIWSIngressTurnRetryReason(err error) string {
@@ -328,6 +325,10 @@ func (s *OpenAIGatewayService) getOpenAIWSStateStore() OpenAIWSStateStore {
 	s.openaiWSStateStoreOnce.Do(func() {
 		if s.openaiWSStateStore == nil {
 			s.openaiWSStateStore = NewOpenAIWSStateStore(s.cache)
+		}
+		if store, ok := s.openaiWSStateStore.(*defaultOpenAIWSStateStore); ok && s.cfg != nil &&
+			(s.cfg.Gateway.OpenAIWS.NativeRouteManaged || s.cfg.Gateway.OpenAIWS.NativeReconnectEnabled) {
+			store.routes, _ = s.cache.(OpenAIWSSessionRouteCache)
 		}
 	})
 	return s.openaiWSStateStore

@@ -501,6 +501,29 @@ func TestCompositePoolCNSameAccountRetryKeepsCanonicalPolicy(t *testing.T) {
 	}
 }
 
+func TestCompositePoolCNResponsesDoesNotRetryToolsOnSameAccount(t *testing.T) {
+	account := cnPoolPolicyAccount(service.PlatformKimi, service.APIProtocolChatCompletions)
+	account.Credentials["pool_mode"], account.Credentials["pool_mode_retry_count"] = true, 1
+	accounts := []*service.Account{account}
+	h := newCompositePoolMessagesHarness(t, accounts)
+	handler := configureCNPoolPolicyServices(t, h, accounts, nil)
+	h.openAIUpstream.respond = func(call compositePoolUpstreamCall, _ int) *http.Response {
+		require.Equal(t, account.ID, call.AccountID)
+		require.Contains(t, string(call.Body), "lookup")
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"rate_limit_error","message":"retry this account"}}`)),
+		}
+	}
+	body := `{"model":"my-model","stream":false,"input":"hello","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]}`
+	c, rec := h.newRequest(t, "/v1/responses", body, service.PlatformKimi)
+	handler.Responses(c)
+	require.Len(t, h.openAIUpstream.snapshot(), 1, rec.Body.String())
+	require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
+	require.Empty(t, h.usageRepo.snapshot())
+}
+
 func TestCompositePoolResponsesCNFailoverToNativeGeminiKeepsPolicyLocal(t *testing.T) {
 	cnAccount := cnPoolPolicyAccount(service.PlatformKimi, service.APIProtocolChatCompletions)
 	geminiAccount := poolKimiAccount(45002, 41011, 5)

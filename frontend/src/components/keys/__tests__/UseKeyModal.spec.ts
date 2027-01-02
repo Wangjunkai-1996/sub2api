@@ -357,6 +357,7 @@ describe('UseKeyModal', () => {
     // API-key provider: Codex must not require a ChatGPT OAuth login.
     expect(configToml).toContain('requires_openai_auth = false')
     expect(configToml).toContain('supports_websockets = false')
+    expect(configToml).not.toContain('stream_max_retries')
     expect(configToml).toContain('grok-4.20-multi-agent-0309 (text / web_search)')
     expect(configToml).toContain('grok-imagine-image')
     expect(configToml).toContain('grok-imagine-video')
@@ -517,110 +518,6 @@ describe('UseKeyModal', () => {
     expect(wrapper.findAll('pre code').map((code) => code.text()).join('\n')).not.toContain(
       'x-openai-actor-authorization'
     )
-  })
-
-  it('keeps legacy OpenAI Codex WebSocket config available when selected', async () => {
-    const wrapper = mount(UseKeyModal, {
-      props: {
-        show: true,
-        apiKey: 'sk-test',
-        baseUrl: 'https://example.com/v1',
-        platform: 'openai'
-      },
-      global: {
-        stubs: {
-          BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
-          },
-          Icon: {
-            template: '<span />'
-          }
-        }
-      }
-    })
-
-    await wrapper.get('[data-testid="codex-auth-mode-legacy"]').trigger('click')
-
-    const wsTab = wrapper.findAll('button').find((button) =>
-      button.text().includes('keys.useKeyModal.cliTabs.codexCliWs')
-    )
-
-    expect(wsTab).toBeDefined()
-    await wsTab!.trigger('click')
-    await nextTick()
-
-    const codeBlocks = wrapper.findAll('pre code').map((code) => code.text())
-    const configToml = codeBlocks.find((content) => content.includes('supports_websockets = true'))
-
-    expect(configToml).toBeDefined()
-    expect(configToml).toContain('model = "gpt-6.1-sol"')
-    expect(configToml).toContain('review_model = "gpt-6.1-sol"')
-    expect(configToml).not.toContain('model = "gpt-5.4"')
-    expect(configToml).not.toContain('model_context_window')
-    expect(configToml).not.toContain('model_auto_compact_token_limit')
-    expect(configToml?.split('[model_providers.')[0]).toContain('web_search = "live"')
-    expect(configToml).toContain('requires_openai_auth = true')
-    expect(configToml).not.toContain('experimental_bearer_token')
-    expect(configToml).not.toContain('x-openai-actor-authorization')
-    expect(configToml).not.toContain('env_key')
-    expect(configToml).not.toContain('image_generation')
-    expect(configToml).toContain('supports_websockets = true')
-    const features = configToml?.split('[features]\n')[1]?.split('\n[')[0]
-    expect(features).toContain('responses_websockets_v2 = true')
-    expect(features).toContain('goals = true')
-    expect(codeBlocks).toContain('{\n  "OPENAI_API_KEY": "sk-test"\n}')
-    expect(wrapper.text()).toContain('auth.json')
-  })
-
-  it('preserves API Key Mode when switching to OpenAI Codex WebSocket config', async () => {
-    const wrapper = mount(UseKeyModal, {
-      props: {
-        show: true,
-        apiKey: 'sk-test',
-        baseUrl: 'https://example.com/v1',
-        platform: 'openai'
-      },
-      global: {
-        stubs: {
-          BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
-          },
-          Icon: {
-            template: '<span />'
-          }
-        }
-      }
-    })
-
-    const apiKeyMode = wrapper.get('[data-testid="codex-auth-mode-api-key"]')
-    await apiKeyMode.trigger('click')
-
-    const wsTab = wrapper.findAll('button').find((button) =>
-      button.text().includes('keys.useKeyModal.cliTabs.codexCliWs')
-    )
-    expect(wsTab).toBeDefined()
-    await wsTab!.trigger('click')
-    await nextTick()
-
-    const codeBlocks = wrapper.findAll('pre code').map((code) => code.text())
-    const configToml = codeBlocks.find((content) => content.includes('supports_websockets = true'))
-    expect(configToml).toContain('model_catalog_url = "https://example.com/v1/models"')
-    expect(configToml).not.toContain('model_catalog_json')
-
-    expect(wrapper.get('[data-testid="codex-auth-mode-api-key"]').attributes('aria-checked')).toBe('true')
-    expect(configToml).toBeDefined()
-    expect(configToml).toContain('requires_openai_auth = false')
-    expect(configToml?.split('[model_providers.')[0]).toContain('web_search = "live"')
-    expect(configToml).toContain('experimental_bearer_token = "sk-test"')
-    expect(configToml).toContain('http_headers = { "x-openai-actor-authorization" = "local-image-extension" }')
-    expect(configToml).not.toContain('env_key')
-    expect(configToml?.split('[features]\n')[1]).toContain('image_generation = true')
-    expect(configToml).toContain('supports_websockets = true')
-    const features = configToml?.split('[features]\n')[1]?.split('\n[')[0]
-    expect(features).toContain('responses_websockets_v2 = true')
-    expect(features).toContain('goals = true')
-    expect(codeBlocks).not.toContain('{\n  "OPENAI_API_KEY": "sk-test"\n}')
-    expect(wrapper.text()).not.toContain('auth.json')
   })
 
   it('resets Codex authentication mode when the modal reopens or platform changes', async () => {
@@ -1054,7 +951,7 @@ describe('UseKeyModal', () => {
     expect(config).toContain('review_model = "gpt-6.1-sol"')
   })
 
-  it('offers remote and optional file catalogs for OpenAI in both transport modes and on both platforms', async () => {
+  it('offers remote and optional file catalogs for OpenAI on both platforms', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
     const wrapper = mount(UseKeyModal, {
@@ -1076,29 +973,26 @@ describe('UseKeyModal', () => {
       }
     })
 
-    for (const transport of ['keys.useKeyModal.cliTabs.codexCli', 'keys.useKeyModal.cliTabs.codexCliWs']) {
-      await wrapper.findAll('button').find((button) => button.text().trim() === transport)!.trigger('click')
-      for (const os of ['macOS / Linux', 'Windows']) {
-        await wrapper.findAll('button').find((button) => button.text().trim() === os)!.trigger('click')
-        const configToml = wrapper.findAll('pre code')
-          .map((code) => code.text())
-          .find((content) => content.includes('model_provider = "OpenAI"'))
-        expect(configToml).toContain('model = "gpt-6.1-sol"')
-        expect(configToml).toContain('[model_providers.OpenAI]\nname = "OpenAI"\nbase_url = "https://example.com/v1"\nmodel_catalog_url = "https://example.com/v1/models"')
-        expect(configToml).not.toContain('model_catalog_json')
-        expect(configToml).toContain('requires_openai_auth = false')
-        expect(configToml).not.toContain('client_version')
-        expect(wrapper.find('[data-testid="codex-model-catalog"]').exists()).toBe(true)
-
-        await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('file')
-        const fileConfig = wrapper.findAll('pre code')
-          .map((code) => code.text())
-          .find((content) => content.includes('model_provider = "OpenAI"'))!
-        expect(fileConfig).toContain('model_catalog_json = "~/.codex/codex-models.json"')
-        expect(fileConfig).not.toContain('model_catalog_url')
-        expect(fileConfig.indexOf('model_catalog_json')).toBeLessThan(fileConfig.indexOf('[model_providers.OpenAI]'))
-        await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('remote')
-      }
+    await wrapper.findAll('button').find((button) => button.text().trim() === 'keys.useKeyModal.cliTabs.codexCli')!.trigger('click')
+    for (const os of ['macOS / Linux', 'Windows']) {
+      await wrapper.findAll('button').find((button) => button.text().trim() === os)!.trigger('click')
+      const configToml = wrapper.findAll('pre code')
+        .map((code) => code.text())
+        .find((content) => content.includes('model_provider = "OpenAI"'))
+      expect(configToml).toContain('model = "gpt-6.1-sol"')
+      expect(configToml).toContain('[model_providers.OpenAI]\nname = "OpenAI"\nbase_url = "https://example.com/v1"\nmodel_catalog_url = "https://example.com/v1/models"')
+      expect(configToml).not.toContain('model_catalog_json')
+      expect(configToml).toContain('requires_openai_auth = false')
+      expect(configToml).not.toContain('client_version')
+      expect(wrapper.find('[data-testid="codex-model-catalog"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('file')
+      const fileConfig = wrapper.findAll('pre code')
+        .map((code) => code.text())
+        .find((content) => content.includes('model_provider = "OpenAI"'))!
+      expect(fileConfig).toContain('model_catalog_json = "~/.codex/codex-models.json"')
+      expect(fileConfig).not.toContain('model_catalog_url')
+      expect(fileConfig.indexOf('model_catalog_json')).toBeLessThan(fileConfig.indexOf('[model_providers.OpenAI]'))
+      await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('remote')
     }
     expect(fetchMock).not.toHaveBeenCalled()
   })
@@ -1176,22 +1070,19 @@ describe('UseKeyModal', () => {
       }
     })
 
-    for (const transport of ['keys.useKeyModal.cliTabs.codexCli', 'keys.useKeyModal.cliTabs.codexCliWs']) {
-      const transportTab = wrapper.findAll('button').find(
-        (button) => button.text().trim() === transport
-      )
-      expect(transportTab).toBeDefined()
-      await transportTab!.trigger('click')
-      await nextTick()
-
-      const configToml = wrapper.findAll('pre code')
-        .map((code) => code.text())
-        .find((content) => content.includes('model_provider = "OpenAI"'))!
-      expect(configToml).not.toContain('disable_response_storage')
-      expect(configToml).not.toContain('windows_wsl_setup_acknowledged')
-      expect(configToml).not.toMatch(/^network_access = "enabled"$/m)
-      expect(configToml).toContain('[sandbox_workspace_write]\nnetwork_access = true')
-    }
+    const transportTab = wrapper.findAll('button').find(
+      (button) => button.text().trim() === 'keys.useKeyModal.cliTabs.codexCli'
+    )
+    expect(transportTab).toBeDefined()
+    await transportTab!.trigger('click')
+    await nextTick()
+    const configToml = wrapper.findAll('pre code')
+      .map((code) => code.text())
+      .find((content) => content.includes('model_provider = "OpenAI"'))!
+    expect(configToml).not.toContain('disable_response_storage')
+    expect(configToml).not.toContain('windows_wsl_setup_acknowledged')
+    expect(configToml).not.toMatch(/^network_access = "enabled"$/m)
+    expect(configToml).toContain('[sandbox_workspace_write]\nnetwork_access = true')
 
     await wrapper.setProps({ platform: 'deepseek' })
     await nextTick()

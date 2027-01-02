@@ -282,7 +282,11 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 		return currentBody, "", false
 	}
 	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
-	retryBody, err := normalizeGPT63ResponsesRequest(retryBody, fallbackModel)
+	var maxEffort string
+	if c != nil && c.Request != nil {
+		maxEffort, _ = openAIReasoningLimitsFromContext(c.Request.Context())
+	}
+	retryBody, err := normalizeGPTResponsesRequest(retryBody, fallbackModel, maxEffort)
 	if err != nil {
 		return currentBody, "", false
 	}

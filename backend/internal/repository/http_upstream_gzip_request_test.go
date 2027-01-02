@@ -173,3 +173,36 @@ func TestUpstreamGzipHostAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestUpstreamPacesOnlyWireBody(t *testing.T) {
+	for _, host := range []string{"gzip.test", "plain.test"} {
+		t.Run(host, func(t *testing.T) {
+			s := newGzipTestService("gzip.test")
+			body := gzipRepeatableJSON()
+			req := newGzipJSONRequest(t, host, body)
+			var paced *http.Request
+			client := &http.Client{Transport: openAIHTTP2BodyTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				if req != paced || (host == "gzip.test") != (req.Header.Get("Content-Encoding") == "gzip") {
+					t.Fatal("wrong wire body")
+				}
+				if n, err := io.Copy(io.Discard, req.Body); err != nil || n != req.ContentLength {
+					t.Fatalf("wire bytes=%d err=%v", n, err)
+				}
+				return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+			})}
+			wire := s.httpClientWithUpload(client, func(r *http.Request) *http.Request { paced = r; return r })
+			if _, err := wire.Do(req); err != nil {
+				t.Fatal(err)
+			}
+			src, err := req.GetBody()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			if b, err := io.ReadAll(src); err != nil || string(b) != body {
+				t.Fatal("source changed")
+			}
+		})
+	}
+}

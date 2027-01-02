@@ -58,18 +58,31 @@ func TestOpenAIGatewayHandlerResponses_LongOverloadRetryAfterSwitchesImmediately
 	require.Equal(t, "completed", gjson.GetBytes(rec.Body.Bytes(), "status").String())
 }
 
-func TestOpenAIGatewayHandlerResponses_ShortOverloadRetryAfterRetriesSameAccount(t *testing.T) {
+func TestOpenAIGatewayHandlerResponses_ShortOverloadRetryAfter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	upstream := newAstraProCapturedUpstream(capacityShedHTTPOverloadResponse("10"), astra200())
-	handler := newOpenAIResponsesFailoverTestHandler(t, upstream)
-	c, rec := newAstraProFailoverContext(t, astraProRequestBody)
+	t.Run("OAuth switches without a second handler retry", func(t *testing.T) {
+		upstream := newAstraProCapturedUpstream(capacityShedHTTPOverloadResponse("10"), astra200())
+		handler := newOpenAIResponsesFailoverTestHandler(t, upstream)
+		c, rec := newAstraProFailoverContext(t, astraProRequestBody)
+		handler.Responses(c)
+		_, accountIDs, _ := upstream.snapshot()
+		require.Equal(t, []int64{1, 2}, accountIDs)
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
 
-	handler.Responses(c)
-
-	_, accountIDs, _ := upstream.snapshot()
-	require.Equal(t, []int64{1, 1}, accountIDs)
-	require.Equal(t, http.StatusOK, rec.Code)
+	t.Run("configured pool retries the same account", func(t *testing.T) {
+		accounts := newOpenAIResponsesDispatchBudgetAccounts(1)
+		accounts[0].Credentials["pool_mode_retry_count"] = 1
+		accounts[0].Credentials["pool_mode_retry_status_codes"] = []any{http.StatusServiceUnavailable}
+		upstream := newAstraProCapturedUpstream(capacityShedHTTPOverloadResponse("10"), astra200())
+		handler := newOpenAIFailoverTestHandlerWithAccounts(t, upstream, accounts)
+		c, rec := newOpenAIResponsesFailoverTestContext(t, nil)
+		handler.Responses(c)
+		_, accountIDs, _ := upstream.snapshot()
+		require.Equal(t, []int64{1, 1}, accountIDs)
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
 }
 
 func TestOpenAIGatewayHandlerResponses_AllAccountsLongOverloadFailsFast503(t *testing.T) {

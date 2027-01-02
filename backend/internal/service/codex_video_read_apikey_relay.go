@@ -138,11 +138,11 @@ func (s *OpenAIGatewayService) prepareOpenAIAPIKeyVideoReadPayload(
 		policyModel = firstNonEmpty(upstreamModel, originalModel)
 	}
 
-	normalizedGPT63, err := normalizeGPT63ResponsesRequest(working, policyModel)
+	maxEffort, _ := openAIReasoningLimitsFromContext(ctx)
+	working, err := normalizeGPTResponsesRequest(working, policyModel, maxEffort)
 	if err != nil {
 		return nil, "", nil, nil, "", err
 	}
-	working = normalizedGPT63
 
 	filteredNone, err := filterOpenAIResponsesNoneReasoningEffortForAccount(account, working)
 	if err != nil {
@@ -602,7 +602,7 @@ func (s *OpenAIGatewayService) forwardOpenAIAPIKeyVideoRead(
 	}
 
 	upstreamStart := time.Now()
-	resp, doErr := s.doOpenAIVideoDirectHTTP(upstreamReq, proxyURL, account, false)
+	resp, doErr := s.doOpenAIVideoDirectHTTP(upstreamReq, proxyURL, account, true)
 	if turnHeaderTimer != nil {
 		turnHeaderTimer.Stop()
 	}

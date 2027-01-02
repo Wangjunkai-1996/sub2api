@@ -40,6 +40,9 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 	account *Account,
 	body []byte,
 ) (*ForwardResult, error) {
+	if foreignResponsesBlocked(ctx, c) {
+		return nil, ErrOpenAIWSReconnectRejected
+	}
 	startTime := time.Now()
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)

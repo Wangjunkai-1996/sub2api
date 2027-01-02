@@ -181,6 +181,28 @@ func (s *GatewayCacheSuite) TestGetSessionAccountID_CorruptedValue() {
 	require.False(s.T(), errors.Is(err, service.ErrStickySessionNotFound), "expected parsing error, not a miss")
 }
 
+// A stale cleanup and a successful failover can arrive in either order.
+func (s *GatewayCacheSuite) TestCompareAndDeleteDuringRebind() {
+	const groupID, oldAccount, newAccount = int64(1), int64(9499), int64(9500)
+	const session = "conditional-cleanup"
+	require.NoError(s.T(), s.cache.SetSessionAccountID(s.ctx, groupID, session, oldAccount, time.Minute))
+	start := make(chan struct{})
+	deleted := make(chan error, 1)
+	go func() {
+		<-start
+		_, err := s.cache.(service.GatewaySessionBindingCompareDeleter).CompareAndDeleteSessionAccountID(s.ctx, groupID, session, oldAccount)
+		deleted <- err
+	}()
+	close(start)
+	bound, err := s.cache.(service.GatewayStickySessionCompareCache).CompareAndBindSessionAccountID(s.ctx, groupID, session, newAccount, []int64{oldAccount}, time.Minute)
+	require.NoError(s.T(), <-deleted)
+	require.NoError(s.T(), err)
+	require.True(s.T(), bound)
+	accountID, err := s.cache.GetSessionAccountID(s.ctx, groupID, session)
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), newAccount, accountID)
+}
+
 func TestGatewayCacheSuite(t *testing.T) {
 	suite.Run(t, new(GatewayCacheSuite))
 }

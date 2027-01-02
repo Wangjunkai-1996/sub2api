@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 
+import { candyAPI } from '@/api/admin/candy'
+import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountsView from '../AccountsView.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import * as accountApi from '@/api/admin/accounts'
@@ -53,7 +55,10 @@ vi.mock('@/api/admin', () => ({
       previewUpstreamGroup,
       update: updateAccount
     },
-    proxies: { getAllWithCount: getAllProxies },
+    proxies: { getOptions: getAllProxies },
+    egressRoutes: {
+      getAssignableCatalog: async () => ({ items: [], capabilities: { mutation_enabled: false } })
+    },
     groups: { getAll: getAllGroups }
   }
 }))
@@ -77,6 +82,7 @@ const DataTableStub = defineComponent({
     <div>
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
+        <slot name="cell-capacity" :row="row" />
         <slot name="cell-status" :row="row" />
         <slot name="cell-schedulable" :row="row" />
         <slot name="cell-groups" :row="row" />
@@ -117,7 +123,6 @@ function mountView(stubActionMenu = true, realUsageCell = false) {
         DataTable: DataTableStub,
         AccountTableActions: { template: `<div><button data-test="manual-refresh" @click="$emit('refresh')">refresh</button><button data-test="open-create" @click="$emit('create')">create</button><slot name="after" /></div>` },
         AccountTableFilters: true,
-        AccountBulkActionsBar: true,
         Pagination: true,
         ConfirmDialog: true,
         AccountActionMenu: stubActionMenu,
@@ -261,7 +266,7 @@ describe('admin AccountsView lite account list', () => {
     await wrapper.get('[data-test="open-create"]').trigger('click')
     await flushPromises()
     expect(getAllProxies).toHaveBeenCalledTimes(3)
-    expect(createModal().props('proxies')).toEqual(refreshed)
+    expect(createModal().props('proxies')).toEqual(refreshed.map(option => ({ ...option, selectable: false })))
     wrapper.unmount()
   })
 
@@ -287,7 +292,7 @@ describe('admin AccountsView lite account list', () => {
     await flushPromises()
     mountLoad.resolve([{ id: 1, name: 'Shared proxy', account_count: 3 }])
     await flushPromises()
-    expect(createModal(wrapper).props('proxies')).toEqual([{ id: 1, name: 'Shared proxy', account_count: 3 }])
+    expect(createModal(wrapper).props('proxies')).toEqual([{ id: 1, name: 'Shared proxy', account_count: 3, selectable: false }])
     wrapper.unmount()
 
     // Mount request is slow; the dialog-open request succeeds first with newer counts.
@@ -302,6 +307,21 @@ describe('admin AccountsView lite account list', () => {
     slowMount.resolve([{ id: 1, name: 'Shared proxy', account_count: 3 }])
     await flushPromises()
     expect(createModal(wrapper).props('proxies')).toEqual([{ id: 1, name: 'Shared proxy', account_count: 4 }])
+    wrapper.unmount()
+  })
+
+  it('discards an older proxy list after the current operator loses access', async () => {
+    let resolveOld!: (options: unknown[]) => void
+    getAllProxies.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve }))
+      .mockRejectedValueOnce({ status: 403 })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="open-create"]').trigger('click')
+    await flushPromises()
+    resolveOld([{ id: 1, account_count: 9, selectable: true }])
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'CreateAccountModal' }).props('proxies')).toEqual([])
     wrapper.unmount()
   })
 
@@ -451,6 +471,139 @@ describe('admin AccountsView lite account list', () => {
     expect(getBatchUsage).toHaveBeenCalledTimes(2)
     expect(getBatchUsage).toHaveBeenCalledWith([42], false)
     expect(getBatchUsage).toHaveBeenCalledWith([43], true)
+    wrapper.unmount()
+  })
+
+  it('keeps the newer forced result and settles pending usage requests on unmount', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(window, 'matchMedia').mockImplementation(() => ({
+      matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    }) as unknown as MediaQueryList)
+    const account = { ...listRow, platform: 'openai', type: 'oauth' }
+    listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    let finishOld!: (data: unknown) => void
+    getBatchUsage.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+    const wrapper = mountView(true, true)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    const cell = wrapper.getComponent({ name: 'AccountUsageCell' })
+    const queue = cell.props('requestBatchedUsage')
+    const usage = { seven_day: { utilization: 72 } }
+    getBatchUsage.mockResolvedValueOnce({ usage: { '42': usage }, errors: {} })
+    const forced = queue(account, { force: true })
+    const joined = queue(account)
+    await vi.advanceTimersByTimeAsync(1)
+    await expect(forced).resolves.toEqual({ usage, error: null })
+    await expect(joined).resolves.toEqual({ usage, error: null })
+    finishOld({ usage: { '42': { seven_day: { utilization: 25 } } }, errors: {} })
+    await flushPromises()
+    expect(cell.props('batchedUsage')).toEqual(usage)
+    await expect(queue(account)).resolves.toEqual({ usage, error: null })
+    const pending = queue(account, { force: true })
+    wrapper.unmount()
+    await expect(pending).resolves.toEqual({ usage: null, error: null })
+    expect(getBatchUsage).toHaveBeenCalledTimes(2)
+  })
+
+  it('confirms a bulk candy stop, keeps busy accounts selected and supports resuming', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
+    const setAuto = vi.spyOn(candyAPI, 'setAuto')
+      .mockResolvedValueOnce({ updated_ids: [42], skipped_ids: [44], busy_ids: [43] })
+      .mockResolvedValueOnce({ updated_ids: [43], skipped_ids: [], busy_ids: [] })
+    const items = [42, 43, 44].map(id => ({ ...listRow, id }))
+    listAccounts.mockResolvedValue({ items, total: 3, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    const bar = wrapper.getComponent(AccountBulkActionsBar)
+    bar.vm.$emit('select-page')
+    await flushPromises()
+    await bar.findAll('button').find(b => b.text().endsWith('candy.stopAuto'))!.trigger('click')
+    expect(confirm).toHaveBeenCalled()
+    expect(setAuto).not.toHaveBeenCalled()
+    await bar.findAll('button').find(b => b.text().endsWith('candy.stopAuto'))!.trigger('click')
+    await flushPromises()
+    expect(setAuto).toHaveBeenCalledWith([42, 43, 44], false)
+    expect(bar.props('selectedIds')).toEqual([43])
+    await bar.findAll('button').find(b => b.text().endsWith('candy.resumeAuto'))!.trigger('click')
+    await flushPromises()
+    expect(setAuto).toHaveBeenLastCalledWith([43], true)
+    expect(bar.props('selectedIds')).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('retains unconfirmed selections after a later candy batch fails across pages', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const ids = Array.from({ length: 1001 }, (_, i) => i + 1)
+    const setAuto = vi.spyOn(candyAPI, 'setAuto')
+      .mockResolvedValueOnce({ updated_ids: ids.slice(0, 500), busy_ids: [], skipped_ids: [] })
+      .mockRejectedValueOnce(new Error('offline'))
+    listAccounts.mockImplementation(async (page, size) => ({
+      items: size === 1000 ? ids.slice((page - 1) * size, page * size).map(id => ({ id })) : [listRow],
+      total: ids.length, pages: Math.ceil(ids.length / size), page, page_size: size
+    }))
+    const wrapper = mountView()
+    await flushPromises()
+    const bar = wrapper.getComponent(AccountBulkActionsBar)
+    bar.vm.$emit('select-all-results')
+    await flushPromises()
+    expect(bar.props('selectedIds')).toEqual(ids)
+    bar.vm.$emit('toggle-candy', false)
+    await flushPromises()
+    expect(setAuto).toHaveBeenCalledTimes(2)
+    expect(setAuto).toHaveBeenLastCalledWith(ids.slice(500, 1000), false)
+    expect(bar.props('selectedIds')).toEqual(ids.slice(500))
+    expect(showError).toHaveBeenCalledWith('admin.accounts.candy.updateFailed')
+    wrapper.unmount()
+  })
+
+  it('refreshes the latest candy check when only the 60-sample window changes', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const checks = Array.from({ length: 60 }, (_, i) => ({ at: 180 * (i + 1), status: 'passed' }))
+    const row = { ...listRow, candy_checks: checks }
+    listAccounts.mockResolvedValue({ items: [row], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('[role="group"]').element.lastElementChild?.className).toContain("bg-emerald")
+    const next = { ...row, candy_checks: [...checks.slice(1), { at: 10980, status: 'calculation', answer: '29' }] }
+    listWithEtag.mockResolvedValue({ notModified: false, etag: 'candy', data: { items: [next], total: 1, pages: 1 } })
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(wrapper.get('[role="group"]').element.lastElementChild?.className).toContain("bg-red")
+    wrapper.unmount()
+  })
+
+  it('refreshes a candy group reassignment received after the check result', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    getAllGroups.mockResolvedValue([{ id: 7, name: 'codex', platform: 'openai' }, { id: 13, name: 'GPT - Plus', platform: 'openai' }])
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('[data-test="account-groups"]').text()).toBe('codex')
+    listWithEtag.mockResolvedValue({ notModified: false, etag: 'groups', data: {
+      items: [{ ...listRow, group_ids: [13] }], total: 1, pages: 1
+    } })
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(wrapper.get('[data-test="account-groups"]').text()).toBe('GPT - Plus')
+    wrapper.unmount()
+  })
+
+  it('refreshes a concurrency observation without a change to the account or live count', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const wrapper = mountView()
+    await flushPromises()
+    for (const recommended of [35, 40, undefined]) {
+      const next = { ...listRow, openai_concurrency: recommended ? { recommended } : undefined }
+      listWithEtag.mockResolvedValue({ notModified: false, etag: String(recommended), data: { items: [next], total: 1, pages: 1 } })
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      expect(wrapper.getComponent({ name: 'AccountCapacityCell' }).props('account').openai_concurrency).toEqual(next.openai_concurrency)
+    }
     wrapper.unmount()
   })
 

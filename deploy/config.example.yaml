@@ -265,19 +265,24 @@ gateway:
   # Grok text Responses first-byte timeout (seconds, 0=disabled; default 120)
   # Grok 文本 Responses 首字节超时时间（秒，0=禁用；默认 120）
   grok_response_header_timeout: 120
-  # Native OpenAI HTTP Responses first semantic output timeout (seconds, 0=disabled)
-  # Includes response-header wait; does not apply to passthrough or WebSocket transports.
+  # General first semantic output timeout (seconds, 0 disables only the general guard; default 120)
+  # Text attempts include response-header wait and use the shorter positive limit, capped at 120 seconds.
   # A timed-out request may already have incurred upstream usage; account failover can therefore duplicate upstream billing.
   # 超时请求可能已产生上游用量；切换账号重试可能导致上游重复计费。
   # Pre-output attempt staging is capped at 8 MiB; overflow fails over without exposing partial SSE data.
   # 首次输出前的单次尝试暂存上限为 8 MiB；溢出时切号且不暴露不完整 SSE 数据。
-  openai_first_output_timeout_seconds: 0
-  # Optional high/xhigh/max override (seconds, 0=use the standard timeout)
-  openai_high_effort_first_output_timeout_seconds: 0
-  # Max account switches after an OpenAI first-output timeout on HTTP /v1/responses (default 1, range 1-3).
-  # Other pre-output failovers there (e.g. stream idle timeout before output) share this budget.
-  # Each extra switch adds one more timeout period to the worst-case wait and records one more account's timeout.
-  # HTTP /v1/responses 首个语义输出超时后最多切换账号次数（默认 1，范围 1-3，出字前空闲超时等共用）；每多换一次，最坏等待时间多一个超时时长，且多记一个账号的超时。
+  openai_first_output_timeout_seconds: 120
+  # Optional high/xhigh/max override (seconds, 0=use the standard timeout; default 600).
+  # Text attempts remain capped at 120 seconds regardless of effort. This override applies to the general guard, including Persistent.
+  openai_high_effort_first_output_timeout_seconds: 600
+  # End-to-end hard budget shared by queueing, upstream attempts, and retries (seconds; default 900).
+  # A value of 0 uses the safe 900-second default and cannot disable this limit.
+  openai_request_budget_seconds: 900
+  # Error retry/account failover eligibility window from request entry (seconds).
+  # 0 derives min(300, effective request budget); set 300 for the normal five-minute retry window.
+  # An attempt that started before this window may continue until the 900-second hard budget.
+  openai_retry_budget_seconds: 300
+  # Native HTTP Responses first-output timeout switches only (1-3), also subject to the request retry budget.
   openai_first_output_timeout_max_switches: 1
   # Max request body size in bytes (default: 256MB)
   # 请求体最大字节数（默认 256MB）
@@ -310,6 +315,11 @@ gateway:
   # Enable Gemini upstream response header debug logs (default: false)
   # 是否开启 Gemini 上游响应头调试日志（默认 false）
   gemini_debug_response_headers: false
+  # Temporary OpenAI gateway HTTP transport diagnostics (standard logs only).
+  # 按需排障：记录 DNS/TCP/TLS、连接获取/复用及首字节耗时；不记录地址、正文或凭据。
+  # 仅覆盖原生 HTTP 出站（不含插件和原生 WS）；总耗时到传输适配器返回，不等同于模型首 token 耗时。
+  # 环境变量 GATEWAY_OPENAI_NETWORK_TRACE_ENABLED=true；改配置后重启生效，排障后关闭。
+  openai_network_trace_enabled: false
   # Maximum TTL (seconds) a Gemini explicit context cache may be created or extended to (default: 86400)
   # Gemini 显式上下文缓存单次可设置的最长有效期（秒，默认 86400）；存储费在创建/延长请求中一次性收取
   gemini_cached_content_max_ttl_seconds: 86400
@@ -433,6 +443,9 @@ gateway:
     allow_store_recovery: false
     # ingress 模式收到 previous_response_not_found 时，自动去掉 previous_response_id 重试一次（默认 true）
     ingress_previous_response_recovery_enabled: true
+    # 沿用原配置名控制 HTTP Responses 的会话归属与工具回执校验。兼容轮仅保护会话写入。
+    # 如需关闭，设置 GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED=false 并重启实例。
+    native_reconnect_enabled: true
     # store=false 且无可复用会话连接时的策略：
     # strict=强制新建连接（隔离优先），adaptive=仅在高风险失败后强制新建，off=尽量复用（性能优先）
     store_disabled_conn_mode: strict
@@ -522,6 +535,12 @@ gateway:
     fallback_error_threshold: 2
     fallback_window_seconds: 60
     fallback_ttl_seconds: 600
+  # 仅为示例。先在所有实例保留试用出口 ID，再给选中的账号新增绑定。撤流期间请保留 ID。
+  # 每个账号默认不接新流。Redis 授权到期时保留原会话，禁止新会话使用试用出口。
+  # openai_responses_trial_route_id: 11
+  # 键为已绑定的出口 ID。值为单进程、同出口并行大上传的共享预算（MiB/s）。
+  # 0 只参与分流。单笔、直连及压缩后不足 1 MiB 的上传不限速。移除此表可关闭新调度。
+  # openai_responses_egress: {"9": 0, "198": 12, "11": 8}
   # OpenAI Responses SSE 代理断流熔断；按 proxy_id 跨账号隔离，仅影响下一次调度。
   # 隔离是偏好而非硬闸：当全部候选账号都在被隔离代理下时自动放行（fail-open），
   # 不会因熔断而返回"无可用账号"。3 秒内的并发断流合并为一次失败事件。

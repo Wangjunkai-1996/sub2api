@@ -76,6 +76,16 @@ func TestBuildContentModerationLogWhere_ErrorExcludesImageSafetyEvidence(t *test
 	require.Contains(t, sql, "l.action NOT IN ('image_safety', 'openai_safety', 'cyber_policy', 'claude_safeguard')")
 }
 
+func TestBuildContentModerationLogWhereSearchesVerifiedIdentity(t *testing.T) {
+	where, args := buildContentModerationLogWhere(service.ContentModerationLogFilter{Search: "verified_newapi_user_id=4835%"})
+
+	require.Contains(t, strings.Join(where, " AND "), "l.error ILIKE $6")
+	require.Len(t, args, 6)
+	for _, arg := range args {
+		require.Equal(t, `%verified\_newapi\_user\_id=4835\%%`, arg)
+	}
+}
+
 func TestContentModerationRepositoryCountFlaggedByUserSince_ExcludesHashBlock(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

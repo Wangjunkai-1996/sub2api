@@ -63,7 +63,13 @@ func (u *wsReplayFailoverUpstream) DoWithTLS(req *http.Request, proxyURL string,
 	return u.Do(req, proxyURL, accountID, accountConcurrency)
 }
 
-func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejected(t *testing.T) {
+func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuation(t *testing.T) {
+	t.Run("opaque history blocks replay", func(t *testing.T) { testReplayAfterContinuation(t, false) })
+	t.Run("self-contained turn can switch accounts", func(t *testing.T) { testReplayAfterContinuation(t, true) })
+}
+
+func testReplayAfterContinuation(t *testing.T, selfContained bool) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
 
@@ -188,9 +194,21 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 	require.NoError(t, err)
 	require.Equal(t, "resp_f1_turn1", gjson.GetBytes(msg, "response.id").String(), string(msg))
 
-	// Turn 2 fails on 9921 with 429 -> current-turn failover replay on 9922.
-	write(c2, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_f1_turn1","input":[{"type":"message","role":"user","content":"turn2"}]}`)
+	// A parent from the seed connection cannot be reconstructed on another account.
+	payload := `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_f1_turn1","input":[{"type":"message","role":"user","content":"turn2"}]}`
+	if selfContained {
+		payload = strings.Replace(payload, `"previous_response_id":"resp_f1_turn1",`, "", 1)
+	}
+	write(c2, payload)
 	msg, err = readUntilTerminal(c2)
+	if !selfContained {
+		require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err))
+		require.ErrorContains(t, err, "cannot be safely replayed")
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		require.Empty(t, upstream.bodies[9922])
+		return
+	}
 	require.NoError(t, err, "connection closed instead of replaying on replacement account")
 	require.Equal(t, "response.completed", gjson.GetBytes(msg, "type").String(), string(msg))
 	require.Equal(t, "resp_f1_replayed", gjson.GetBytes(msg, "response.id").String())

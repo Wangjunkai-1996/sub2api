@@ -44,8 +44,11 @@ vi.mock('@/api/admin', () => ({
       probeUpstreamBillingBatch,
       toggleSchedulable: vi.fn()
     },
+    egressRoutes: {
+      getAssignableCatalog: async () => ({ items: [], capabilities: { mutation_enabled: false } })
+    },
     proxies: {
-      getAllWithCount: getAllProxies
+      getOptions: getAllProxies
     },
     groups: {
       getAll: getAllGroups

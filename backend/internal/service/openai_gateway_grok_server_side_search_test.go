@@ -165,7 +165,7 @@ func TestGrokServerSideSearchCountsEveryPrefixAndKeepsClientTools(t *testing.T) 
 // call: it is emitted as a tool call and is not a Grok search to bill.
 func TestServerSideSearchRuleAppliesOnlyToGrokAccounts(t *testing.T) {
 	openAIAccounts := map[string]*Account{
-		"openai oauth": {ID: 1, Name: "openai-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+		"openai oauth": {ID: 1, Status: StatusActive, Name: "openai-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
 			Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"}},
 		"openai apikey": rawChatCompletionsTestAccount(),
 	}

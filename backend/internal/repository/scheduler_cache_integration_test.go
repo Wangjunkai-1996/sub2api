@@ -181,3 +181,28 @@ func TestSchedulerCacheGroupLifecycleLeaseOwnerAndTTLIntegration(t *testing.T) {
 	require.True(t, third.ValidFor(groupID))
 	require.NoError(t, cache.ReleaseGroupLifecycleLease(ctx, third))
 }
+
+func TestSchedulerRepeatedWriteAndPlatformInvalidationIntegration(t *testing.T) {
+	ctx := context.Background()
+	rdb := testRedis(t)
+	cache := NewSchedulerCache(rdb).(*schedulerCache)
+	accounts := []service.Account{{ID: 37, Platform: service.PlatformGemini, Name: "steady"}}
+	revisionKey := schedulerAccountMetaRevisionKeyForPlatform(service.PlatformGemini)
+	ids, err := cache.writeAccountIDs(ctx, accounts)
+	require.NoError(t, err)
+	require.Equal(t, []int64{37}, ids)
+	before, err := rdb.Get(ctx, revisionKey).Result()
+	require.NoError(t, err)
+	ids, err = cache.writeAccountIDs(ctx, accounts)
+	require.NoError(t, err)
+	require.Equal(t, []int64{37}, ids)
+	after, err := rdb.Get(ctx, revisionKey).Result()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	accounts[0].Platform = service.PlatformOpenAI
+	_, err = cache.writeAccountIDs(ctx, accounts)
+	require.NoError(t, err)
+	global, err := rdb.Get(ctx, schedulerAccountMetaRevisionKey).Result()
+	require.NoError(t, err)
+	require.NotEmpty(t, global)
+}

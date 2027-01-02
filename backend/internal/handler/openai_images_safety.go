@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -20,15 +21,7 @@ func (h *OpenAIGatewayHandler) recordOpenAIImagesSafetyRefusal(c *gin.Context, a
 	// 在 gin.Context 回收前把需要的值拍成标量。
 	// request_id 取 context 中网关自己的 ID（与运维错误日志、转发前审核日志同源）：
 	// 响应头里的 X-Request-Id 属于可透传头，可能已被上游的 x-request-id 覆盖。
-	requestID := ""
-	if c.Request != nil {
-		requestID = contentModerationRequestID(c.Request.Context())
-	}
-	if requestID == "" {
-		requestID = c.Writer.Header().Get("X-Request-Id")
-	}
 	in := service.ImageSafetyRecordInput{
-		RequestID:         requestID,
 		Endpoint:          GetInboundEndpoint(c),
 		Model:             model,
 		Prompt:            prompt,
@@ -37,6 +30,17 @@ func (h *OpenAIGatewayHandler) recordOpenAIImagesSafetyRefusal(c *gin.Context, a
 		UpstreamCode:      upErr.Code,
 		UpstreamMessage:   upErr.Message,
 		UpstreamRequestID: upErr.UpstreamRequestID,
+	}
+	if c.Request != nil {
+		ctx := c.Request.Context()
+		in.RequestID = contentModerationRequestID(ctx)
+		in.NewAPIOrigin, _ = ctx.Value(ctxkey.NewAPIOrigin).(string)
+		in.NewAPIUserID, _ = ctx.Value(ctxkey.NewAPIUserID).(int64)
+		in.NewAPITokenID, _ = ctx.Value(ctxkey.NewAPITokenID).(int64)
+		in.NewAPIRequestID, _ = ctx.Value(ctxkey.NewAPIRequestID).(string)
+	}
+	if in.RequestID == "" {
+		in.RequestID = c.Writer.Header().Get("X-Request-Id")
 	}
 	if apiKey != nil {
 		in.APIKeyID = apiKey.ID

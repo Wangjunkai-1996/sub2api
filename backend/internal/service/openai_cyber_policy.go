@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -21,15 +22,20 @@ var errOpenAICyberPolicyForwarded = errors.New("openai cyber_policy forwarded to
 
 // CyberPolicyMark 记录一次 cyber_policy（或同口径处置的 claude_safeguard）硬阻断/安全拒答的上游证据。
 type CyberPolicyMark struct {
-	Code           string // 默认 "cyber_policy"；Claude Safeguard 可为 "claude_safeguard" / "refusal"
-	Action         string // 默认 ContentModerationActionCyberPolicy；Claude 为 ContentModerationActionClaudeSafeguard
-	Category       string // 默认 EffectiveAction()；可带子分类如 "claude_safeguard:cyber" / "refusal:cyber"
-	Provider       string // 默认 "openai"；Claude 填 account.Platform
-	Message        string // 上游 error.message 或拒答说明
-	Body           string // 上游 response.failed / 400 / refusal 原始响应片段（未脱敏，落库前统一脱敏）
-	UpstreamStatus int    // 上游 HTTP 状态（流式/refusal=200，非流式=400）
-	UpstreamInTok  int    // 上游已报 input tokens（如有）
-	UpstreamOutTok int    // 上游已报 output tokens（如有）
+	Code           string    // 默认 "cyber_policy"；Claude Safeguard 可为 "claude_safeguard" / "refusal"
+	Action         string    // 默认 ContentModerationActionCyberPolicy；Claude 为 ContentModerationActionClaudeSafeguard
+	Category       string    // 默认 EffectiveAction()；可带子分类如 "claude_safeguard:cyber" / "refusal:cyber"
+	Provider       string    // 默认 "openai"；Claude 填 account.Platform
+	Message        string    // 上游 error.message 或拒答说明
+	Body           string    // 上游 response.failed / 400 / refusal 原始响应片段（未脱敏，落库前统一脱敏）
+	UpstreamStatus int       // 上游 HTTP 状态（流式/refusal=200，非流式=400）
+	UpstreamInTok  int       // 上游已报 input tokens（如有）
+	UpstreamOutTok int       // 上游已报 output tokens（如有）
+	ObservedAt     time.Time // 首次识别该真实上游事件的时间，用于生成稳定的事件指纹
+}
+
+func (m *CyberPolicyMark) IsSessionBlocked() bool {
+	return m != nil && isOpenAISessionBlockedCyberPolicyMessage(m.Message)
 }
 
 // EffectiveAction 返回风控日志使用的 action（缺省回退 "cyber_policy"）。
@@ -95,6 +101,9 @@ func MarkOpsCyberPolicy(c *gin.Context, mark CyberPolicyMark) {
 	mark.Provider = strings.TrimSpace(mark.Provider)
 	mark.Message = strings.TrimSpace(mark.Message)
 	mark.Body = strings.TrimSpace(mark.Body)
+	if mark.ObservedAt.IsZero() {
+		mark.ObservedAt = time.Now().UTC()
+	}
 	c.Set(opsCyberPolicyKey, &mark)
 }
 
@@ -172,4 +181,37 @@ func markOpenAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus i
 	}
 	MarkOpsCyberPolicy(c, mark)
 	return true
+}
+
+// OpenAISessionBlockedReason distinguishes a permanently invalid upstream
+// conversation from an ordinary request-level cyber-policy rejection.
+const OpenAISessionBlockedReason = GatewayFailureReason("openai_session_blocked")
+
+func isOpenAISessionBlockedCyberPolicyMessage(message string) bool {
+	normalized := strings.ToLower(strings.Join(strings.Fields(message), " "))
+	if normalized == "" {
+		return false
+	}
+
+	englishSessionBlocked := strings.Contains(normalized, "session") &&
+		(strings.Contains(normalized, "blocked") || strings.Contains(normalized, "disabled"))
+	englishCyberPolicy := strings.Contains(normalized, "cyber-security policy") ||
+		strings.Contains(normalized, "cyber security policy") ||
+		strings.Contains(normalized, "cybersecurity policy")
+	englishNewSession := strings.Contains(normalized, "start a new session") ||
+		strings.Contains(normalized, "create a new session") ||
+		strings.Contains(normalized, "begin a new session")
+	if englishSessionBlocked && englishCyberPolicy && englishNewSession {
+		return true
+	}
+
+	chineseSessionBlocked := strings.Contains(normalized, "会话") &&
+		(strings.Contains(normalized, "屏蔽") || strings.Contains(normalized, "封禁") ||
+			strings.Contains(normalized, "阻止") || strings.Contains(normalized, "拦截"))
+	return chineseSessionBlocked && strings.Contains(normalized, "网络安全策略") && strings.Contains(normalized, "新会话")
+}
+
+func isOpenAISessionBlockedCyberPolicy(payload []byte) bool {
+	hit, _, message := detectOpenAICyberPolicy(payload)
+	return hit && isOpenAISessionBlockedCyberPolicyMessage(message)
 }

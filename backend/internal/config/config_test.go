@@ -142,6 +142,33 @@ func TestLoadImageTaskResultTTLSupportsDefaultAndEnvironmentOverride(t *testing.
 	})
 }
 
+func TestLoadOpenAINetworkTraceConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+		file string
+		want bool
+	}{
+		{name: "disabled by default"},
+		{name: "enabled by environment", env: "true", want: true},
+		{name: "enabled by config", file: "gateway:\n  openai_network_trace_enabled: true\n", want: true},
+		{name: "environment can disable", env: "false", file: "gateway:\n  openai_network_trace_enabled: true\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("GATEWAY_OPENAI_NETWORK_TRACE_ENABLED", tc.env)
+			if tc.file != "" {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(tc.file), 0o600))
+				t.Setenv("CONFIG_FILE", path)
+			}
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.OpenAINetworkTraceEnabled)
+		})
+	}
+}
+
 func TestLoadDefaultMinOutputTokens(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()
@@ -176,6 +203,16 @@ func TestLoadGeminiSameAccountRetries(t *testing.T) {
 	cfg, err = Load()
 	require.NoError(t, err)
 	require.Zero(t, cfg.Gateway.MaxSameAccountRetriesGemini)
+}
+
+func TestLoadNewAPIAttributionFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_NEWAPI_ATTRIBUTION_ORIGINS", "https://relay.example.com,https://relay-backup.example.com")
+	t.Setenv("GATEWAY_NEWAPI_ATTRIBUTION_SECRET", strings.Repeat("a", 32))
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []string{"https://relay.example.com", "https://relay-backup.example.com"}, cfg.Gateway.NewAPIAttribution.Origins)
+	require.Equal(t, strings.Repeat("a", 32), cfg.Gateway.NewAPIAttribution.Secret)
 }
 
 func TestValidateMinOutputTokensMinimum(t *testing.T) {
@@ -615,24 +652,59 @@ func TestLoadDefaultSchedulingConfig(t *testing.T) {
 	}
 }
 
-func TestLoadDefaultOpenAIFirstOutputTimeoutsDisabled(t *testing.T) {
+func TestLoadDefaultOpenAIResponseTimeouts(t *testing.T) {
 	resetViperWithJWTSecret(t)
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	require.Zero(t, cfg.Gateway.OpenAIFirstOutputTimeoutSeconds)
-	require.Zero(t, cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds)
+	require.Equal(t, 120, cfg.Gateway.OpenAIFirstOutputTimeoutSeconds)
+	require.Equal(t, 600, cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds)
+	require.Equal(t, 900, cfg.Gateway.OpenAIRequestBudgetSeconds)
+	require.Equal(t, 0, cfg.Gateway.OpenAIRetryBudgetSeconds)
 }
 
 func TestLoadOpenAIFirstOutputTimeoutsFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_FIRST_OUTPUT_TIMEOUT_SECONDS", "90")
 	t.Setenv("GATEWAY_OPENAI_HIGH_EFFORT_FIRST_OUTPUT_TIMEOUT_SECONDS", "240")
+	t.Setenv("GATEWAY_OPENAI_REQUEST_BUDGET_SECONDS", "180")
+	t.Setenv("GATEWAY_OPENAI_RETRY_BUDGET_SECONDS", "120")
 
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, 90, cfg.Gateway.OpenAIFirstOutputTimeoutSeconds)
 	require.Equal(t, 240, cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds)
+	require.Equal(t, 180, cfg.Gateway.OpenAIRequestBudgetSeconds)
+	require.Equal(t, 120, cfg.Gateway.OpenAIRetryBudgetSeconds)
+}
+
+func TestValidateOpenAIBudgetCompatibility(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	// Zero hard budget is a safe 900-second default, so the derived retry window is valid.
+	cfg.Gateway.OpenAIRequestBudgetSeconds = 0
+	cfg.Gateway.OpenAIRetryBudgetSeconds = 300
+	require.NoError(t, cfg.Validate())
+
+	cfg.Gateway.OpenAIRequestBudgetSeconds = 900
+	cfg.Gateway.OpenAIRetryBudgetSeconds = 600
+	require.NoError(t, cfg.Validate())
+
+	cfg.Gateway.OpenAIRequestBudgetSeconds = 180
+	cfg.Gateway.OpenAIRetryBudgetSeconds = 0
+	require.NoError(t, cfg.Validate())
+
+	cfg.Gateway.OpenAIRetryBudgetSeconds = 181
+	require.ErrorContains(t, cfg.Validate(), "gateway.openai_retry_budget_seconds")
+}
+
+func TestEffectiveOpenAIBudgets(t *testing.T) {
+	require.Equal(t, 900, (GatewayConfig{}).EffectiveOpenAIRequestBudgetSeconds())
+	require.Equal(t, 300, (GatewayConfig{}).EffectiveOpenAIRetryBudgetSeconds())
+	require.Equal(t, 180, (GatewayConfig{OpenAIRequestBudgetSeconds: 180}).EffectiveOpenAIRetryBudgetSeconds())
+	require.Equal(t, 120, (GatewayConfig{OpenAIRequestBudgetSeconds: 180, OpenAIRetryBudgetSeconds: 120}).EffectiveOpenAIRetryBudgetSeconds())
 }
 
 func TestValidateOpenAIFirstOutputTimeoutMinimum(t *testing.T) {
@@ -691,12 +763,15 @@ func TestValidateOpenAIFirstOutputTimeoutMaxSwitches(t *testing.T) {
 
 func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	resetViperWithJWTSecret(t)
+	t.Setenv("KKAI_WS_ROUTE_MODE", "")
+	t.Setenv("GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED", "")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
 
+	require.True(t, cfg.Gateway.OpenAIWS.NativeReconnectEnabled)
 	if !cfg.Gateway.OpenAIWS.Enabled {
 		t.Fatalf("Gateway.OpenAIWS.Enabled = false, want true")
 	}
@@ -808,6 +883,57 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	}
 }
 
+func TestLoadOpenAIWSNativeReconnectOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name, fileValue, envValue string
+		want                      bool
+	}{
+		{"disabled by config", "false", "", false},
+		{"disabled by env", "true", "false", false},
+		{"enabled by env", "false", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("KKAI_WS_ROUTE_MODE", "")
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			yaml := "gateway:\n  openai_ws:\n    native_reconnect_enabled: " + tc.fileValue + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(yaml), 0600))
+			t.Setenv("CONFIG_FILE", path)
+			t.Setenv("GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED", tc.envValue)
+
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.OpenAIWS.NativeReconnectEnabled)
+		})
+	}
+}
+
+func TestLoadOpenAIWSHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		mode, override string
+		enabled        bool
+	}{
+		{"compat", "true", false},
+		{"native", "", true},
+		{"native", "false", false},
+		{"unknown", "", false},
+	} {
+		t.Run(tc.mode+tc.override, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("KKAI_WS_ROUTE_MODE", tc.mode)
+			t.Setenv("GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED", tc.override)
+			cfg, err := LoadForBootstrap()
+			if tc.mode == "unknown" {
+				require.ErrorContains(t, err, "KKAI_WS_ROUTE_MODE")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, cfg.Gateway.OpenAIWS.NativeRouteManaged)
+			require.Equal(t, tc.enabled, cfg.Gateway.OpenAIWS.NativeReconnectEnabled)
+		})
+	}
+}
+
 func TestLoadOpenAIWSClientFirstMessageTimeoutFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_WS_CLIENT_FIRST_MESSAGE_TIMEOUT_SECONDS", "120")
@@ -864,6 +990,7 @@ func TestLoadDefaultOpenAIHTTP2Enabled(t *testing.T) {
 	require.True(t, cfg.Gateway.OpenAIHTTP2.Enabled)
 	require.True(t, cfg.Gateway.OpenAIHTTP2.AllowProxyFallbackToHTTP1)
 	require.False(t, cfg.Gateway.OpenAIProxyStreamCircuit.Disabled)
+	require.Empty(t, cfg.Gateway.OpenAIProxyStreamCircuit.PressureFile)
 	require.Equal(t, 2, cfg.Gateway.OpenAIProxyStreamCircuit.FailureThreshold)
 	require.Equal(t, 60, cfg.Gateway.OpenAIProxyStreamCircuit.WindowSeconds)
 	require.Equal(t, 600, cfg.Gateway.OpenAIProxyStreamCircuit.TTLSeconds)
@@ -872,6 +999,7 @@ func TestLoadDefaultOpenAIHTTP2Enabled(t *testing.T) {
 func TestLoadOpenAIProxyStreamCircuitFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_PROXY_STREAM_CIRCUIT_DISABLED", "true")
+	t.Setenv("GATEWAY_OPENAI_PROXY_STREAM_CIRCUIT_PRESSURE_FILE", "/run/kkai-egress-pressure/snapshot.json")
 	t.Setenv("GATEWAY_OPENAI_PROXY_STREAM_CIRCUIT_FAILURE_THRESHOLD", "3")
 	t.Setenv("GATEWAY_OPENAI_PROXY_STREAM_CIRCUIT_WINDOW_SECONDS", "90")
 	t.Setenv("GATEWAY_OPENAI_PROXY_STREAM_CIRCUIT_TTL_SECONDS", "420")
@@ -879,6 +1007,7 @@ func TestLoadOpenAIProxyStreamCircuitFromEnv(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.True(t, cfg.Gateway.OpenAIProxyStreamCircuit.Disabled)
+	require.Equal(t, "/run/kkai-egress-pressure/snapshot.json", cfg.Gateway.OpenAIProxyStreamCircuit.PressureFile)
 	require.Equal(t, 3, cfg.Gateway.OpenAIProxyStreamCircuit.FailureThreshold)
 	require.Equal(t, 90, cfg.Gateway.OpenAIProxyStreamCircuit.WindowSeconds)
 	require.Equal(t, 420, cfg.Gateway.OpenAIProxyStreamCircuit.TTLSeconds)
@@ -2216,6 +2345,34 @@ func TestValidateConfigErrors(t *testing.T) {
 			wantErr: "gateway.openai_high_effort_first_output_timeout_seconds",
 		},
 		{
+			name:    "gateway openai request budget below minimum",
+			mutate:  func(c *Config) { c.Gateway.OpenAIRequestBudgetSeconds = 59 },
+			wantErr: "gateway.openai_request_budget_seconds",
+		},
+		{
+			name:    "gateway openai request budget too large",
+			mutate:  func(c *Config) { c.Gateway.OpenAIRequestBudgetSeconds = 901 },
+			wantErr: "gateway.openai_request_budget_seconds",
+		},
+		{
+			name:    "gateway openai retry budget too large",
+			mutate:  func(c *Config) { c.Gateway.OpenAIRetryBudgetSeconds = 601 },
+			wantErr: "gateway.openai_retry_budget_seconds",
+		},
+		{
+			name:    "gateway openai retry budget below minimum",
+			mutate:  func(c *Config) { c.Gateway.OpenAIRetryBudgetSeconds = 59 },
+			wantErr: "gateway.openai_retry_budget_seconds",
+		},
+		{
+			name: "gateway openai retry budget exceeds hard budget",
+			mutate: func(c *Config) {
+				c.Gateway.OpenAIRequestBudgetSeconds = 180
+				c.Gateway.OpenAIRetryBudgetSeconds = 181
+			},
+			wantErr: "gateway.openai_retry_budget_seconds",
+		},
+		{
 			name:    "gateway max idle conns",
 			mutate:  func(c *Config) { c.Gateway.MaxIdleConns = 0 },
 			wantErr: "gateway.max_idle_conns",
@@ -3106,4 +3263,71 @@ func TestGetServerShutdownHardTimeout(t *testing.T) {
 		t.Setenv("SERVER_SHUTDOWN_TIMEOUT_SECONDS", "")
 		require.Equal(t, 60*time.Second, GetServerShutdownHardTimeout())
 	})
+}
+
+func TestOpenAIHTTP2RoutePolicy(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	viper.Set("gateway.openai_http2.http1_route_ids", []int64{41})
+	viper.Set("gateway.openai_http2.recovery_route_ids", []int64{42})
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []int64{41}, cfg.Gateway.OpenAIHTTP2.HTTP1RouteIDs)
+	require.Equal(t, []int64{42}, cfg.Gateway.OpenAIHTTP2.RecoveryRouteIDs)
+	for _, ids := range [][]int64{{0}, {-1}, {41}, {42, 42}} {
+		cfg.Gateway.OpenAIHTTP2.RecoveryRouteIDs = ids
+		require.ErrorContains(t, cfg.Validate(), "gateway.openai_http2")
+	}
+}
+
+func TestResponsesEgressConfig(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`gateway:
+  openai_responses_trial_route_id: 11
+  openai_responses_egress:
+    "9": 0
+    "198": 12
+    "11": 8
+  openai_http2:
+    http1_route_ids: [198, 11]
+`), 0600))
+	t.Setenv("CONFIG_FILE", path)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, map[int64]int{9: 0, 198: 12, 11: 8}, cfg.Gateway.OpenAIResponsesEgress)
+	require.Equal(t, []int64{198, 11}, cfg.Gateway.OpenAIHTTP2.HTTP1RouteIDs)
+	require.EqualValues(t, 11, cfg.Gateway.OpenAIResponsesTrialRouteID)
+	for _, bad := range []map[int64]int{{0: 1}, {12: -1}, {12: 1025}} {
+		cfg.Gateway.OpenAIResponsesEgress = bad
+		require.ErrorContains(t, cfg.Validate(), "openai_responses_egress")
+	}
+	cfg.Gateway.OpenAIResponsesTrialRouteID = -1
+	require.ErrorContains(t, cfg.Validate(), "openai_responses_trial_route_id")
+}
+
+func TestResponsesTrialEnvironment(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_HTTP2_HTTP1_ROUTE_IDS", "198,11")
+	t.Setenv("GATEWAY_OPENAI_RESPONSES_TRIAL_ROUTE_ID", "11")
+	t.Setenv("GATEWAY_OPENAI_RESPONSES_EGRESS", `{"9":0,"198":0,"11":0}`)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []int64{198, 11}, cfg.Gateway.OpenAIHTTP2.HTTP1RouteIDs)
+	require.EqualValues(t, 11, cfg.Gateway.OpenAIResponsesTrialRouteID)
+	require.Equal(t, map[int64]int{9: 0, 198: 0, 11: 0}, cfg.Gateway.OpenAIResponsesEgress)
+	for _, invalid := range []string{"malformed", "null", "[]"} {
+		t.Setenv("GATEWAY_OPENAI_RESPONSES_EGRESS", invalid)
+		_, err = Load()
+		require.ErrorContains(t, err, "GATEWAY_OPENAI_RESPONSES_EGRESS")
+	}
+	t.Setenv("GATEWAY_OPENAI_RESPONSES_EGRESS", "{}")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Empty(t, cfg.Gateway.OpenAIResponsesEgress)
+	require.EqualValues(t, 11, cfg.Gateway.OpenAIResponsesTrialRouteID)
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("gateway:\n  openai_responses_egress: {11: 3}\n"), 0600))
+	t.Setenv("CONFIG_FILE", file)
+	_, err = Load()
+	require.ErrorContains(t, err, "conflicts with config file")
 }

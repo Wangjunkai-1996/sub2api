@@ -23,6 +23,67 @@ type openAIWSSlowPongCaptureConn struct {
 	pings atomic.Int32
 }
 
+type openAIWSUncertainConn struct {
+	*openAIWSCaptureConn
+	writeErr, readErr error
+}
+
+func (c *openAIWSUncertainConn) WriteJSON(ctx context.Context, payload any) error {
+	if err := c.openAIWSCaptureConn.WriteJSON(ctx, payload); err != nil {
+		return err
+	}
+	return c.writeErr
+}
+
+func (c *openAIWSUncertainConn) ReadMessage(ctx context.Context) ([]byte, error) {
+	if c.readErr != nil {
+		return nil, c.readErr
+	}
+	return c.openAIWSCaptureConn.ReadMessage(ctx)
+}
+
+func TestWSIngressNoRetryAfterPossibleWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		writeErr, readErr error
+	}{
+		{"first read EOF", nil, nil},
+		{"first read timeout", nil, context.DeadlineExceeded},
+		{"ambiguous write", errors.New("write completion unknown"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newWSFailLoudTestConfig()
+			first := &openAIWSUncertainConn{&openAIWSCaptureConn{}, tc.writeErr, tc.readErr}
+			second := &openAIWSCaptureConn{}
+			dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{first, second}}
+			pool := newOpenAIWSConnPool(cfg)
+			t.Cleanup(pool.Close)
+			pool.setClientDialerForTest(dialer)
+			svc := &OpenAIGatewayService{cfg: cfg, cache: &stubGatewayCache{}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector(), openaiWSPool: pool}
+			account := &Account{
+				ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 2, Status: StatusActive, Schedulable: true,
+				Extra:          map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+				SelectedEgress: &ResolvedAccountEgress{BindingID: "1:7", RouteID: 7},
+			}
+			server, done := startWSIngressTestServer(t, svc, account)
+			client := dialOpenAIWSExecutionScopeClient(t, server.URL, "thread")
+			defer client.CloseNow()
+			writeOpenAIWSExecutionScopeRequest(t, client, `{"type":"response.create","model":"gpt-5.4","store":false,"input":[{"role":"user","content":"synthetic"}]}`)
+			select {
+			case err := <-done:
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.NotErrorAs(t, err, &failover)
+			case <-time.After(5 * time.Second):
+				t.Fatal("ingress did not close after transport failure")
+			}
+			require.Len(t, first.writes, 1)
+			require.Empty(t, second.writes)
+			require.Equal(t, 1, dialer.DialCount())
+		})
+	}
+}
+
 func (c *openAIWSSlowPongCaptureConn) Ping(ctx context.Context) error {
 	c.pings.Add(1)
 	timer := time.NewTimer(c.delay)
@@ -162,7 +223,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreflightPingTol
 	require.Equal(t, 1, dialer.DialCount(), "预检 ping 慢于 2 秒不应换连")
 }
 
-// 场景：池内两条空闲连接同批陈旧（首读即失败）。首轮拿到其一失败后重试，
+// 场景：池内两条空闲连接同批陈旧（写入前已关闭）。首轮拿到其一失败后重试，
 // 重试必须新建连接，而不是再从池里拿另一条同样陈旧的连接。
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_TurnRetryForcesFreshConn(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -182,13 +243,13 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_TurnRetryForcesF
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
-	// 首会话用完 events 后归还池内，再次借出时首读即 EOF，等价于上游已判死的空闲连接。
-	staleA := &openAIWSCaptureConn{
+	// 首会话归还的连接在下一帧写入前明确关闭，换连不会重复发送。
+	staleA := &openAIWSWriteFailAfterFirstTurnConn{
 		events: [][]byte{
 			[]byte(`{"type":"response.completed","response":{"id":"resp_retry_first","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`),
 		},
 	}
-	staleB := &openAIWSCaptureConn{}
+	staleB := &openAIWSWriteFailAfterFirstTurnConn{failOnWrite: true}
 	fresh := &openAIWSCaptureConn{
 		events: [][]byte{
 			[]byte(`{"type":"response.completed","response":{"id":"resp_retry_fresh","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`),
@@ -312,7 +373,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_TurnRetryForcesF
 
 	runSingleTurnSession("resp_retry_fresh")
 
-	require.Equal(t, 2, dialer.DialCount(), "首读失败后的重试应新建连接")
+	require.Equal(t, 2, dialer.DialCount(), "写入前连接关闭后的重试应新建连接")
 	fresh.mu.Lock()
 	freshWrites := len(fresh.writes)
 	fresh.mu.Unlock()
