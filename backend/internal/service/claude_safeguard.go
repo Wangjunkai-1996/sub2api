@@ -203,8 +203,8 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 	// A Claude alias on an OpenAI relay can receive OpenAI's tentative
 	// invalid_prompt warning. Leave it to the log-only OpenAI path unless
 	// the payload independently identifies a Claude safeguard.
-	if (lowerCode == "invalid_prompt" || lowerType == "invalid_prompt") &&
-		strings.Contains(lowerMsg, "flagged as potentially violating our usage policy") &&
+	// Relays may omit or replace the original error code.
+	if strings.Contains(lowerMsg, "flagged as potentially violating our usage policy") &&
 		!isUnambiguousClaudeSafeguardPayload(statusCode, payload) {
 		return false, "", ""
 	}
