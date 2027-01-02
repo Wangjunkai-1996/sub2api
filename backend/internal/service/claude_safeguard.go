@@ -178,6 +178,8 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 		return true, cat, msg
 	}
 
+	// invalid_prompt also covers malformed requests. Require independent
+	// policy evidence from the category, type or message before marking it.
 	switch {
 	case lowerCode == "content_filter" || lowerCode == "contentfilter" || lowerCode == "guardrail_intervened" || strings.Contains(lowerCode, "content_filter"):
 		return true, ContentModerationActionClaudeSafeguard + ":content_filter", msg
@@ -188,7 +190,6 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 		lowerCode == "safeguards" ||
 		lowerCode == "refusal" ||
 		lowerCode == "moderation_blocked" ||
-		lowerCode == "invalid_prompt" ||
 		strings.Contains(lowerCode, "safeguard") ||
 		strings.Contains(lowerCode, "content_policy") ||
 		strings.Contains(lowerCode, "policy_violation") ||
@@ -197,6 +198,14 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 	}
 
 	if lowerMsg == "" {
+		return false, "", ""
+	}
+	// A Claude alias on an OpenAI relay can receive OpenAI's tentative
+	// invalid_prompt warning. Leave it to the log-only OpenAI path unless
+	// the payload independently identifies a Claude safeguard.
+	if (lowerCode == "invalid_prompt" || lowerType == "invalid_prompt") &&
+		strings.Contains(lowerMsg, "flagged as potentially violating our usage policy") &&
+		!isUnambiguousClaudeSafeguardPayload(statusCode, payload) {
 		return false, "", ""
 	}
 	for _, marker := range claudeSafeguardMessageMarkers {
