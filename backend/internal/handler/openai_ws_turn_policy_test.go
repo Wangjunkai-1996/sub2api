@@ -57,3 +57,11 @@ func TestWSTurnChannelSessionAndAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestWSRetryStopsAfterAccountDisabled(t *testing.T) {
+	runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+		ingressMode:            service.OpenAIWSIngressModeCtxPool,
+		firstPayload:           `{"type":"response.create","model":"gpt-5.4","input":"first"}`,
+		disableOnCapacityError: true, closeStatus: coderws.StatusTryAgainLater, closeReason: "account unavailable",
+	})
+}
