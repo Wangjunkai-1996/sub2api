@@ -85,12 +85,9 @@ func wrapOpenAIWSFallback(reason string, err error) error {
 
 // OpenAIWSClientCloseError 表示应以指定 WebSocket close code 主动关闭客户端连接的错误。
 type OpenAIWSClientCloseError struct {
-	// Positive only for a local routing refusal before the first write of this
-	// create. Never derive this from a close code or an upstream error message.
-	NotSentTurn int
-	statusCode  coderws.StatusCode
-	reason      string
-	err         error
+	statusCode coderws.StatusCode
+	reason     string
+	err        error
 }
 
 type openAIWSIngressTurnError struct {
@@ -174,11 +171,8 @@ func isOpenAIWSIngressTurnRetryable(err error) bool {
 	if turnErr.wroteDownstream {
 		return false
 	}
-	if turnErr.stage == "read_reused_upstream" {
-		return isOpenAIUpstreamConnectionResetError(turnErr.cause)
-	}
-	// On fresh or managed connections the local closed-lease error is
-	// the only proof that the frame never reached the writer.
+	// Only a local closed-lease error proves that the frame did not
+	// reach the writer.
 	return turnErr.stage == "write_upstream" && errors.Is(turnErr.cause, errOpenAIWSConnClosed)
 }
 
@@ -246,8 +240,6 @@ func (e *OpenAIWSClientCloseError) Reason() string {
 
 // OpenAIWSIngressHooks 定义入站 WS 每个 turn 的生命周期回调。
 type OpenAIWSIngressHooks struct {
-	// RetryAttempt includes same-account retries and later-turn failover payloads.
-	RetryAttempt  bool
 	BridgeHistory *ResponsesWSBridgeHistory
 	// ClientLifecycleContext is the request context before an ingress lease
 	// adds its independent cancellation signal. Downstream writes bind to it

@@ -132,13 +132,6 @@ func TestResponsesContinuationPolicy(t *testing.T) {
 				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(bad))
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 			}
-			if test.prior == wsPinnedReason {
-				f.exhaust()
-				_, sel, err := f.selectWS(t, f.request("GET"), next)
-				require.Error(t, err)
-				require.Nil(t, sel)
-				require.Equal(t, unchanged, f.cache.route)
-			}
 		})
 	}
 	for name, item := range map[string]string{
@@ -222,88 +215,15 @@ func TestResponsesRefusalBoundaries(t *testing.T) {
 	}
 }
 
-func TestResponsesContinuationTransport(t *testing.T) {
-	for _, mode := range []string{"strict", "session", "bridge", "native", "interrupted", "stopped", "affinity", "different_egress"} {
-		t.Run(mode, func(t *testing.T) {
-			f, first := startResponsesContinuation(t, wsPinnedReason)
-			second := continueOnOriginal(t, f, first)
-			ctx, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(second))
-			require.NoError(t, err)
-			r := openAIWSReconnectFromContext(ctx)
-			require.False(t, r.canMove())
-			require.True(t, r.history.pinnedOnly)
-			old := f.cache.route
-			guard, err := f.svc.readNativeWSRoute(ctx, r.store, r.key, old.bindingID())
-			require.NoError(t, err)
-			require.True(t, old.pinnedHistory())
-			switch mode {
-			case "affinity":
-				require.ErrorIs(t, r.store.updateSharedSessionRoute(ctx, f.group, r.key.sessionHash, old.bindingID(), 0, time.Minute), ErrOpenAIWSReconnectRejected)
-			case "different_egress":
-				require.False(t, r.allowsTarget("901:43"))
-				require.False(t, r.allowsTarget("902:43"))
-			case "strict", "session", "bridge":
-				require.ErrorIs(t, guard.claim(ctx, mode), ErrOpenAIWSReconnectRejected)
-			default:
-				require.NoError(t, guard.claim(ctx, "native"))
-				require.NoError(t, guard.beforeWrite(ctx, false, "step"))
-				require.True(t, guard.current.pinnedHistory())
-				nonce := guard.current.nativeWriteNonce(openAIWSRouteTurnDigest("step"))
-				require.NotEmpty(t, nonce)
-				_, batch, _ := strings.Cut(old.Revision, "/tools/")
-				switch mode {
-				case "stopped":
-					require.NoError(t, guard.retainPrevious(ctx, batch))
-				case "native":
-					require.NoError(t, guard.commit(ctx, batch, ""))
-					require.Contains(t, guard.current.Revision, "/"+nonce+"/tools/")
-				}
-				require.True(t, guard.current.pinnedHistory())
-				_, err := r.store.routes.CompareAndDeleteOpenAIResponsesSessionWindow(ctx, f.group, guard.keys.OwnerWindow, []byte(guard.current.Owner))
-				require.NoError(t, err)
-				old = f.cache.route
-			}
-			require.Equal(t, old, f.cache.route)
-			f.exhaust()
-			if mode == "interrupted" || mode == "stopped" {
-				second = strings.Replace(second, "step", "next-turn", 1)
-				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(second))
-				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-				return
-			}
-			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(second))
-			require.NoError(t, err)
-			defer finish()
-			r = openAIHTTPRoute(ctx)
-			require.True(t, r.history.pinnedOnly)
-			require.False(t, r.canMove())
-			require.False(t, r.allowsTarget("902:43"))
-		})
-	}
-}
-
 func TestResponsesPublicReplayAfterMigration(t *testing.T) {
 	f, body := startResponsesContinuation(t, priorDecorated)
 	f.exhaust()
 	f.post(t, body, []string{handoffFinal})
 	require.NotEmpty(t, f.cache.route.cleanupReceipt())
-	orig := f.cache.route.cleanupReceipt()
 	for i := 0; i < 2; i++ {
-		if i > 0 {
-			// Simulate a reconnect on a fresh pool with the same route store.
-			// The capture socket supplies only one turn's worth of events.
-			f.svc.openaiWSPool = newOpenAIWSConnPool(f.svc.cfg)
-			t.Cleanup(f.svc.openaiWSPool.Close)
-		}
 		body = strings.TrimSuffix(body, "]}") + "," + wsPinnedFinal + "," + handoffQuestion + "]}"
-		frame := strings.Replace(body, `{`, `{"type":"response.create",`, 1)
-		c := f.request("GET")
-		ctx, sel, err := f.selectWS(t, c, frame)
-		require.NoError(t, err)
-		require.EqualValues(t, 902, sel.Account.ID)
-		f.stream(t, ctx, c, sel.Account, frame, []string{handoffFinal}, false, strings.Replace(frame, priorDecorated, priorSummary, 1))
-		sel.ReleaseFunc()
-		require.Equal(t, orig, f.cache.route.cleanupReceipt())
+		f.post(t, body, []string{handoffFinal})
+		require.EqualValues(t, 902, f.cache.route.AccountID)
 		require.Less(t, len(f.cache.route.Revision), 512)
 		require.Equal(t, 1, strings.Count(f.cache.route.Revision, "v2:"))
 	}
@@ -540,9 +460,6 @@ func TestResponsesUnfinishedDelivery(t *testing.T) {
 			require.True(t, after.dispatchMarker().http)
 			require.Equal(t, mode == "native", after.dispatchMarker().nativeOrigin)
 			require.Equal(t, after, f.cache.route)
-			ws := strings.Replace(handoffPost, "{", `{"type":"response.create",`, 1)
-			_, err = f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(ws))
-			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
 			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(handoffPost))
 			require.ErrorIs(t, err, ErrResponsesTurnUncertain)
@@ -582,9 +499,6 @@ func TestResponsesLegacyDispatchFence(t *testing.T) {
 			require.Nil(t, openAIHTTPRoute(ctx))
 			require.Equal(t, before, f.cache.route)
 			require.Empty(t, f.cache.owners)
-			ws := strings.Replace(handoffPost, "{", `{"type":"response.create",`, 1)
-			_, err = f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(ws))
-			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 			other := strings.Replace(handoffPost, "step", "new", 1)
 			next, release, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(other))
 			require.NoError(t, err)
@@ -727,7 +641,7 @@ func TestResponsesManagedOriginAdmission(t *testing.T) {
 // and a newly labelled user instruction across the transport change.
 func TestResponsesResumeAfterRefusal(t *testing.T) {
 	const note = `{"type":"message","id":"msg_follow","role":"user","content":[{"type":"input_text","text":"continue"}]}`
-	for _, mode := range []string{"same", "next", "again", "missing_note", "changed_call", "incomplete", "reference", "duplicate", "bad_note", "ws"} {
+	for _, mode := range []string{"same", "next", "again", "missing_note", "changed_call", "incomplete", "reference", "duplicate", "bad_note"} {
 		t.Run(mode, func(t *testing.T) {
 			f, body := startResponsesContinuation(t, wsPinnedReason)
 			f.svc.cfg.Gateway.OpenAIWS.NativeRouteManaged = true
@@ -753,16 +667,6 @@ func TestResponsesResumeAfterRefusal(t *testing.T) {
 				body = strings.Replace(body, note, `{"type":"item_reference","id":"msg_old"}`, 1)
 			case "bad_note":
 				body = strings.Replace(body, "input_text", "input_file", 1)
-			case "ws":
-				frame := []byte(strings.Replace(body, "{", `{"type":"response.create",`, 1))
-				ctx, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), frame)
-				require.NoError(t, err)
-				r := openAIWSReconnectFromContext(ctx)
-				require.NotNil(t, r)
-				require.NotEmpty(t, r.pinnedBatch)
-				require.False(t, r.canMove())
-				require.True(t, r.checked(frame))
-				return
 			}
 			ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
 			if mode != "same" && mode != "next" && mode != "again" {
@@ -833,37 +737,5 @@ func TestResponsesPortableToolHistory(t *testing.T) {
 			}
 			require.Equal(t, body, string(r.history.body([]byte(body), false)))
 		})
-	}
-}
-
-func TestResponsesFinalMessageLabel(t *testing.T) {
-	const added = `{"output_index":0,"item":{"type":"message","role":"assistant","content":[],"status":"in_progress","id":"bad_1"}}`
-	clean := codexAssistantMessage("response.output_item.added", []byte(added))
-	require.JSONEq(t, strings.Replace(added, `,"id":"bad_1"`, "", 1), string(clean))
-	for _, unrelated := range []string{strings.Replace(added, "bad_1", "msg_ok", 1), strings.Replace(added, "index\":0", "index\":1", 1), strings.Replace(added, "message", "function_call", 1)} {
-		require.Equal(t, []byte(unrelated), codexAssistantMessage("response.output_item.added", []byte(unrelated)))
-	}
-	const msg = `{"type":"message","status":"completed","phase":"final_answer","role":"assistant","content":[{"type":"output_text","text":"ok"}],"id":"wrong_1"}`
-	for _, kind := range []string{"response.output_item.done", "response.completed"} {
-		wire := func(item string) []byte {
-			if kind == "response.completed" {
-				return []byte(`{"response":{"output":[` + item + `]}}`)
-			}
-			return []byte(`{"item":` + item + `}`)
-		}
-		original := wire(msg)
-		clean := codexAssistantMessage(kind, original)
-		require.JSONEq(t, string(wire(strings.Replace(msg, `,"id":"wrong_1"`, "", 1))), string(clean))
-		require.Equal(t, wire(msg), original)
-		for _, other := range []string{
-			strings.Replace(msg, "wrong_1", "msg_ok", 1),
-			strings.Replace(msg, "final_answer", "commentary", 1),
-			strings.Replace(msg, "assistant", "user", 1),
-			strings.Replace(msg, "output_text", "item_reference", 1),
-			strings.Replace(msg, "{", `{"id":"msg_x",`, 1),
-			strings.Replace(msg, "{", `{"call_id":"call",`, 1),
-		} {
-			require.Equal(t, wire(other), codexAssistantMessage(kind, wire(other)))
-		}
 	}
 }

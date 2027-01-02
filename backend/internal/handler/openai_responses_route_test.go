@@ -404,5 +404,4 @@ func TestResponsesAdmissionStops(t *testing.T) {
 		})
 	}
 	require.Nil(t, responsesAdmissionError(service.ErrOpenAIWSReconnectRejected))
-	require.Nil(t, responsesAdmissionError(service.ErrOpenAIWSFreshTurnNotSent))
 }

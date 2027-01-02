@@ -10,7 +10,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/kkaiattribution"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/wsttft"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 )
@@ -94,16 +93,6 @@ func newAPIAttribution(cfg config.NewAPIAttributionConfig, nonces kkaiattributio
 				nonce := request.Header.Get(kkaiattribution.NonceHeader)
 				c.Set(kkaiattribution.ResponsesRefusalHeader, func() string { return verifier.ResponsesRefusal(nonce) })
 			}
-			if request.Method == http.MethodGet && strings.HasSuffix(path, "/responses") {
-				nonce := request.Header.Get(kkaiattribution.NonceHeader)
-				if request.Header.Get(kkaiattribution.WSInterruptHeader) == "1" {
-					c.Set(kkaiattribution.WSInterruptHeader, kkaiattribution.WSInterruptField(nonce))
-				}
-				if request.Header.Get(wsttft.Header) == "1" {
-					c.Set(wsttft.Header, wsttft.Field(nonce))
-				}
-				c.Set(wsNotSentKey, func(turn int) string { return verifier.WSNotSent(nonce, turn) })
-			}
 			ctx := context.WithValue(c.Request.Context(), ctxkey.NewAPIUserID, int64(claims.UserID))
 			ctx = context.WithValue(ctx, ctxkey.NewAPITokenID, int64(claims.TokenID))
 			ctx = context.WithValue(ctx, ctxkey.NewAPIOrigin, origin.String())
@@ -122,20 +111,4 @@ func stripNewAPIAttributionHeaders(headers http.Header) {
 			delete(headers, name)
 		}
 	}
-}
-
-const wsNotSentKey = "kkai.verified_ws_not_sent"
-
-// NewAPIWSNotSentReason is used only at the downstream close boundary.
-// Unsigned clients receive the original public reason.
-func NewAPIWSNotSentReason(c *gin.Context, turn int, fallback string) string {
-	if turn > 0 {
-		value, _ := c.Get(wsNotSentKey)
-		if sign, ok := value.(func(int) string); ok {
-			if proof := sign(turn); proof != "" {
-				return proof
-			}
-		}
-	}
-	return fallback
 }

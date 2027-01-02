@@ -1094,12 +1094,12 @@
     <!-- CC Switch import options -->
     <BaseDialog
       :show="pendingCcsRow !== null"
-      :title="t(selectingCodexTransport ? 'keys.ccsClientSelect.transportTitle' : 'keys.ccsClientSelect.title')"
+      :title="t('keys.ccsClientSelect.title')"
       width="narrow"
       @close="closeCcsClientSelect"
     >
       <div class="space-y-4">
-        <p v-if="!selectingCodexTransport" class="text-sm text-gray-600 dark:text-gray-400">
+        <p class="text-sm text-gray-600 dark:text-gray-400">
           {{ t('keys.ccsClientSelect.description') }}
         </p>
         <div class="grid grid-cols-2 gap-3">
@@ -1407,17 +1407,8 @@ const showResetRateLimitDialog = ref(false)
 const showUseKeyModal = ref(false)
 const showColumnDropdown = ref(false)
 const pendingCcsRow = ref<ApiKey | null>(null)
-const selectingCodexTransport = computed(() => pendingCcsRow.value?.group?.platform === 'openai')
 const ccsClientOptions = computed(() => {
-  if (selectingCodexTransport.value) {
-    return [
-      { clientType: 'codex-http', icon: 'terminal', label: 'codexHttp' },
-      { clientType: 'codex-websocket', icon: 'terminal', label: 'codexWebSocket' }
-    ] as const
-  }
   if (pendingCcsRow.value?.group?.platform === 'composite') {
-    // Composite Responses WebSocket only reaches OpenAI/Grok targets, so Codex
-    // is imported over HTTP (same as the composite Codex config in UseKeyModal).
     return [
       { clientType: 'claude', icon: 'terminal', label: 'claudeCode' },
       { clientType: 'codex-http', icon: 'terminal', label: 'codexHttp' },
@@ -2046,12 +2037,12 @@ const resetRateLimitUsage = async () => {
 const importToCcswitch = (row: ApiKey) => {
   const platform = row.group?.platform || 'anthropic'
 
-  if (platform === 'antigravity' || platform === 'openai' || platform === 'composite') {
+  if (platform === 'antigravity' || platform === 'composite') {
     pendingCcsRow.value = row
     return
   }
 
-  executeCcsImport(row, platform === 'gemini' ? 'gemini' : 'claude')
+  executeCcsImport(row, platform === 'openai' ? 'codex-http' : platform === 'gemini' ? 'gemini' : 'claude')
 }
 
 const executeCcsImport = (row: ApiKey, clientType: CcSwitchClientType) => {

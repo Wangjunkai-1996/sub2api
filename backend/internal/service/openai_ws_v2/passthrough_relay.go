@@ -15,7 +15,6 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/wsttft"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -98,9 +97,7 @@ type RelayOptions struct {
 	// IsFirstTokenEvent decides which upstream event marks the first token.
 	// Nil keeps the built-in delta-based rule.
 	IsFirstTokenEvent func(eventType string, message []byte) bool
-	// TTFTField is set only for an opted-in, verified NewAPI connection.
-	TTFTField string
-	Now       func() time.Time
+	Now               func() time.Time
 }
 
 type RelayTraceEvent struct {
@@ -119,8 +116,7 @@ type relayState struct {
 	turnWroteDownstream     atomic.Bool
 	requestModelMu          sync.RWMutex
 	requestModel            string
-	pendingTurnStart        atomic.Pointer[relayTurnTiming]
-	ttftField               string
+	pendingTurnStart        atomic.Pointer[time.Time]
 	lastResponseID          string
 	lastResponseModel       string
 	lastResponseServiceTier string
@@ -142,7 +138,6 @@ type relayExitSignal struct {
 }
 
 type observedUpstreamEvent struct {
-	timedOutput         *wsttft.Turn
 	terminal            bool
 	eventType           string
 	responseID          string
@@ -158,7 +153,7 @@ type observedUpstreamEvent struct {
 
 type relayTurnTiming struct {
 	startAt               time.Time
-	output                wsttft.Turn
+	firstTokenMs          *int
 	firstResponseModel    string
 	terminalResponseModel string
 	responseModelConflict bool
@@ -199,13 +194,13 @@ func Relay(
 		firstMessageType = coderws.MessageText
 	}
 	startAt := nowFn()
-	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent, ttftField: options.TTFTField}
+	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent}
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
 			firstTurnStartedAt = startAt
 		}
-		state.setPendingTurnStartedAt(firstTurnStartedAt, firstClientMessage)
+		state.setPendingTurnStartedAt(firstTurnStartedAt)
 	}
 	onTrace := options.OnTrace
 
@@ -234,7 +229,7 @@ func Relay(
 			if turnStartedAt.IsZero() {
 				turnStartedAt = nowFn()
 			}
-			state.setPendingTurnStartedAt(turnStartedAt, payload)
+			state.setPendingTurnStartedAt(turnStartedAt)
 			// The policy-enforcing client connection has accepted this turn.
 			// Reset before the write so an immediate upstream response cannot race
 			// with the transport returning from WriteFrame.
@@ -407,7 +402,7 @@ func Relay(
 			RequestID: id, RequestModel: result.RequestModel, Usage: state.turnUsage,
 			ResponseModel: relayTurnResponseModel(timing), ResponseModelConflict: timing.responseModelConflict,
 			StartedAt: timing.startAt, Duration: max(endedAt.Sub(timing.startAt), 0),
-			FirstTokenMs: openAIWSRelayCloneIntPtr(timing.output.FirstTokenMs),
+			FirstTokenMs: openAIWSRelayCloneIntPtr(timing.firstTokenMs),
 		}
 	}
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
@@ -600,12 +595,6 @@ func runUpstreamToClient(
 			}
 			return
 		}
-		eventClock := nowFn
-		if state != nil && state.ttftField != "" {
-			// Capture arrival before policy hooks, staging or downstream writes.
-			receivedAt := nowFn()
-			eventClock = func() time.Time { return receivedAt }
-		}
 		markActivity()
 		if beforeWriteClient != nil {
 			wroteDownstreamInTurn := wroteDownstream
@@ -636,7 +625,7 @@ func runUpstreamToClient(
 			if shouldFinalizePendingBareError(state, payload, eventType) {
 				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
 			}
-			observedEvent = observeUpstreamMessage(state, payload, startAt, eventClock, onUsageParseFailure)
+			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
 		case coderws.MessageBinary:
 			// Binary frames remain opaque for usage/result observation, but a JSON
 			// terminal still settles relay lifecycle. Otherwise the pending-turn
@@ -673,11 +662,7 @@ func runUpstreamToClient(
 		if beforeClientWrite != nil {
 			beforeClientWrite(msgType, payload)
 		}
-		clientPayload := payload
-		if observedEvent.timedOutput != nil {
-			clientPayload = observedEvent.timedOutput.ForClient(payload)
-		}
-		writeErr := writeClient(msgType, clientPayload)
+		writeErr := writeClient(msgType, payload)
 		if afterClientWrite != nil {
 			afterClientWrite(msgType, payload, writeErr)
 		}
@@ -808,7 +793,7 @@ func observeUpstreamMessage(
 	}
 	now := nowFn()
 
-	if state.ttftField == "" && state.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
+	if state.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
 		ms := int(now.Sub(startAt).Milliseconds())
 		if ms >= 0 {
 			state.firstTokenMs = &ms
@@ -828,20 +813,10 @@ func observeUpstreamMessage(
 		turnTiming = state.activeTurn
 	}
 	// 每个 turn 独立记录首 token；连接级 firstTokenMs 只反映整条连接的第一个 token。
-	outputTiming := turnTiming
-	if outputTiming == nil && state.ttftField != "" {
-		// A delta without response_id may precede the first named event.
-		// Keep the pending start for the eventual ID and usage settlement.
-		outputTiming = state.pendingTurnStart.Load()
-	}
-	if outputTiming != nil && outputTiming.output.FirstTokenMs == nil {
-		legacyToken := state.ttftField == "" && state.startsFirstToken(eventType, message)
-		outputTiming.output.Observe(eventType, message, now.Sub(outputTiming.startAt), legacyToken)
-		if outputTiming.output.Field != "" && outputTiming.output.FirstTokenMs != nil {
-			observed.timedOutput = &outputTiming.output
-			if state.firstTokenMs == nil {
-				state.firstTokenMs = outputTiming.output.FirstTokenMs
-			}
+	if turnTiming != nil && turnTiming.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
+		ms := int(now.Sub(turnTiming.startAt).Milliseconds())
+		if ms >= 0 {
+			turnTiming.firstTokenMs = &ms
 		}
 	}
 	observeRelayTurnResponseModel(turnTiming, firstRelayResponseModel(message), isTerminalEvent(eventType))
@@ -919,7 +894,7 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 			}
 			observed.startedAt = turnTiming.startAt
 			observed.duration = duration
-			observed.firstToken = openAIWSRelayCloneIntPtr(turnTiming.output.FirstTokenMs)
+			observed.firstToken = openAIWSRelayCloneIntPtr(turnTiming.firstTokenMs)
 		}
 	} else {
 		state.consumePendingTurnStartedAt()
@@ -1040,11 +1015,11 @@ func openAIWSRelayGetOrInitTurnTiming(state *relayState, responseID string, now 
 	}
 	timing, ok := state.turnTimingByID[responseID]
 	if !ok || timing == nil || timing.startAt.IsZero() {
-		timing = state.pendingTurnStart.Swap(nil)
-		if timing == nil {
-			// Without a request start time never send a fabricated 0ms.
-			timing = &relayTurnTiming{startAt: now}
+		startAt := state.consumePendingTurnStartedAt()
+		if startAt.IsZero() {
+			startAt = now
 		}
+		timing = &relayTurnTiming{startAt: startAt}
 		state.turnTimingByID[responseID] = timing
 		state.activeTurn = timing
 		return timing
@@ -1052,11 +1027,12 @@ func openAIWSRelayGetOrInitTurnTiming(state *relayState, responseID string, now 
 	return timing
 }
 
-func (s *relayState) setPendingTurnStartedAt(startedAt time.Time, create []byte) {
+func (s *relayState) setPendingTurnStartedAt(startedAt time.Time) {
 	if s == nil || startedAt.IsZero() {
 		return
 	}
-	s.pendingTurnStart.Store(&relayTurnTiming{startAt: startedAt, output: wsttft.NewTurn(s.ttftField, create)})
+	startedAtCopy := startedAt
+	s.pendingTurnStart.Store(&startedAtCopy)
 }
 
 func (s *relayState) consumePendingTurnStartedAt() time.Time {
@@ -1067,7 +1043,7 @@ func (s *relayState) consumePendingTurnStartedAt() time.Time {
 	if startedAt == nil {
 		return time.Time{}
 	}
-	return startedAt.startAt
+	return *startedAt
 }
 
 func (s *relayState) hasUnfinishedTurn() bool {

@@ -113,11 +113,7 @@ func (s *OpenAIGatewayService) BeginOpenAIWSIngressSessionPreemptionWithClient(
 		// other while a reconnect of the same thread still replaces it. Requests
 		// without any declared identity are not registered at all.
 		preemptScope, preemptThreadID = resolveOpenAIWSExecutionScope(c, firstClientMessage, preemptAPIKeyID)
-		// Native admission is deferred until the final bridge decision and
-		// input checks. A rejected connection must not evict a running turn.
-		if openAIWSReconnectFromContext(ctx) != nil || s.nativeReconnectStore(account, preemptGroupID, preemptAPIKeyID, preemptThreadID) != nil {
-			return ctx, func() {}, false
-		}
+
 	}
 	preemptCtx, cleanup, armed, preemptedPrevious := s.beginOpenAIWSSessionPreemptContext(
 		ctx,
@@ -270,7 +266,7 @@ func (s *OpenAIGatewayService) trackOpenAIWSOwner(ctx context.Context, key openA
 	stopWatch := func() {}
 	if ownerToken != "" {
 		watchCtx := preemptCtx
-		if route := openAIWSReconnectFromContext(ctx); guarded && route != nil && route.post != nil {
+		if route := openAIHTTPRoute(ctx); guarded && route != nil && route.post != nil {
 			// The claim spans all attempts until handler cleanup, including the
 			// bounded billing drain after a downstream disconnect.
 			watchCtx = context.WithoutCancel(preemptCtx)

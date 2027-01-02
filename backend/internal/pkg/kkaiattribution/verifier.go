@@ -104,14 +104,3 @@ func (v *Verifier) ResponsesRefusal(nonce string) string {
 	fmt.Fprintf(mac, "kkai.responses.refusal.v1\n%s\n400\n%s", nonce, ResponsesRefusalBody)
 	return hex.EncodeToString(mac.Sum(nil))
 }
-
-// WSNotSent binds a negative dispatch acknowledgement to one authenticated
-// socket and one response.create ordinal, including non-generating warmups.
-func (v *Verifier) WSNotSent(nonce string, turn int) string {
-	if v == nil || !validNonce(nonce) || turn <= 0 {
-		return ""
-	}
-	mac := hmac.New(sha256.New, v.secret)
-	fmt.Fprintf(mac, "kkai.ws.not-sent.v1\n%s\n%d", nonce, turn)
-	return "kkai.ws.not-sent.v1:" + hex.EncodeToString(mac.Sum(nil))
-}

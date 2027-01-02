@@ -22,9 +22,9 @@ func TestWSReconnectToolDeclarations(t *testing.T) {
 	}
 	original := frame(wsReconnectDeclaration)
 	plain := frame(strings.Replace(wsReconnectDeclaration, wsReconnectLabel, "", 1))
-	require.True(t, openAIWSIndependentFrame(original, "", ""))
-	require.True(t, openAIWSIndependentFrame(plain, "", ""))
-	require.Equal(t, plain, stripOpenAIWSReconnectItemIDs(original))
+	require.True(t, openAIWSIndependentFrame(original, ""))
+	require.True(t, openAIWSIndependentFrame(plain, ""))
+	require.Equal(t, plain, new(openAIWSHistoryCheck).normalize(original))
 	require.Equal(t, frame(wsReconnectDeclaration), original)
 	for _, tc := range []struct{ name, before, after string }{
 		{"foreign", "at_", "rs_"},
@@ -46,7 +46,7 @@ func TestWSReconnectToolDeclarations(t *testing.T) {
 		{"unsupported nested type", `"grammar"`, `"remote"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.False(t, openAIWSIndependentFrame(frame(strings.Replace(wsReconnectDeclaration, tc.before, tc.after, 1)), "", ""))
+			require.False(t, openAIWSIndependentFrame(frame(strings.Replace(wsReconnectDeclaration, tc.before, tc.after, 1)), ""))
 		})
 	}
 	for _, body := range []string{
@@ -56,7 +56,7 @@ func TestWSReconnectToolDeclarations(t *testing.T) {
 		strings.Replace(wsResumeFull, `{"role":"user","content":"next"}`, wsReconnectDeclaration+`,{"role":"user","content":"next"}`, 1),
 		string(frame(wsReconnectDeclaration + `,{"type":"reasoning","encrypted_content":"opaque"}`)),
 	} {
-		require.False(t, openAIWSIndependentFrame([]byte(body), "", ""))
+		require.False(t, openAIWSIndependentFrame([]byte(body), ""))
 	}
 }
 
@@ -71,75 +71,67 @@ func TestWSReconnectIndependentFrame(t *testing.T) {
 		output   = `{"type":"function_call_output","call_id":"c","output":"done"}`
 		custom   = `{"type":"custom_tool_call","name":"patch","input":"patch data","call_id":"d"}`
 		result   = `{"type":"custom_tool_call_output","call_id":"d","output":"applied"}`
-		warmup   = `{"generate":false,"input":[]}`
 		finished = `,` + answer + `,` + next + `]}`
 	)
 	for _, tc := range []struct {
-		name, body, warmupID string
-		ok                   bool
+		name, body string
+		ok         bool
 	}{
-		{"inline transcript", `{` + history + `}`, "", true},
-		{"inline message ID", `{"input":[` + question + `,` + labeled + `,` + next + `]}`, "", true},
-		{"incomplete message with ID", `{"input":[` + question + `,{"type":"message","id":"msg_partial","role":"assistant","status":"in_progress","content":"partial"},` + next + `]}`, "", false},
-		{"message with call ID", `{"input":[` + question + `,{"type":"message","id":"msg_a","role":"assistant","call_id":"c","content":"done"},` + next + `]}`, "", false},
-		{"non-object input", `{"input":[` + question + `,` + labeled + `,null,` + next + `]}`, "", false},
-		{"message ID without content", `{"input":[` + question + `,{"type":"message","id":"msg_old","role":"assistant"},` + next + `]}`, "", false},
-		{"message ID without type", `{"input":[` + question + `,{"id":"msg_old","role":"assistant","content":"done"},` + next + `]}`, "", false},
-		{"foreign ID", `{"input":[` + question + `,{"type":"message","id":"resp_old","role":"assistant","content":"done"},` + next + `]}`, "", false},
-		{"duplicate ID", `{"input":[` + question + `,{"type":"message","id":"msg_a","id":"msg_b","role":"assistant","content":"done"},` + next + `]}`, "", false},
-		{"nested ID", `{"input":[` + question + `,{"type":"message","id":"msg_old","role":"assistant","content":[{"type":"output_text","text":"done","id":"msg_part"}]},` + next + `]}`, "", false},
-		{"message outside input", `{` + history + `,"metadata":{"other":` + labeled + `}}`, "", false},
-		{"tool ID", `{"input":[` + question + `,{"type":"function_call","id":"msg_old","call_id":"c","name":"read","arguments":"{}"},` + output + finished, "", false},
-		{"prewarm with developer message", `{"generate":false,"input":[{"type":"message","role":"developer","id":"msg_dev","content":"instructions"}]}`, "", false},
-		{"string only", `{"input":"new task"}`, "", false},
-		{"continue only", `{"input":[` + next + `]}`, "", false},
-		{"no reply", `{"input":[` + question + `,` + next + `]}`, "", false},
-		{"no current input", `{"input":[` + question + `,` + answer + `]}`, "", false},
-		{"assistant first", `{"input":[` + answer + `,` + question + `,` + next + `]}`, "", false},
-		{"empty user", `{"input":[` + question + `,` + answer + `,{"role":"user","content":" "}]}`, "", false},
-		{"empty input", `{"input":[]}`, "", false},
-		{"old response", `{"previous_response_id":"resp_A",` + history + `}`, "", false},
-		{"warmup", warmup, "", true},
-		{"warmup without input", `{"generate":false}`, "", true},
-		{"warmup with history", `{"generate":false,` + history + `}`, "", false},
-		{"warmup with output", `{"generate":false,"input":[` + output + `]}`, "", false},
-		{"repeat warmup", warmup, "resp_warm", false},
-		{"same warmup", `{"previous_response_id":"resp_warm",` + history + `}`, "resp_warm", true},
-		{"unlinked after warmup", `{` + history + `}`, "resp_warm", true},
-		{"wrong warmup", `{"previous_response_id":"resp_A",` + history + `}`, "resp_warm", false},
-		{"delta after warmup", `{"previous_response_id":"resp_warm","input":[` + next + `]}`, "resp_warm", false},
-		{"tool result is current", `{"input":[` + question + `,` + call + `,` + output + `]}`, "", false},
-		{"new user before final answer", `{"input":[` + question + `,` + call + `,` + output + `,` + next + `]}`, "", false},
-		{"pre-tool answer is not final", `{"input":[` + question + `,` + answer + `,` + call + `,` + output + `,` + next + `]}`, "", false},
-		{"commentary after tool", `{"input":[` + question + `,` + call + `,` + output + `,{"role":"assistant","phase":"commentary","content":"working"},` + next + `]}`, "", false},
-		{"tool history then user", `{"input":[` + question + `,` + custom + `,` + result + finished, "", true},
-		{"parallel tools", `{"input":[` + question + `,` + call + `,` + custom + `,` + result + `,` + output + finished, "", true},
-		{"foreign tool output id", `{"input":[` + question + `,` + call + `,{"type":"function_call_output","id":"msg_x","call_id":"c","output":"ok"}` + finished, "", false},
-		{"nested reference in output", `{"input":[` + question + `,` + call + `,{"type":"function_call_output","id":"fco_1","call_id":"c","output":[{"type":"input_text","text":"ok","file_id":"file_x"}]}` + finished, "", false},
-		{"duplicate output ID", `{"input":[` + question + `,` + call + `,{"type":"function_call_output","id":"fco_1","id":"fco_2","call_id":"c","output":"ok"}` + finished, "", false},
-		{"tool without user", `{"input":[` + call + `,` + output + finished, "", false},
-		{"orphan", `{"input":[` + question + `,` + output + finished, "", false},
-		{"unresolved", `{"input":[` + question + `,` + call + `,` + custom + `,` + result + finished, "", false},
-		{"result crosses user turn", `{"input":[` + question + `,` + call + `,` + next + `,` + output + finished, "", false},
-		{"reversed", `{"input":[` + question + `,` + output + `,` + call + finished, "", false},
-		{"duplicate call", `{"input":[` + question + `,` + call + `,` + output + `,` + call + `,` + output + finished, "", false},
-		{"duplicate output", `{"input":[` + question + `,` + call + `,` + output + `,` + output + finished, "", false},
-		{"wrong result type", `{"input":[` + question + `,` + call + `,{"type":"custom_tool_call_output","call_id":"c","output":"ok"}` + finished, "", false},
-		{"unfinished tool", `{"input":[` + question + `,{"type":"function_call","status":"in_progress","call_id":"c","name":"read","arguments":"{}"},` + output + finished, "", false},
-		{"encrypted", `{"input":[` + question + `,{"type":"reasoning","encrypted_content":"private"},` + answer + `,` + next + `]}`, "", false},
-		{"compaction", `{"input":[` + question + `,{"type":"compaction"},` + answer + `,` + next + `]}`, "", false},
-		{"reference", `{"input":[` + question + `,{"type":"item_reference","id":"1"},` + answer + `,` + next + `]}`, "", false},
-		{"resource", `{` + history + `,"tools":[{"type":"file_search","vector_store_ids":["vs_a"]}]}`, "", false},
-		{"file", `{"input":[` + question + `,` + answer + `,{"role":"user","content":[{"type":"input_image","file_id":"file-a"}]}]}`, "", false},
-		{"unsupported", `{"input":[` + question + `,{"type":"other"},` + answer + `,` + next + `]}`, "", false},
-		{"unrecognized extension", `{` + history + `,"remote_object":"opaque"}`, "", false},
-		{"unknown tool", `{` + history + `,"tools":[{"type":"new_remote_tool"}]}`, "", false},
-		{"schema fields are literal", `{` + history + `,"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}]}`, "", true},
-		{"state", `{` + history + `,"client_metadata":{"x-codex-turn-state":"a"}}`, "", false},
-		{"ambiguous", `{"input":[` + question + `,` + answer + `,{"role":"user","role":"assistant","content":"go"}]}`, "", false},
+		{"inline transcript", `{` + history + `}`, true},
+		{"inline message ID", `{"input":[` + question + `,` + labeled + `,` + next + `]}`, true},
+		{"incomplete message with ID", `{"input":[` + question + `,{"type":"message","id":"msg_partial","role":"assistant","status":"in_progress","content":"partial"},` + next + `]}`, false},
+		{"message with call ID", `{"input":[` + question + `,{"type":"message","id":"msg_a","role":"assistant","call_id":"c","content":"done"},` + next + `]}`, false},
+		{"non-object input", `{"input":[` + question + `,` + labeled + `,null,` + next + `]}`, false},
+		{"message ID without content", `{"input":[` + question + `,{"type":"message","id":"msg_old","role":"assistant"},` + next + `]}`, false},
+		{"message ID without type", `{"input":[` + question + `,{"id":"msg_old","role":"assistant","content":"done"},` + next + `]}`, false},
+		{"foreign ID", `{"input":[` + question + `,{"type":"message","id":"resp_old","role":"assistant","content":"done"},` + next + `]}`, false},
+		{"duplicate ID", `{"input":[` + question + `,{"type":"message","id":"msg_a","id":"msg_b","role":"assistant","content":"done"},` + next + `]}`, false},
+		{"nested ID", `{"input":[` + question + `,{"type":"message","id":"msg_old","role":"assistant","content":[{"type":"output_text","text":"done","id":"msg_part"}]},` + next + `]}`, false},
+		{"message outside input", `{` + history + `,"metadata":{"other":` + labeled + `}}`, false},
+		{"tool ID", `{"input":[` + question + `,{"type":"function_call","id":"msg_old","call_id":"c","name":"read","arguments":"{}"},` + output + finished, false},
+		{"prewarm with developer message", `{"generate":false,"input":[{"type":"message","role":"developer","id":"msg_dev","content":"instructions"}]}`, false},
+		{"string only", `{"input":"new task"}`, false},
+		{"continue only", `{"input":[` + next + `]}`, false},
+		{"no reply", `{"input":[` + question + `,` + next + `]}`, false},
+		{"no current input", `{"input":[` + question + `,` + answer + `]}`, false},
+		{"assistant first", `{"input":[` + answer + `,` + question + `,` + next + `]}`, false},
+		{"empty user", `{"input":[` + question + `,` + answer + `,{"role":"user","content":" "}]}`, false},
+		{"empty input", `{"input":[]}`, false},
+		{"old response", `{"previous_response_id":"resp_A",` + history + `}`, false},
+		{"warmup with history", `{"generate":false,` + history + `}`, false},
+		{"warmup with output", `{"generate":false,"input":[` + output + `]}`, false},
+		{"tool result is current", `{"input":[` + question + `,` + call + `,` + output + `]}`, false},
+		{"new user before final answer", `{"input":[` + question + `,` + call + `,` + output + `,` + next + `]}`, false},
+		{"pre-tool answer is not final", `{"input":[` + question + `,` + answer + `,` + call + `,` + output + `,` + next + `]}`, false},
+		{"commentary after tool", `{"input":[` + question + `,` + call + `,` + output + `,{"role":"assistant","phase":"commentary","content":"working"},` + next + `]}`, false},
+		{"tool history then user", `{"input":[` + question + `,` + custom + `,` + result + finished, true},
+		{"parallel tools", `{"input":[` + question + `,` + call + `,` + custom + `,` + result + `,` + output + finished, true},
+		{"foreign tool output id", `{"input":[` + question + `,` + call + `,{"type":"function_call_output","id":"msg_x","call_id":"c","output":"ok"}` + finished, false},
+		{"nested reference in output", `{"input":[` + question + `,` + call + `,{"type":"function_call_output","id":"fco_1","call_id":"c","output":[{"type":"input_text","text":"ok","file_id":"file_x"}]}` + finished, false},
+		{"duplicate output ID", `{"input":[` + question + `,` + call + `,{"type":"function_call_output","id":"fco_1","id":"fco_2","call_id":"c","output":"ok"}` + finished, false},
+		{"tool without user", `{"input":[` + call + `,` + output + finished, false},
+		{"orphan", `{"input":[` + question + `,` + output + finished, false},
+		{"unresolved", `{"input":[` + question + `,` + call + `,` + custom + `,` + result + finished, false},
+		{"result crosses user turn", `{"input":[` + question + `,` + call + `,` + next + `,` + output + finished, false},
+		{"reversed", `{"input":[` + question + `,` + output + `,` + call + finished, false},
+		{"duplicate call", `{"input":[` + question + `,` + call + `,` + output + `,` + call + `,` + output + finished, false},
+		{"duplicate output", `{"input":[` + question + `,` + call + `,` + output + `,` + output + finished, false},
+		{"wrong result type", `{"input":[` + question + `,` + call + `,{"type":"custom_tool_call_output","call_id":"c","output":"ok"}` + finished, false},
+		{"unfinished tool", `{"input":[` + question + `,{"type":"function_call","status":"in_progress","call_id":"c","name":"read","arguments":"{}"},` + output + finished, false},
+		{"encrypted", `{"input":[` + question + `,{"type":"reasoning","encrypted_content":"private"},` + answer + `,` + next + `]}`, false},
+		{"compaction", `{"input":[` + question + `,{"type":"compaction"},` + answer + `,` + next + `]}`, false},
+		{"reference", `{"input":[` + question + `,{"type":"item_reference","id":"1"},` + answer + `,` + next + `]}`, false},
+		{"resource", `{` + history + `,"tools":[{"type":"file_search","vector_store_ids":["vs_a"]}]}`, false},
+		{"file", `{"input":[` + question + `,` + answer + `,{"role":"user","content":[{"type":"input_image","file_id":"file-a"}]}]}`, false},
+		{"unsupported", `{"input":[` + question + `,{"type":"other"},` + answer + `,` + next + `]}`, false},
+		{"unrecognized extension", `{` + history + `,"remote_object":"opaque"}`, false},
+		{"unknown tool", `{` + history + `,"tools":[{"type":"new_remote_tool"}]}`, false},
+		{"schema fields are literal", `{` + history + `,"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}]}`, true},
+		{"state", `{` + history + `,"client_metadata":{"x-codex-turn-state":"a"}}`, false},
+		{"ambiguous", `{"input":[` + question + `,` + answer + `,{"role":"user","role":"assistant","content":"go"}]}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.ok, openAIWSIndependentFrame([]byte(tc.body), tc.warmupID, ""))
+			require.Equal(t, tc.ok, openAIWSIndependentFrame([]byte(tc.body), ""))
 		})
 	}
 }
@@ -159,19 +151,19 @@ func TestWSReconnectToolBatch(t *testing.T) {
 	proof := batch.confirm("task1", gjson.Parse("["+b+","+a+"]"))
 	require.NotEmpty(t, proof)
 	withDecl := strings.Replace(both, `"input":[`, `"input":[`+wsReconnectDeclaration+",", 1)
-	require.True(t, openAIWSIndependentFrame([]byte(withDecl), "", proof))
-	require.False(t, openAIWSIndependentFrame([]byte(withDecl), "", ""))
-	require.False(t, openAIWSIndependentFrame([]byte(wsResumeFull), "", proof))
+	require.True(t, openAIWSIndependentFrame([]byte(withDecl), proof))
+	require.False(t, openAIWSIndependentFrame([]byte(withDecl), ""))
+	require.False(t, openAIWSIndependentFrame([]byte(wsResumeFull), proof))
 	require.Empty(t, batch.confirm("task1", gjson.Result{}))
 	require.Empty(t, batch.confirm("task1", gjson.Parse("["+a+"]")))
 	require.Empty(t, batch.confirm("task1", gjson.Parse("["+a+","+b+","+b+"]")))
 	require.Empty(t, batch.confirm("task1", gjson.Parse("["+wsPinnedReason+","+b+","+a+"]")))
 	followup := strings.TrimSuffix(both, "]}") + `,{"role":"user","content":"check the result"}]}`
 	next := strings.Replace(followup, "task1", "task2", 1)
-	require.False(t, openAIWSIndependentFrame([]byte(followup), "", "stopped/"+proof))
-	require.False(t, openAIWSIndependentFrame([]byte(next), "", proof))
-	require.True(t, openAIWSIndependentFrame([]byte(next), "", "stopped/"+proof))
-	require.False(t, openAIWSIndependentFrame([]byte(strings.Replace(next, "list", "edit", 1)), "", "stopped/"+proof))
+	require.False(t, openAIWSIndependentFrame([]byte(followup), "stopped/"+proof))
+	require.False(t, openAIWSIndependentFrame([]byte(next), proof))
+	require.True(t, openAIWSIndependentFrame([]byte(next), "stopped/"+proof))
+	require.False(t, openAIWSIndependentFrame([]byte(strings.Replace(next, "list", "edit", 1)), "stopped/"+proof))
 	for _, tc := range []struct {
 		name, frame string
 		ok          bool
@@ -187,7 +179,7 @@ func TestWSReconnectToolBatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.True(t, gjson.Valid(tc.frame))
-			require.Equal(t, tc.ok, openAIWSIndependentFrame([]byte(tc.frame), "", proof))
+			require.Equal(t, tc.ok, openAIWSIndependentFrame([]byte(tc.frame), proof))
 		})
 	}
 }

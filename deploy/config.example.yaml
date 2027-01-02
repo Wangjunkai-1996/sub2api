@@ -443,7 +443,7 @@ gateway:
     allow_store_recovery: false
     # ingress 模式收到 previous_response_not_found 时，自动去掉 previous_response_id 重试一次（默认 true）
     ingress_previous_response_recovery_enabled: true
-    # 原生 WS 跨账号重连默认开启。蓝绿发布的兼容轮仅保护会话写入，排空旧连接后由正式轮启用。
+    # 沿用原配置名控制 HTTP Responses 的会话归属与工具回执校验。兼容轮仅保护会话写入。
     # 如需关闭，设置 GATEWAY_OPENAI_WS_NATIVE_RECONNECT_ENABLED=false 并重启实例。
     native_reconnect_enabled: true
     # store=false 且无可复用会话连接时的策略：

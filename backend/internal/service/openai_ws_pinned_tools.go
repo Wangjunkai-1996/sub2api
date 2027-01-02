@@ -91,10 +91,10 @@ func openAIWSPinnedToolFrame(raw []byte, batch string) bool {
 func (check *openAIWSHistoryCheck) pinnedTools(raw []byte, batch string) bool {
 	base, _, inline := strings.Cut(batch, "/inline/")
 	if !inline {
-		return batch != "" && openAIWSIndependentFrame(raw, "", batch)
+		return batch != "" && openAIWSIndependentFrame(raw, batch)
 	}
 	*check = openAIWSHistoryCheck{pinned: true, boundLabels: check.boundLabels, originalTask: check.originalTask, deliveredPrefix: check.deliveredPrefix}
-	if base == "" || check.rejection(raw, "", base) != "" || !check.inline {
+	if base == "" || check.rejection(raw, base) != "" || !check.inline {
 		return false
 	}
 	turn := openAIWSReconnectTurnID(raw)

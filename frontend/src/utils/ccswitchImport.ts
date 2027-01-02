@@ -1,11 +1,10 @@
 import type { GroupPlatform } from '@/types'
 import { buildCodexApiKeyAuthConfig } from '@/utils/codexAuthConfig'
-import { CODEX_WS_TRANSPORT } from '@/utils/codexTransportConfig'
 
 export const OPENAI_CC_SWITCH_CODEX_MODEL = 'gpt-6.1-sol'
 export const GROK_CC_SWITCH_MODEL = 'grok-4.5'
 
-export type CcSwitchClientType = 'claude' | 'gemini' | 'codex-http' | 'codex-websocket'
+export type CcSwitchClientType = 'claude' | 'gemini' | 'codex-http'
 
 export interface CcSwitchImportConfig {
   app: string
@@ -84,7 +83,7 @@ export function resolveCcSwitchImportConfig(
           endpoint: baseUrl
         }
       }
-      if (clientType === 'codex-http' || clientType === 'codex-websocket') {
+      if (clientType === 'codex-http') {
         return {
           app: 'codex',
           endpoint: withoutTrailingSlashes(baseUrl),
@@ -136,12 +135,6 @@ export function buildCcSwitchImportDeeplink(input: CcSwitchImportDeeplinkInput):
   if (config.app === 'codex') {
     // CC Switch's embedded-config import preserves provider auth and headers.
     // It deliberately leaves global [features] settings to the user.
-    let transport = ''
-    if (input.clientType === 'codex-websocket') {
-      transport = `${CODEX_WS_TRANSPORT}\n`
-    } else if (input.clientType === 'codex-http') {
-      transport = 'supports_websockets = false\n'
-    }
     const codexConfig = `model_provider = "sub2api"
 model = ${JSON.stringify(config.model)}
 web_search = "live"
@@ -150,7 +143,8 @@ web_search = "live"
 name = "Sub2API"
 base_url = ${JSON.stringify(config.endpoint)}
 wire_api = "responses"
-${transport}${buildCodexApiKeyAuthConfig(input.apiKey)}
+supports_websockets = false
+${buildCodexApiKeyAuthConfig(input.apiKey)}
 `
     const payload = JSON.stringify({ config: codexConfig })
     const bytes = new TextEncoder().encode(payload)

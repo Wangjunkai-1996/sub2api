@@ -4,7 +4,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -29,6 +28,9 @@ const (
 	handoffPrior    = `{"role":"user","content":"read"},{"type":"reasoning","summary":[{"type":"summary_text","text":"read"}]},` + wsPinnedFinal + `,`
 	handoffFinal    = `{"type":"response.completed","response":{"id":"resp_final","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2}}}`
 )
+
+const handoffPost = handoffPrefix + handoffQuestion + `]}`
+const handoffResume = handoffPrefix + handoffQuestion + "," + wsPinnedReason + "," + wsPinnedTool + "," + handoffResult + `]}`
 
 func handoffToolEvents(inline bool) []string {
 	items := wsPinnedTool
@@ -114,175 +116,6 @@ func (f *handoffFixture) post(t *testing.T, body string, events []string) {
 	}
 }
 
-func (f *handoffFixture) selectWS(t *testing.T, c *gin.Context, body string) (context.Context, *AccountSelectionResult, error) {
-	t.Helper()
-	ctx, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, c, []byte(body))
-	if err != nil {
-		return ctx, nil, err
-	}
-	sel, _, err := f.svc.SelectAccountWithSchedulerForCapability(ctx, &f.group, "", f.svc.GenerateSessionHash(c, []byte(body)), "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
-	return ctx, sel, err
-}
-
-func (f *handoffFixture) connect(t *testing.T, ctx context.Context, c *gin.Context, account *Account, frame string, hooks *OpenAIWSIngressHooks) (*coderws.Conn, <-chan error) {
-	t.Helper()
-	done := make(chan error, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		conn, err := coderws.Accept(w, req, nil)
-		if err == nil {
-			defer conn.CloseNow()
-			err = f.svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "local", []byte(frame), hooks)
-		}
-		done <- err
-	}))
-	t.Cleanup(srv.Close)
-	client := dialOpenAIWSExecutionScopeClient(t, srv.URL, "thread")
-	t.Cleanup(func() { _ = client.CloseNow() })
-	return client, done
-}
-
-// Send the supplied turn through the real ingress and a recording upstream.
-func (f *handoffFixture) stream(t *testing.T, ctx context.Context, c *gin.Context, account *Account, frame string, events []string, exhaust bool, expected ...string) {
-	t.Helper()
-	up := &openAIWSCaptureConn{}
-	for _, event := range events {
-		up.events = append(up.events, []byte(event))
-	}
-	dial := &openAIWSCaptureDialer{conn: up}
-	f.svc.openaiWSPool.setClientDialerForTest(dial)
-	if !exhaust {
-		c.Request.Header.Set(openAIWSTurnStateHeader, "state-of-old-account")
-	}
-	usageCallbacks := 0
-	hooks := &OpenAIWSIngressHooks{AfterTurn: func(turn int, r *OpenAIForwardResult, _ error) {
-		if r != nil && r.Usage.OutputTokens > 0 {
-			usageCallbacks++
-			if exhaust {
-				f.exhaust()
-			}
-		}
-	}}
-	client, done := f.connect(t, ctx, c, account, frame, hooks)
-	for _, event := range events {
-		got := readOpenAIWSExecutionScopeEvent(t, client)
-		require.Equal(t, gjson.Get(event, "type").Str, gjson.GetBytes(got, "type").Str)
-	}
-	if exhaust {
-		writeOpenAIWSExecutionScopeRequest(t, client, `{"type":"response.create","model":"gpt-5.1","store":false,"previous_response_id":"resp_edit","input":[`+handoffResult+`]}`)
-	} else {
-		_ = client.CloseNow()
-	}
-	select {
-	case err := <-done:
-		if exhaust {
-			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-		} else {
-			require.NoError(t, err)
-		}
-	case <-ctx.Done():
-		t.Fatal("ingress stalled")
-	}
-	require.Len(t, up.writes, 1)
-	require.Equal(t, 1, usageCallbacks)
-	require.Equal(t, 1, dial.dialCount)
-	raw, err := json.Marshal(up.writes[0]["input"])
-	require.NoError(t, err)
-	t.Logf("handoff_measured WS account=%d writes=%d input=%s", account.ID, len(up.writes), raw)
-	if !exhaust {
-		require.Empty(t, dial.lastHeaders.Get(openAIWSTurnStateHeader))
-		if len(expected) != 0 {
-			frame = expected[0]
-		}
-		require.JSONEq(t, gjson.Get(frame, "input").Raw, string(raw))
-	}
-}
-
-func TestWSQuotaHandoff(t *testing.T) {
-	for _, name := range []string{"http_progress", "quota_during_turn"} {
-		t.Run(name, func(t *testing.T) {
-			f := newHandoffFixture(t)
-			prefix := handoffPrefix + handoffQuestion
-			calls := wsPinnedReason + "," + wsPinnedTool
-			if name == "http_progress" {
-				f.exhaust()
-				f.post(t, prefix+`]}`, handoffToolEvents(true))
-			} else {
-				prefix = handoffPrefix + handoffPrior + handoffQuestion
-				calls = wsPinnedTool
-				c := f.request("GET")
-				first := strings.Replace(prefix+`]}`, `{`, `{"type":"response.create",`, 1)
-				ctx, sel, err := f.selectWS(t, c, first)
-				require.NoError(t, err)
-				require.EqualValues(t, 901, sel.Account.ID)
-				f.stream(t, ctx, c, sel.Account, first, handoffToolEvents(false), true)
-				sel.ReleaseFunc()
-				require.Contains(t, f.cache.route.Revision, "/tools/")
-			}
-			frame := strings.Replace(prefix+","+calls+","+handoffResult+`]}`, `{`, `{"type":"response.create",`, 1)
-			c := f.request("GET")
-			ctx, sel, err := f.selectWS(t, c, frame)
-			if err != nil {
-				t.Logf("handoff_measured %s reconnect_rejected=1 upstream_writes=0", name)
-			}
-			require.NoError(t, err)
-			require.NotNil(t, sel)
-			defer sel.ReleaseFunc()
-			require.EqualValues(t, 902, sel.Account.ID)
-			f.stream(t, ctx, c, sel.Account, frame, []string{handoffFinal}, false)
-			require.True(t, f.cache.route.confirmed())
-			require.EqualValues(t, 902, f.cache.route.AccountID)
-			t.Logf("handoff_measured %s reconnect_rejected=0 upstream_writes=1 terminal=1 usage_callback=1", name)
-		})
-	}
-}
-
-const handoffPost = handoffPrefix + handoffQuestion + `]}`
-const handoffResume = handoffPrefix + handoffQuestion + "," + wsPinnedReason + "," + wsPinnedTool + "," + handoffResult + `]}`
-
-func TestHTTPToolReceiptScope(t *testing.T) {
-	f := newHandoffFixture(t)
-	f.exhaust()
-	f.post(t, handoffPost, handoffToolEvents(true))
-	require.EqualValues(t, 902, f.cache.route.AccountID)
-	require.Contains(t, f.cache.route.Revision, "/tools/")
-	require.NotContains(t, f.cache.route.Revision, "opaque")
-	for _, tc := range []struct{ name, from, to string }{
-		{"model", "gpt-5.1", "gpt-5.2"},
-		{"turn", "step", "changed"},
-		{"history", handoffQuestion, `{"role":"user","content":"other"}`},
-		{"arguments", `"arguments":"{}"`, `"arguments":"[]"`},
-		{"cipher", "opaque", "other"},
-		{"injected", wsPinnedReason, wsPinnedReason + "," + wsPinnedReason},
-		{"output", handoffResult, `{"type":"function_call_output","call_id":"other","output":"saved"}`},
-		{"duplicate", handoffResult, handoffResult + "," + handoffResult},
-		{"reference", wsPinnedReason, `{"type":"item_reference","id":"rs_a"}`},
-		{"principal", "", ""},
-		{"unverified", "", ""},
-		{"thread", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := f.request("GET")
-			switch tc.name {
-			case "principal":
-				c.Request = c.Request.WithContext(context.WithValue(f.ctx, ctxkey.NewAPITokenID, int64(7)))
-			case "unverified":
-				c.Request = c.Request.WithContext(t.Context())
-			case "thread":
-				c.Request.Header.Set("thread-id", "other")
-			}
-			body := strings.Replace(handoffResume, tc.from, tc.to, 1)
-			_, sel, err := f.selectWS(t, c, body)
-			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-			require.Nil(t, sel)
-		})
-	}
-	// Even a matching receipt cannot escape a subsequently disabled target.
-	f.accounts[1].Status = "disabled"
-	_, sel, err := f.selectWS(t, f.request("GET"), handoffResume)
-	require.Error(t, err)
-	require.Nil(t, sel)
-}
-
 func TestResponsesCommentaryID(t *testing.T) {
 	const note = `{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"checking"}]}`
 	const id = "msg_019deaaa-1b42-7bee-bc2b-d4aba0c00293"
@@ -330,9 +163,6 @@ func TestResponsesCommentaryID(t *testing.T) {
 			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 			done()
 			require.Equal(t, before, f.cache.route)
-			ws, err := f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(body))
-			require.NoError(t, err)
-			require.False(t, openAIWSReconnectFromContext(ws).canMove())
 			f.post(t, body, []string{handoffFinal})
 			require.True(t, f.cache.route.pinnedHistory())
 			require.Empty(t, f.cache.owners)
@@ -373,7 +203,7 @@ func TestWSHandoffHistoryLimits(t *testing.T) {
 	batch := make(openAIWSReconnectBatch)
 	require.True(t, batch.add(gjson.Parse(wsPinnedTool)))
 	proof := batch.digest("step")
-	require.True(t, openAIWSIndependentFrame([]byte(body), "", proof))
+	require.True(t, openAIWSIndependentFrame([]byte(body), proof))
 	for _, tc := range []struct{ name, from, to string }{
 		{"encrypted", summary, wsPinnedReason},
 		{"open", wsPinnedFinal + ",", ""},
@@ -387,18 +217,9 @@ func TestWSHandoffHistoryLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(strings.Replace(body, tc.from, tc.to, 1))
-			require.False(t, openAIWSIndependentFrame(raw, "", proof))
+			require.False(t, openAIWSIndependentFrame(raw, proof))
 		})
 	}
-}
-
-func TestWSHandoffLookupFailure(t *testing.T) {
-	f := newHandoffFixture(t)
-	f.svc.accountRepo = stubOpenAIAccountRepo{accounts: f.accounts[1:]}
-	ctx, sel, err := f.selectWS(t, f.request("GET"), wsResumeFull)
-	require.ErrorContains(t, err, "account not found")
-	require.Nil(t, sel)
-	require.Zero(t, openAIWSReconnectFromContext(ctx).alternate.Load())
 }
 
 func TestHTTPToolReceiptEligibility(t *testing.T) {
@@ -427,7 +248,7 @@ func TestHTTPToolReceiptEligibility(t *testing.T) {
 			}
 			if name == "unconfirmed" {
 				require.NoError(t, err)
-				route := openAIWSReconnectFromContext(ctx)
+				route := openAIHTTPRoute(ctx)
 				require.NotEmpty(t, route.post.current.Owner)
 				require.Empty(t, route.pin)
 				require.False(t, route.canMove())
@@ -437,58 +258,9 @@ func TestHTTPToolReceiptEligibility(t *testing.T) {
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 			} else {
 				require.NoError(t, err)
-				require.Nil(t, openAIWSReconnectFromContext(ctx))
+				require.Nil(t, openAIHTTPRoute(ctx))
 			}
 			require.Equal(t, before, f.cache.route)
-		})
-	}
-}
-
-func TestWSQuotaHandoffOpaque(t *testing.T) {
-	f := newHandoffFixture(t)
-	c := f.request("GET")
-	first := strings.Replace(handoffPost, `{`, `{"type":"response.create",`, 1)
-	ctx, sel, err := f.selectWS(t, c, first)
-	require.NoError(t, err)
-	require.EqualValues(t, 901, sel.Account.ID)
-	f.stream(t, ctx, c, sel.Account, first, handoffToolEvents(true), true)
-	sel.ReleaseFunc()
-	require.Contains(t, f.cache.route.Revision, "/inline/")
-	frame := strings.Replace(handoffResume, `{`, `{"type":"response.create",`, 1)
-	ctx, sel, err = f.selectWS(t, f.request("GET"), frame)
-	require.Error(t, err)
-	require.Nil(t, sel)
-	require.Zero(t, openAIWSReconnectFromContext(ctx).alternate.Load())
-	require.EqualValues(t, 901, f.cache.route.AccountID)
-}
-
-func TestHTTPToolReceiptBeforeWrite(t *testing.T) {
-	for _, name := range []string{"input_changed", "route_changed"} {
-		t.Run(name, func(t *testing.T) {
-			f := newHandoffFixture(t)
-			f.exhaust()
-			f.post(t, handoffPost, handoffToolEvents(true))
-			frame := strings.Replace(handoffResume, `{`, `{"type":"response.create",`, 1)
-			c := f.request("GET")
-			ctx, sel, err := f.selectWS(t, c, frame)
-			require.NoError(t, err)
-			defer sel.ReleaseFunc()
-			if name == "input_changed" {
-				frame = strings.Replace(frame, handoffQuestion, `{"role":"user","content":"changed"}`, 1)
-			} else {
-				f.cache.route.Revision = "native/901:42/advanced"
-			}
-			dial := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{}}
-			f.svc.openaiWSPool.setClientDialerForTest(dial)
-			_, done := f.connect(t, ctx, c, sel.Account, frame, nil)
-			select {
-			case err := <-done:
-				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-			case <-ctx.Done():
-				t.Fatal("stalled")
-			}
-			require.Zero(t, dial.dialCount)
-			require.Empty(t, dial.conn.writes)
 		})
 	}
 }
@@ -499,10 +271,9 @@ func TestHTTPToolReceiptLargeHistory(t *testing.T) {
 	question := strings.Replace(handoffQuestion, "edit", strings.Repeat("w", 4<<20), 1)
 	f.post(t, strings.Replace(handoffPost, handoffQuestion, question, 1), handoffToolEvents(true))
 	frame := strings.Replace(handoffResume, handoffQuestion, question, 1)
-	_, sel, err := f.selectWS(t, f.request("GET"), frame)
-	require.NoError(t, err)
-	defer sel.ReleaseFunc()
-	require.EqualValues(t, 902, sel.Account.ID)
+	_, _, account, finish := f.selectHTTP(t, frame)
+	defer finish()
+	require.EqualValues(t, 902, account.ID)
 	require.Less(t, len(f.cache.route.Revision), 512)
 }
 
@@ -537,7 +308,7 @@ func (f *handoffFixture) selectHTTP(t *testing.T, body string) (context.Context,
 }
 
 func TestResponsesDispatch(t *testing.T) {
-	for _, name := range []string{"HTTP_WS", "three_HTTP", "not_sent", "portable"} {
+	for _, name := range []string{"three_HTTP", "not_sent", "portable"} {
 		t.Run(name, func(t *testing.T) {
 			f := newHandoffFixture(t)
 			f.exhaust()
@@ -556,13 +327,6 @@ func TestResponsesDispatch(t *testing.T) {
 				finish()
 				require.Equal(t, before, f.cache.route)
 				require.Zero(t, peer.callCount)
-				frame := strings.Replace(handoffResume, `{`, `{"type":"response.create",`, 1)
-				ws := f.request("GET")
-				ctx, s, err := f.selectWS(t, ws, frame)
-				require.NoError(t, err)
-				defer s.ReleaseFunc()
-				f.stream(t, ctx, ws, s.Account, frame, []string{handoffFinal}, false)
-				t.Log("handoff_measured not_sent HTTP_writes=0 WS_writes=1 prior_proof_retained=true resumed_terminal=1")
 				return
 			}
 			if name == "portable" {
@@ -576,24 +340,9 @@ func TestResponsesDispatch(t *testing.T) {
 				_, _, post, finish := f.selectHTTP(t, body)
 				finish()
 				require.EqualValues(t, 903, post.ID)
-				frame := strings.Replace(body, `{`, `{"type":"response.create",`, 1)
-				ws := f.request("GET")
-				ctx, sel, err := f.selectWS(t, ws, frame)
-				require.NoError(t, err)
-				defer sel.ReleaseFunc()
-				require.Equal(t, post.ID, sel.Account.ID)
-				require.True(t, openAIWSReconnectFromContext(ctx).canMove())
-				f.stream(t, ctx, ws, sel.Account, frame, []string{handoffFinal}, false)
-				t.Log("handoff_measured portable HTTP_choice=903 WS_choice=903 WS_terminal=1")
 				return
 			}
 			body := handoffPrefix + handoffQuestion + "," + wsPinnedFinal + "," + handoffQuestion + `]}`
-			frame := strings.Replace(body, `{`, `{"type":"response.create",`, 1)
-			// A WS request can be selected before HTTP wins the admission CAS.
-			ws := f.request("GET")
-			pre, sel, err := f.selectWS(t, ws, frame)
-			require.NoError(t, err)
-			defer sel.ReleaseFunc()
 			ctx, c, account, finish := f.selectHTTP(t, body)
 			peer := &heldResponsesUpstream{&httpUpstreamSequenceRecorder{responses: []*http.Response{{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + handoffFinal + "\n\n"))}}}, make(chan struct{}), make(chan struct{})}
 			f.svc.httpUpstream = peer
@@ -617,28 +366,11 @@ func TestResponsesDispatch(t *testing.T) {
 				t.Logf("handoff_measured concurrent=%s account=%d writes=%d input=%s", name, account.ID, peer.callCount, input)
 				require.Empty(t, f.cache.owners)
 			}()
-			if name == "HTTP_WS" {
-				_, later, err := f.selectWS(t, f.request("GET"), frame)
+			for range 2 {
+				_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-				require.Nil(t, later)
-				dial := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{}}
-				f.svc.openaiWSPool.setClientDialerForTest(dial)
-				_, end := f.connect(t, pre, ws, sel.Account, frame, nil)
-				select {
-				case err := <-end:
-					require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-				case <-f.ctx.Done():
-					t.Fatal("stalled")
-				}
-				require.Empty(t, dial.conn.writes)
-				t.Log("handoff_measured HTTP_WS HTTP_writes=1 WS_writes=0")
-			} else {
-				for range 2 {
-					_, _, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
-					require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-				}
-				t.Log("handoff_measured three_HTTP HTTP_writes=1 competing_blocked=2")
 			}
+			t.Log("handoff_measured three_HTTP HTTP_writes=1 competing_blocked=2")
 		})
 	}
 }
@@ -653,18 +385,10 @@ func TestResponsesSharedPreference(t *testing.T) {
 			extra.Credentials = f.accounts[1].Credentials
 			f.svc.accountRepo = stubOpenAIAccountRepo{accounts: append(f.accounts, *extra)}
 			body := handoffPrefix + handoffQuestion + "," + wsPinnedFinal + "," + handoffQuestion + `]}`
-			frame := strings.Replace(body, `{`, `{"type":"response.create",`, 1)
-			ws := f.request("GET")
 			hash := f.svc.GenerateSessionHash(f.request("POST"), []byte(body))
-			require.Equal(t, hash, f.svc.GenerateSessionHash(ws, []byte(frame)))
 			require.NoError(t, f.svc.setStickySessionAccountID(f.ctx, &f.group, hash, preferred, time.Hour))
-			_, sel, err := f.selectWS(t, ws, frame)
-			require.NoError(t, err)
-			require.Equal(t, preferred, sel.Account.ID)
-			sel.ReleaseFunc()
 			_, _, post, _ := f.selectHTTP(t, body)
 			require.Equal(t, preferred, post.ID)
-			t.Logf("handoff_measured preferred=%d WS=%d HTTP=%d", preferred, sel.Account.ID, post.ID)
 		})
 	}
 }
@@ -749,18 +473,6 @@ func TestResponsesSentUnknown(t *testing.T) {
 			require.Equal(t, attempts, peer.callCount)
 			finish()
 			require.Empty(t, f.cache.owners)
-			frame := strings.Replace(handoffResume, `{`, `{"type":"response.create",`, 1)
-			ws := f.request("GET")
-			next, sel, err := f.selectWS(t, ws, frame)
-			writes := 0
-			if err == nil && sel != nil {
-				defer sel.ReleaseFunc()
-				f.stream(t, next, ws, sel.Account, frame, []string{handoffFinal}, false)
-				writes++
-			}
-			t.Logf("handoff_measured unknown HTTP_writes=%d WS_writes=%d", peer.callCount, writes)
-			require.Zero(t, writes)
-			require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 			retry := f.request("POST")
 			SetOpenAIClientTransport(retry, OpenAIClientTransportHTTP)
 			_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, retry, []byte(handoffResume))
@@ -842,7 +554,7 @@ func TestResponsesRetryAfterRefusal(t *testing.T) {
 			before := f.cache.route
 			ctx, c, original, finish := f.selectHTTP(t, handoffPost)
 			require.EqualValues(t, 901, original.ID)
-			route := openAIWSReconnectFromContext(ctx)
+			route := openAIHTTPRoute(ctx)
 			owner := route.post.current.Owner
 			require.NotEmpty(t, owner)
 			checkOwner := func() {
@@ -851,9 +563,6 @@ func TestResponsesRetryAfterRefusal(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, owner, got.Owner)
 				_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(handoffPost))
-				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-				frame := strings.Replace(handoffPost, `{`, `{"type":"response.create",`, 1)
-				_, _, err = f.selectWS(t, f.request("GET"), frame)
 				require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
 			}
 			checkOwner()
@@ -911,58 +620,6 @@ func TestResponsesRetryAfterRefusal(t *testing.T) {
 	}
 }
 
-// A WS trial may read the client's HTTP affinity. It cannot publish,
-// refresh or delete that preference until the attempt is admitted.
-type trialAffinityCache struct {
-	egressAffinityGatewayCache
-	mutations int
-}
-
-func (c *trialAffinityCache) SetSessionAccountID(context.Context, int64, string, int64, time.Duration) error {
-	c.mutations++
-	return nil
-}
-
-func (c *trialAffinityCache) RefreshSessionTTL(context.Context, int64, string, time.Duration) error {
-	c.mutations++
-	return nil
-}
-
-func (c *trialAffinityCache) DeleteSessionAccountID(context.Context, int64, string) error {
-	c.mutations++
-	return nil
-}
-
-func TestResponsesTrialPreservesAffinity(t *testing.T) {
-	for _, advanced := range []string{"false", "true"} {
-		for _, preferred := range []int64{0, 901, 902} {
-			t.Run("advanced="+advanced+"/"+StableAccountEgressBindingID(preferred, 1), func(t *testing.T) {
-				f := newHandoffFixture(t)
-				f.exhaust()
-				f.svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService(advanced, "false")
-				t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
-				f.svc.concurrencyService.cache.(*egressAffinityConcurrencyCache).ConcurrencyCache = schedulerTestConcurrencyCache{}
-				c := f.request("GET")
-				cache := &trialAffinityCache{}
-				if preferred != 0 {
-					hash := f.svc.GenerateSessionHash(c, []byte(wsResumeFull))
-					cache.bindings = map[string]int64{f.svc.openAISessionCacheKey(hash): preferred}
-				}
-				f.cache.GatewayCache = cache
-				_, sel, err := f.selectWS(t, c, wsResumeFull)
-				require.NoError(t, err)
-				defer sel.ReleaseFunc()
-				require.EqualValues(t, 902, sel.Account.ID)
-				require.Zero(t, cache.mutations)
-				require.Equal(t, advanced == "true", f.svc.initializedOpenAIAccountScheduler() != nil)
-				require.True(t, sel.PreserveStickyBinding())
-			})
-		}
-	}
-}
-
-// Force all three POSTs to read the same unowned snapshot. Only the
-// admission CAS may choose the winner, even before account selection.
 type responsesSnapshotBarrier struct {
 	*wsRouteTestCache
 	ready chan struct{}
@@ -1033,7 +690,7 @@ func TestResponsesLostOwnerDuringRetry(t *testing.T) {
 	require.NoError(t, err)
 	defer sel.ReleaseFunc()
 	require.EqualValues(t, 902, sel.Account.ID)
-	g := openAIWSReconnectFromContext(ctx).post
+	g := openAIHTTPRoute(ctx).post
 	next := g.current
 	next.Owner = "responses/another"
 	ok, err := f.cache.CompareAndSwapOpenAIWSSessionRoute(f.ctx, f.group, g.keys, g.current, next, time.Minute)
@@ -1051,49 +708,6 @@ func TestResponsesLostOwnerDuringRetry(t *testing.T) {
 
 // A verified private tool batch can continue over HTTP on the original
 // binding as soon as the WS reader is idle. It never authorizes another.
-func TestResponsesPinnedIdleReader(t *testing.T) {
-	f := newHandoffFixture(t)
-	body := []byte(handoffResume)
-	scope, _ := resolveOpenAIWSExecutionScope(f.request("POST"), body, 15)
-	key := openAIWSSessionPreemptKey{f.group, 15, scope}
-	store := f.svc.getOpenAIWSStateStore().(*defaultOpenAIWSStateStore)
-	g, err := f.svc.readNativeWSRoute(f.ctx, store, key, "901:42")
-	require.NoError(t, err)
-	require.NoError(t, g.claim(f.ctx, "native"))
-	var tools openAIWSToolDelivery
-	require.True(t, tools.add(gjson.Parse(wsPinnedReason)))
-	require.True(t, tools.add(gjson.Parse(wsPinnedTool)))
-	require.NoError(t, g.complete(f.ctx, "conn", "state", tools.proof("step")))
-	_, _, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), body)
-	require.ErrorIs(t, err, ErrOpenAIWSReconnectRejected)
-	ready, done := make(chan struct{}), make(chan error, 1)
-	go func() {
-		_, e := g.readNext(f.ctx, func(ctx context.Context) ([]byte, error) {
-			close(ready)
-			<-ctx.Done()
-			return nil, ctx.Err()
-		})
-		f.svc.releaseOpenAIWSSessionPreemptOwner(f.ctx, key, g.current.Owner)
-		done <- e
-	}()
-	select {
-	case <-ready:
-	case <-f.ctx.Done():
-		t.Fatal("reader not idle")
-	}
-	ctx, c, a, finish := f.selectHTTP(t, handoffResume)
-	require.ErrorIs(t, <-done, errOpenAIWSSessionPreempted)
-	require.EqualValues(t, 901, a.ID)
-	require.False(t, openAIWSReconnectFromContext(ctx).canMove())
-	f.svc.httpUpstream = &httpUpstreamSequenceRecorder{responses: []*http.Response{openAIResetRetryStreamResponse("ok", io.NopCloser(strings.NewReader(openAIResetRetryCompletedStream)))}}
-	_, err = f.svc.Forward(ctx, c, a, body)
-	require.NoError(t, err)
-	finish()
-	require.Equal(t, "901:42", f.cache.route.bindingID())
-	require.True(t, f.cache.route.stateless())
-	require.Empty(t, f.cache.owners)
-}
-
 func TestResponsesVerifiedHistory(t *testing.T) {
 	for _, mode := range []string{"plain", "private", "commentary", "second_batch"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1137,65 +751,40 @@ func TestResponsesVerifiedHistory(t *testing.T) {
 			require.NotContains(t, string(out), "prior-account")
 			require.Contains(t, string(out), "saved")
 			require.Equal(t, strings.Contains(want, "opaque"), strings.Contains(string(out), "opaque"))
-			f.cache.route = receipt
-			frame := strings.Replace(next, `{`, `{"type":"response.create",`, 1)
-			c := f.request("GET")
-			ctx, sel, err := f.selectWS(t, c, frame)
-			require.NoError(t, err)
-			defer sel.ReleaseFunc()
-			require.EqualValues(t, 902, sel.Account.ID)
-			f.stream(t, ctx, c, sel.Account, frame, []string{handoffFinal}, false, want)
 		})
 	}
 }
 
 func TestResponsesReselectBeforeDispatch(t *testing.T) {
-	for _, ws := range []bool{true, false} {
-		t.Run(map[bool]string{true: "ws", false: "http"}[ws], func(t *testing.T) {
-			f := newHandoffFixture(t)
-			f.exhaust()
-			acc := openAILegacyNonBatchFailoverTestAccount(903, 44, f.group, 30)
-			acc.Extra = f.accounts[1].Extra
-			acc.Credentials = f.accounts[1].Credentials
-			f.svc.accountRepo = stubOpenAIAccountRepo{accounts: append(f.accounts, *acc)}
-			body := handoffPrefix + handoffQuestion + "," + wsPinnedFinal + "," + handoffQuestion + "]}"
-			frame := strings.Replace(body, `{`, `{"type":"response.create",`, 1)
-			hash := f.svc.GenerateSessionHash(f.request("POST"), []byte(body))
-			require.NoError(t, f.svc.setStickySessionAccountID(f.ctx, &f.group, hash, 902, time.Hour))
-			var ctx context.Context
-			var err error
-			var finish func()
-			transport := OpenAIUpstreamTransportAny
-			if ws {
-				transport = OpenAIUpstreamTransportResponsesWebsocketV2Ingress
-				ctx, err = f.svc.WithOpenAIWSReconnectRoute(f.ctx, f.request("GET"), []byte(frame))
-			} else {
-				ctx, finish, err = f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
-				if err == nil {
-					defer finish()
-				}
-			}
-			require.NoError(t, err)
-			trial := func(cx context.Context, ex map[int64]struct{}) (int64, error) {
-				sel, _, e := f.svc.SelectAccountWithSchedulerForCapability(cx, &f.group, "", hash, "gpt-5.1", ex, transport, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
-				if e != nil || sel == nil || sel.Account == nil {
-					return 0, e
-				}
-				if sel.ReleaseFunc != nil {
-					sel.ReleaseFunc()
-				}
-				return sel.Account.ID, nil
-			}
-			first, e := trial(ctx, nil)
-			require.NoError(t, e)
-			require.EqualValues(t, 902, first)
-			exclude := map[int64]struct{}{first: {}}
-			sec, e := trial(ctx, exclude)
-			require.NoError(t, e)
-			require.EqualValues(t, 903, sec)
-			t.Logf("handoff_measured pre_dispatch ws=%v initial=%d second=%d writes=0", ws, first, sec)
-		})
+	f := newHandoffFixture(t)
+	f.exhaust()
+	acc := openAILegacyNonBatchFailoverTestAccount(903, 44, f.group, 30)
+	acc.Extra = f.accounts[1].Extra
+	acc.Credentials = f.accounts[1].Credentials
+	f.svc.accountRepo = stubOpenAIAccountRepo{accounts: append(f.accounts, *acc)}
+	body := handoffPrefix + handoffQuestion + "," + wsPinnedFinal + "," + handoffQuestion + "]}"
+	hash := f.svc.GenerateSessionHash(f.request("POST"), []byte(body))
+	require.NoError(t, f.svc.setStickySessionAccountID(f.ctx, &f.group, hash, 902, time.Hour))
+	ctx, finish, err := f.svc.BeginOpenAIHTTPResponses(f.ctx, f.request("POST"), []byte(body))
+	require.NoError(t, err)
+	defer finish()
+	trial := func(cx context.Context, ex map[int64]struct{}) (int64, error) {
+		sel, _, e := f.svc.SelectAccountWithSchedulerForCapability(cx, &f.group, "", hash, "gpt-5.1", ex, OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true, PlatformOpenAI)
+		if e != nil || sel == nil || sel.Account == nil {
+			return 0, e
+		}
+		if sel.ReleaseFunc != nil {
+			sel.ReleaseFunc()
+		}
+		return sel.Account.ID, nil
 	}
+	first, e := trial(ctx, nil)
+	require.NoError(t, e)
+	require.EqualValues(t, 902, first)
+	exclude := map[int64]struct{}{first: {}}
+	sec, e := trial(ctx, exclude)
+	require.NoError(t, e)
+	require.EqualValues(t, 903, sec)
 }
 
 func TestResponsesHTTPDispatchScope(t *testing.T) {
@@ -1330,7 +919,7 @@ func TestResponsesPendingToolHandoff(t *testing.T) {
 				t.Fatal("missing admission read")
 			}
 			if name == "another_write" {
-				require.NoError(t, r.post.beforeWrite(ctx, false, "step"))
+				require.NoError(t, r.post.beforeWrite(ctx, "step"))
 			}
 			if name != "committed" && name != "note_committed" && name != "note_late" && name != "lost_owner" {
 				d.commit(ctx)
@@ -1403,7 +992,7 @@ func TestResponsesBoundLabels(t *testing.T) {
 			before := f.cache.route
 			require.Contains(t, before.Revision, "/tools/")
 			body := prefix + "," + tc.call + "," + tc.result + "]}"
-			require.False(t, openAIWSIndependentFrame([]byte(body), "", strings.Split(before.Revision, "/tools/")[1]))
+			require.False(t, openAIWSIndependentFrame([]byte(body), strings.Split(before.Revision, "/tools/")[1]))
 			for _, bad := range []string{
 				strings.Replace(body, "step", "other", 1),
 				strings.Replace(body, "gpt-5.1", "other", 1),
@@ -1502,6 +1091,57 @@ func TestResponsesAttestedPrefix(t *testing.T) {
 			f.post(t, body, []string{handoffFinal})
 			require.EqualValues(t, 902, f.cache.route.AccountID)
 			require.Empty(t, f.cache.owners)
+		})
+	}
+}
+
+func TestWSUnmanagedFollowUpStopsBeforeWrite(t *testing.T) {
+	for _, mode := range []string{OpenAIWSIngressModeHTTPBridge, OpenAIWSIngressModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cfg := passthroughLifecycleConfig()
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
+			up := newStagedPassthroughConn()
+			svc := newPassthroughLifecycleService(cfg, up)
+			peer := &httpUpstreamSequenceRecorder{responses: []*http.Response{{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + handoffFinal + "\n\n"))}}}
+			svc.httpUpstream = peer
+			a := passthroughLifecycleAccount()
+			a.Type = AccountTypeOAuth
+			a.Credentials = map[string]any{"access_token": "local", "chatgpt_account_id": "test"}
+			a.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": mode}
+			srv, done := startPassthroughHookRecordingServer(t, ctx, svc, a, &OpenAIWSIngressHooks{})
+			defer srv.Close()
+			const frame = `{"type":"response.create","model":"gpt-5.1","store":false,"input":[{"role":"user","content":"check"}]}`
+			client := dialPassthroughLifecycleClientWithPayload(t, srv, frame)
+			defer client.CloseNow()
+			if mode == OpenAIWSIngressModePassthrough {
+				require.NotEmpty(t, requirePassthroughUpstreamWrite(t, up, time.Second))
+				up.Send(handoffFinal)
+			}
+			event, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+			require.NoError(t, err)
+			require.Equal(t, "response.completed", gjson.GetBytes(event, "type").Str)
+			svc.BlockAccountScheduling(a, time.Now().Add(time.Minute), "test")
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(frame)))
+			if mode == OpenAIWSIngressModePassthrough {
+				_, _, err = client.Read(ctx)
+				require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err))
+			}
+			select {
+			case <-up.writes:
+				t.Fatal("disabled passthrough account received a second request")
+			case err := <-done:
+				require.Error(t, err)
+				if mode == OpenAIWSIngressModeHTTPBridge {
+					require.Equal(t, 1, peer.callCount)
+				}
+				var refusal *OpenAIWSClientCloseError
+				require.ErrorAs(t, err, &refusal)
+			case <-ctx.Done():
+				t.Fatal("ingress did not close")
+			}
 		})
 	}
 }

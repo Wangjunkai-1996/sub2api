@@ -24,7 +24,7 @@ func (s *OpenAIGatewayService) CheckForeignResponsesRoute(ctx context.Context, c
 		c.Request.URL.Path != openAIResponsesEndpoint || gjson.GetBytes(frame, "stream").Type != gjson.True {
 		return nil
 	}
-	checked, err := s.withResponsesRoute(ctx, c, frame, true)
+	checked, err := s.withResponsesRoute(ctx, c, frame)
 	if err != nil {
 		return err
 	}
@@ -124,14 +124,14 @@ func (s *OpenAIGatewayService) checkPoolResponsesSelection(ctx context.Context, 
 	}
 	a, e := sel.Account, sel.Egress
 	if !sel.Acquired || sel.ReleaseFunc == nil || e == nil || e.Lease == nil || a.SelectedEgress == nil {
-		logOpenAIWSModeInfo("responses_route outcome=missing_pool_egress attempt=%s", r.attempt)
+		logOpenAIWSModeInfo("responses_route outcome=missing_pool_egress")
 		return ErrAccountEgressUnavailable
 	}
 	lease := e.Lease.ref()
 	if e != a.SelectedEgress || e.BindingID != StableAccountEgressBindingID(a.ID, e.RouteID) ||
 		!r.allowsTarget(e.BindingID) || lease.ID == "" || lease.AccountID != a.ID || lease.BindingID != e.BindingID ||
 		lease.RouteID != e.RouteID || lease.IdentityID != e.IdentityID || lease.ConfigVersion != e.ConfigVersion {
-		logOpenAIWSModeInfo("responses_route outcome=pool_egress_mismatch attempt=%s", r.attempt)
+		logOpenAIWSModeInfo("responses_route outcome=pool_egress_mismatch")
 		return ErrAccountEgressConfigStale
 	}
 	if e.Lease.phaseSnapshot() != accountEgressLeasePhaseActive || e.Lease.terminalError() != nil || e.Lease.Context().Err() != nil {

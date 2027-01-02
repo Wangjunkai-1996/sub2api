@@ -16,9 +16,7 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// A connection can keep its handshake headers across prewarm and turn. The
-// normal scope resolver picks the first thread it sees, but a cold start must
-// also check the remaining sources before sending this frame to another account.
+// Check all declared thread sources before allowing a change of account.
 func openAIWSReconnectThreadMatches(c *gin.Context, raw []byte, threadID string) bool {
 	if strings.TrimSpace(threadID) == "" || openAIWSExecutionSubagent(c, raw) != "" {
 		return false
@@ -149,12 +147,6 @@ func responsesItemLabel(item gjson.Result) responsesLabel {
 	return originLabel
 }
 
-// Codex labels inline items. Drop only the direct item ID on an account
-// change. The call_id linking each invocation to its output must survive.
-func stripOpenAIWSReconnectItemIDs(body []byte) []byte {
-	return new(openAIWSHistoryCheck).normalize(body)
-}
-
 // An interrupted turn and a closed transcript have different requirements.
 // Neither validation copy nor inline reasoning ever authorizes a move.
 type openAIWSHistoryCheck struct {
@@ -221,43 +213,6 @@ func publicReasoningItem(item gjson.Result) (string, bool) {
 		return "", false
 	}
 	return `{"type":"reasoning","summary":` + item.Get("summary").Raw + "}", true
-}
-
-// Codex can retain the ID from the opening event even when the final
-// message has none. Omit a malformed direct label on plain assistant
-// messages only. Never rewrite a reference, tool ID or client transcript.
-func codexAssistantMessage(event string, raw []byte) []byte {
-	var path string
-	switch event {
-	case "response.output_item.added", "response.output_item.done":
-		if gjson.GetBytes(raw, "output_index").Int() != 0 {
-			return raw
-		}
-		path = "item"
-	case "response.completed", "response.done":
-		if gjson.GetBytes(raw, "response.output.#").Int() != 1 {
-			return raw
-		}
-		path = "response.output.0"
-	default:
-		return raw
-	}
-	item := parseRawJSONView(raw).Get(path)
-	if item.Get("type").Str != "message" || item.Get("role").Str != "assistant" ||
-		item.Get("id").Type != gjson.String || responsesItemLabel(item) != invalidLabel ||
-		!shouldStripOpenAIResponsesInputItemID("message", item.Get("id").Str) {
-		return raw
-	}
-	opening := event == "response.output_item.added" && item.Get("status").Str == "in_progress" && item.Get("content").Raw == "[]" && !item.Get("phase").Exists()
-	final := item.Get("phase").Str == "final_answer" && item.Get("status").Str == "completed" && openAIWSIndependentContent(item.Get("content"))
-	if (!opening && !final) || !openAIWSOnlyFields(item, "type", "role", "id", "content", "phase", "status") ||
-		hasDuplicateJSONObjectKeys(item) || !openAIWSIndependentFields(item.Get("content"), 1) {
-		return raw
-	}
-	if clean, err := sjson.DeleteBytes(raw, path+".id"); err == nil {
-		return clean
-	}
-	return raw
 }
 
 func publicSearch(item gjson.Result) bool {
@@ -402,32 +357,16 @@ func (check *openAIWSHistoryCheck) normalize(body []byte) []byte {
 	return replaceOpenAIRawInput(body, input, items)
 }
 
-// Verify the exact wire input for an origin-only resume. The compatibility
-// layer already drops invalid upstream item IDs (e.g. a long message ID).
-// Reuse that operation, never a looser projection of tools or reasoning.
-func originInputMatches(raw, wire []byte) bool {
-	input := parseRawJSONView(raw).Get("input")
-	got := parseRawJSONView(wire).Get("input")
-	if !input.IsArray() || !got.IsArray() {
-		return false
-	}
-	if input.Raw == got.Raw {
-		return true
-	}
-	cleaned, changed, err := sanitizeOpenAIResponsesInputItemIDsWithInput(raw, input)
-	return err == nil && changed && parseRawJSONView(cleaned).Get("input").Raw == got.Raw
-}
-
 // Only inspect the original client frame. Compatibility transforms may have
 // already removed an encrypted item by the time the upstream payload is built.
 // The gateway cannot reconstruct omitted history or verify its semantics.
-func openAIWSIndependentFrame(raw []byte, warmupID, expectedBatch string) bool {
-	return new(openAIWSHistoryCheck).rejection(raw, warmupID, expectedBatch) == ""
+func openAIWSIndependentFrame(raw []byte, expectedBatch string) bool {
+	return new(openAIWSHistoryCheck).rejection(raw, expectedBatch) == ""
 }
 
 // An empty reason means the input passed. A complete tool batch alone
 // cannot attest to delivery on the previous connection.
-func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch string) string {
+func (check *openAIWSHistoryCheck) rejection(raw []byte, expectedBatch string) string {
 	check.projectPublic = true
 	root := parseRawJSONView(check.normalize(raw))
 	if check.invalid != "" {
@@ -437,21 +376,13 @@ func (check *openAIWSHistoryCheck) rejection(raw []byte, warmupID, expectedBatch
 		return "invalid_fields"
 	}
 	prev := root.Get("previous_response_id")
-	if prev.Exists() && prev.Type != gjson.Null && (warmupID == "" || prev.Type != gjson.String || prev.Str != warmupID) {
+	if prev.Exists() && prev.Type != gjson.Null {
 		return "incomplete_or_unsupported"
 	}
-	generate := root.Get("generate")
-	if generate.Exists() && generate.Type != gjson.True && generate.Type != gjson.False {
+	if generate := root.Get("generate"); generate.Exists() && generate.Type != gjson.True {
 		return "incomplete_or_unsupported"
 	}
 	input := root.Get("input")
-	if generate.Type == gjson.False {
-		// A nonempty prewarm could be the missing prefix of a later delta.
-		if warmupID == "" && (!input.Exists() || (input.IsArray() && !input.Get("0").Exists())) {
-			return ""
-		}
-		return "warmup"
-	}
 	if check.initial && expectedBatch == "" && input.Type == gjson.String && strings.TrimSpace(input.Str) != "" {
 		return ""
 	}
@@ -829,9 +760,8 @@ func (b openAIWSReconnectBatch) add(item gjson.Result) bool {
 
 // Keep only call IDs and fingerprints of pre-switch commands in memory.
 type openAIWSReconnectTools struct {
-	ids    map[string]bool
-	calls  map[[sha256.Size]byte]bool
-	turnID string
+	ids   map[string]bool
+	calls map[[sha256.Size]byte]bool
 }
 
 func openAIWSReconnectCallKey(item gjson.Result) ([sha256.Size]byte, bool) {
@@ -893,7 +823,7 @@ func (h *openAIWSReconnectTools) collectCalls(payload []byte, turnID string, bat
 		return true
 	})
 	if current != nil || user && turnID != "" || batchOnly {
-		h.calls, h.turnID = current, turnID
+		h.calls = current
 	}
 }
 
@@ -915,7 +845,7 @@ func (h *openAIWSReconnectTools) repeated(eventType string, message []byte) bool
 
 // The request was already dispatched. Report an incomplete response with
 // real usage when available, never a pre-dispatch rejection or a retry signal.
-func openAIWSBlockedToolEvent(id, model, stream string, terminal []byte, observed OpenAIUsage) []byte {
+func responsesBlockedToolEvent(id, model string, terminal []byte, observed OpenAIUsage) []byte {
 	const code = "tool_replay_blocked"
 	response := map[string]any{
 		"id": id, "object": "response", "model": model, "created_at": time.Now().Unix(),
@@ -937,9 +867,6 @@ func openAIWSBlockedToolEvent(id, model, stream string, terminal []byte, observe
 		}
 	}
 	event := map[string]any{"type": "response.incomplete", "sequence_number": openAIResponsesFailedSequenceNumber(terminal), "response": response}
-	if stream != "" {
-		event["stream_id"] = stream
-	}
 	body, err := json.Marshal(event)
 	if err != nil {
 		return []byte(`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"tool_replay_blocked"}}}`)
@@ -1073,7 +1000,7 @@ func historyInputDigest(scope string, raw []byte, limit int, public bool) respon
 // starts a new question. The normal validator requires a final reply.
 func closedHTTPTask(frame []byte, turn, batch string) bool {
 	check := openAIWSHistoryCheck{initial: true, boundLabels: true, originalTask: true}
-	if turn == "" || check.rejection(frame, "", "") != "" {
+	if turn == "" || check.rejection(frame, "") != "" {
 		return false
 	}
 	input := parseRawJSONView(frame).Get("input").Array()
@@ -1121,7 +1048,7 @@ func (h *responsesHistory) matchToolPrefix(scope string, frame []byte, version s
 	}
 	// A client-generated label is never evidence for migration.
 	h.pinnedOnly = true
-	logOpenAIWSModeInfo("ingress_ws_reconnect outcome=commentary_id_verified")
+	logOpenAIWSModeInfo("responses_route outcome=commentary_id_verified")
 	return true
 }
 

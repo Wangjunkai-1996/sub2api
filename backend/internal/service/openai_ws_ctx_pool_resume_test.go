@@ -31,9 +31,10 @@ func TestOpenAIWSCtxPoolLaterTurnFailover(t *testing.T) {
 			second: `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
 		},
 		{
-			name:      "read_eof_retries_same_account_once_then_stops",
-			second:    `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
-			transport: "eof",
+			name:       "read_eof_stops_without_replay",
+			second:     `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
+			transport:  "eof",
+			noFailover: true,
 		},
 		{
 			name:       "codex_retries_at_gateway_only",
@@ -42,14 +43,16 @@ func TestOpenAIWSCtxPoolLaterTurnFailover(t *testing.T) {
 			noFailover: true,
 		},
 		{
-			name:      "read_reset_retries_same_account_once_then_stops",
-			second:    `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
-			transport: "reset",
+			name:       "read_reset_stops_without_replay",
+			second:     `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
+			transport:  "reset",
+			noFailover: true,
 		},
 		{
-			name:      "read_timeout_stops_without_replacement",
-			second:    `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
-			transport: "timeout",
+			name:       "read_timeout_stops_without_replacement",
+			second:     `{"type":"response.create","model":"gpt-5.1","store":true,"input":[{"role":"user","content":"second"}]}`,
+			transport:  "timeout",
+			noFailover: true,
 		},
 		{
 			name:       "canceled_root_stops_without_replacement",
@@ -243,16 +246,13 @@ func TestOpenAIWSCtxPoolLaterTurnFailover(t *testing.T) {
 			if previousID := gjson.Get(tc.second, "previous_response_id").String(); previousID != "" {
 				require.Equal(t, previousID, writesA[1]["previous_response_id"])
 			}
-			wantDials := 1
 			if retryAConn != nil {
-				wantDials++
 				retryAConn.mu.Lock()
-				retryWrites := append([]map[string]any(nil), retryAConn.writes...)
+				retryWrites := len(retryAConn.writes)
 				retryAConn.mu.Unlock()
-				require.Len(t, retryWrites, 1, "transport recovery may retry the same account only once")
-				require.Equal(t, writesA[1]["input"], retryWrites[0]["input"])
+				require.Zero(t, retryWrites, "an ambiguous write must not be replayed")
 			}
-			require.Equal(t, wantDials, dialer.DialCount())
+			require.Equal(t, 1, dialer.DialCount())
 			if tc.oauth {
 				for key, kind := range map[string]string{"session_id": "session", "thread_id": "thread"} {
 					raw := gjson.Get(tc.second, "client_metadata."+key).String()
