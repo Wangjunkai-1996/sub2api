@@ -302,6 +302,19 @@ func classifyNoAccountErrorWithContext(
 	return classification
 }
 
+// A channel denial on an earlier platform must not hide a later cooldown.
+func classifyRemainingPoolFailure(c *gin.Context, selectionCtx context.Context,
+	diag service.ModelAvailabilityDiagnoser, apiKey *service.APIKey, routingModel, displayModel, platform string, err error,
+) noAccountErrorClassification {
+	cls := classifyNoAccountErrorWithContext(c, selectionCtx, diag, apiKey, routingModel, displayModel, platform)
+	cls = classifySelectionFailureError(err, cls)
+	cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
+	if !cls.ModelNotFound {
+		markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+	}
+	return cls
+}
+
 func (h *OpenAIGatewayHandler) handleSelectionFailure(c *gin.Context, classification noAccountErrorClassification, streamStarted bool) {
 	classification = openAIDeferredSelectionFailure(c, classification)
 	// Stop the compact heartbeat before inspecting or changing response headers.

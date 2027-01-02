@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -773,5 +774,32 @@ func TestChannelRestrictionWinsOverQueuedCooldown(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, c.Writer.Status())
 		require.Empty(t, c.Writer.Header().Get("Retry-After"))
 		require.Contains(t, cls.Message, "requested")
+	}
+}
+
+func TestRemainingPoolCooldownAfterChannelDenial(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.RetryAfterMaxSeconds = 7
+	h := &OpenAIGatewayHandler{cfg: cfg}
+	key := &service.APIKey{GroupID: ptrInt64(7), Group: &service.Group{Platform: service.PlatformComposite}}
+	prior := compositePoolAttemptPolicyFailure{ChannelRestricted: true}
+	err := &service.OpenAI429CooldownError{RetryAfter: time.Minute}
+	require.False(t, shouldRespondCompositePoolPolicyFailureOnSelectionError(prior, err))
+	for _, anthropic := range []bool{false, true} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		ctx := service.WithCompositePoolDeniedPlatforms(c.Request.Context(), []string{service.PlatformOpenAI})
+		diag := &fakeDiagnoser{resp: service.ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true, RetryAfterSeconds: 60}}
+		cls := classifyRemainingPoolFailure(c, ctx, diag, key, "route", "client", service.PlatformOpenAI, err)
+		require.Empty(t, recorder.Header().Get("Retry-After"))
+		if anthropic {
+			h.handleAnthropicSelectionFailure(c, cls, false)
+		} else {
+			h.handleSelectionFailure(c, cls, false)
+		}
+		require.Equal(t, http.StatusTooManyRequests, recorder.Code)
+		require.Equal(t, "7", recorder.Header().Get("Retry-After"))
+		require.Equal(t, "account_pool_rate_limited", gjson.Get(recorder.Body.String(), "error.code").String())
 	}
 }

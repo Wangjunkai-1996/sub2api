@@ -994,14 +994,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					h.handleStreamingAwareError(cc, status, code, message, streamStarted)
 				})
 			} else if lastPolicyFailure.isChannelRestrictionOnly() {
-				cls := classifyNoAccountErrorWithContext(c, selectionCtx, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform)
-				cls = classifySelectionFailureError(err, cls)
-				cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
-				if !cls.ModelNotFound {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-				}
-				cls.applyRetryAfter(c)
-				h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+				cls := classifyRemainingPoolFailure(c, selectionCtx, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform, err)
+				h.handleSelectionFailure(c, cls, streamStarted)
 			} else {
 				h.handleFailoverExhaustedSimple(c, 502, streamStarted)
 			}
@@ -1989,13 +1983,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						h.anthropicStreamingAwareError(cc, status, code, message, streamStarted)
 					})
 				} else if lastPolicyFailure.isChannelRestrictionOnly() {
-					cls := classifyNoAccountErrorWithContext(c, selectionCtx, h.gatewayService, apiKey, currentRoutingModel, reqModel, openAICompatibleRequestPlatform(selectionCtx, apiKey))
-					cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
-					if !cls.ModelNotFound {
-						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-					}
-					cls.applyRetryAfter(c)
-					h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+					cls := classifyRemainingPoolFailure(c, selectionCtx, h.gatewayService, apiKey, currentRoutingModel, reqModel, openAICompatibleRequestPlatform(selectionCtx, apiKey), err)
+					h.handleAnthropicSelectionFailure(c, cls, streamStarted)
 				} else {
 					h.anthropicStreamingAwareError(c, http.StatusBadGateway, "api_error", "Upstream request failed", streamStarted)
 				}

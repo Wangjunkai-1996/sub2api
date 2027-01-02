@@ -21,10 +21,27 @@ import (
 )
 
 func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInStickyWeightedMode(t *testing.T) {
+	runStickyWeightedContinuation(t, 0)
+}
+
+func TestBoundContinuationHandshakeDoesNotSwitchAccount(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) { runStickyWeightedContinuation(t, status) })
+	}
+}
+
+type continuationRepo struct {
+	*openAIWSFailoverHandlerAccountRepoStub
+}
+
+func (*continuationRepo) SetError(context.Context, int64, string) error { return nil }
+
+func runStickyWeightedContinuation(t *testing.T, handshakeStatus int) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
 
-	var preferredHits atomic.Int32
+	var preferredHits, boundHandshakes atomic.Int32
 	boundReceivedCh := make(chan []byte, 4)
 
 	preferredUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,6 +51,10 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 	defer preferredUpstream.Close()
 
 	boundUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if boundHandshakes.Add(1) > 1 && handshakeStatus != 0 {
+			w.WriteHeader(handshakeStatus)
+			return
+		}
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
 		if err != nil {
 			return
@@ -55,6 +76,9 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 			writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
 			_ = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"`+respID+`","model":"gpt-5.1","usage":{"input_tokens":5,"output_tokens":2}}}`))
 			cancelWrite()
+			if handshakeStatus != 0 {
+				return
+			}
 		}
 	}))
 	defer boundUpstream.Close()
@@ -119,7 +143,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 	cfg.Gateway.MaxAccountSwitches = 2
 
-	accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
+	accountRepo := &continuationRepo{&openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}}
 	rateLimitSvc := service.NewRateLimitService(accountRepo, nil, cfg, nil, nil)
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
@@ -200,13 +224,28 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 	connB := dial()
 	defer func() { _ = connB.CloseNow() }()
 	writeCtx2, cancelWrite2 := context.WithTimeout(context.Background(), 3*time.Second)
-	require.NoError(t, connB.Write(writeCtx2, coderws.MessageText, []byte(
+	// Stored continuations can redial the owner when its transport closed.
+	continuation := []byte(
 		`{"type":"response.create","model":"gpt-5.1","store":false,"previous_response_id":"resp_ws_weighted_turn_1","input":[{"type":"message","role":"user","content":"Which word?"}]}`,
-	)))
+	)
+	if handshakeStatus != 0 {
+		continuation = []byte(strings.Replace(string(continuation), `"store":false`, `"store":true`, 1))
+	}
+	require.NoError(t, connB.Write(writeCtx2, coderws.MessageText, continuation))
 	cancelWrite2()
 	readCtx2, cancelRead2 := context.WithTimeout(context.Background(), 3*time.Second)
 	_, msgB, err := connB.Read(readCtx2)
 	cancelRead2()
+	if handshakeStatus != 0 {
+		require.GreaterOrEqual(t, boundHandshakes.Load(), int32(2))
+		require.Zero(t, preferredHits.Load(), "a bound continuation cannot switch to another account")
+		var closed coderws.CloseError
+		require.ErrorAs(t, err, &closed)
+		if handshakeStatus == http.StatusTooManyRequests {
+			require.Equal(t, coderws.StatusTryAgainLater, closed.Code)
+		}
+		return
+	}
 	require.NoError(t, err)
 	require.Equal(t, "response.completed", gjson.GetBytes(msgB, "type").String())
 	require.Equal(t, "resp_ws_weighted_turn_2", gjson.GetBytes(msgB, "response.id").String())

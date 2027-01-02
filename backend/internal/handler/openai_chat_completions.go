@@ -242,14 +242,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.handleStreamingAwareError(cc, status, code, message, streamStarted)
 					})
 				} else if lastPolicyFailure.isChannelRestrictionOnly() {
-					cls := classifyNoAccountErrorWithContext(c, selectionCtx, h.gatewayService, apiKey, forwardModel, reqModel, openAICompatibleRequestPlatform(selectionCtx, apiKey))
-					cls = classifySelectionFailureError(err, cls)
-					cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
-					if !cls.ModelNotFound {
-						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-					}
-					cls.applyRetryAfter(c)
-					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+					cls := classifyRemainingPoolFailure(c, selectionCtx, h.gatewayService, apiKey, forwardModel, reqModel, openAICompatibleRequestPlatform(selectionCtx, apiKey), err)
+					h.handleSelectionFailure(c, cls, streamStarted)
 				} else {
 					h.handleStreamingAwareError(c, http.StatusBadGateway, "api_error", "Upstream request failed", streamStarted)
 				}
