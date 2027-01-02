@@ -306,7 +306,9 @@ args=(--app-dir "$repo_root" --version "$BASE" --scope "$RELEASE_SCOPE" --reason
 - 本地镜像标签、release manifest 和稍后服务器加载的标签完全一致。
 - 归档的定价 JSON 可解析，镜像内运行用户能读取同一资源，SHA-256 一致。保存构建输出的原始 `REQUEST` 和 `ARCHIVE`，将核实的 request 原样保存为 `$DIR/request.json`。
 
-### 6.1 首次启用原生 WS 跨账号恢复
+### 6.1 首次启用共享会话回执协议
+
+协议名、发布模式和环境变量沿用旧名。HTTP Responses 用这套协议校验原账号、在途请求和工具回执，原生 WS 已移除这次新增的跨账号重连逻辑。
 
 带 `com.kkai.ws-route-protocol=1` 的镜像需要匹配的 Mac 入口和控制器的 `ws-route-handoff-v1` 能力。首次交接涉及两个角色共享的会话写入，须在构建前按第 7.0 节核实 `both` 和控制器。范围受限时暂停，不自行扩大。
 
