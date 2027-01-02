@@ -694,6 +694,9 @@ func (s *OpenAIGatewayService) checkChannelPricingRestriction(ctx context.Contex
 	if groupID == nil || s.channelService == nil || requestedModel == "" {
 		return false
 	}
+	if count, ok := ctx.Value(tokenCountChannelKey{}).(tokenCountChannel); ok {
+		requestedModel = count.model
+	}
 	if openAICompositePoolActive(ctx) {
 		return checkCompositePoolChannelPricingRestriction(ctx, func(candCtx context.Context) bool {
 			return s.checkChannelPricingRestriction(candCtx, groupID, requestedModel)
@@ -710,6 +713,12 @@ func (s *OpenAIGatewayService) checkChannelPricingRestriction(ctx context.Contex
 func (s *OpenAIGatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context, groupID int64, account *Account, requestedModel string, requireCompact bool) bool {
 	if s.channelService == nil || account == nil {
 		return false
+	}
+	if _, counting := ctx.Value(tokenCountChannelKey{}).(tokenCountChannel); counting {
+		decision, err := s.ResolveTokenCountChannel(WithResolvedTargetPlatform(ctx, account.Platform), &groupID, account)
+		// A lookup failure is not evidence of a permanent model restriction.
+		// The handler checks the selected account again and fails closed.
+		return err == nil && decision.AccountRestricted
 	}
 	poolActive := openAICompositePoolActive(ctx)
 	if compactForwardModel, ok := openAIForwardModelFromContext(ctx); ok {

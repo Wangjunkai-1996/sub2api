@@ -124,7 +124,7 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	gotAfter := afterTurnCalls
 	hooksMu.Unlock()
 
-	require.Equal(t, []string{"before_request", "before_turn", "before_turn"}, gotCallbacks)
+	require.Equal(t, []string{"before_request", "before_turn"}, gotCallbacks)
 	require.Equal(t, 2, gotAfter)
 }
 

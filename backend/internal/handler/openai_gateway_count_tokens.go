@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +17,44 @@ import (
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
+
+// Channel denials are local to this count request. They must not consume the
+// transport retry budget or turn a remaining pool cooldown into a 502.
+type tokenCountPool struct {
+	platforms compositePoolPlatformDenials
+	accounts  map[int64]struct{}
+}
+
+func (p *tokenCountPool) excluded(failed map[int64]struct{}) map[int64]struct{} {
+	if len(p.accounts) == 0 {
+		return failed
+	}
+	ids := maps.Clone(failed)
+	maps.Copy(ids, p.accounts)
+	return ids
+}
+
+// check resolves the mapping in the selected platform and rejects before
+// forwarding or local estimation. The caller releases any acquired slot.
+func (p *tokenCountPool) check(ctx context.Context, gateway *service.OpenAIGatewayService, groupID *int64, account *service.Account) (service.ChannelMappingResult, bool, error) {
+	ctx = compositePoolAttemptContext(ctx, account)
+	decision, err := gateway.ResolveTokenCountChannel(ctx, groupID, account)
+	if err != nil {
+		return decision.Mapping, false, err
+	}
+	if decision.PlatformRestricted {
+		p.platforms.deny(account.Platform)
+		return decision.Mapping, false, nil
+	}
+	if decision.AccountRestricted {
+		if p.accounts == nil {
+			p.accounts = make(map[int64]struct{})
+		}
+		p.accounts[account.ID] = struct{}{}
+		return decision.Mapping, false, nil
+	}
+	return decision.Mapping, true, nil
+}
 
 // ResponsesInputTokens handles native OpenAI POST
 // /v1/responses/input_tokens requests without routing them through the normal
@@ -85,9 +125,13 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 		return
 	}
 
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
-	if compositePoolAttemptPolicyApplies(c, apiKey) {
-		channelMapping = service.ChannelMappingResult{MappedModel: reqModel}
+	isPool := compositePoolAttemptPolicyApplies(c, apiKey)
+	var pool tokenCountPool
+	channelMapping := service.ChannelMappingResult{MappedModel: reqModel}
+	if isPool {
+		c.Request = c.Request.WithContext(service.WithTokenCountChannel(c.Request.Context(), reqModel, false, ""))
+	} else {
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 	}
 	routingModel := reqModel
 	forwardBody := body
@@ -110,10 +154,16 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
+		selectionCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), &pool.platforms)
+		if !ok {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+			h.errorResponse(c, http.StatusNotFound, "model_not_found", "Model is not enabled in this channel")
+			return
+		}
 		requestStart := time.Now()
 		account, selectErr := h.gatewayService.SelectAccountForTokenCountExcluding(
-			c.Request.Context(), apiKey.GroupID, sessionHash, routingModel,
-			service.OpenAIEndpointCapabilityChatCompletions, requestPlatform, failedAccountIDs,
+			selectionCtx, apiKey.GroupID, sessionHash, routingModel,
+			service.OpenAIEndpointCapabilityChatCompletions, requestPlatform, pool.excluded(failedAccountIDs),
 		)
 		service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 		if selectErr != nil || account == nil {
@@ -144,18 +194,28 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 			h.handleSelectionFailure(c, cls, false)
 			return
 		}
+		attemptBody := forwardBody
+		if isPool {
+			mapping, allowed, policyErr := pool.check(selectionCtx, h.gatewayService, apiKey.GroupID, account)
+			if !allowed {
+				if policyErr != nil {
+					h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Channel policy unavailable")
+					return
+				}
+				attempt--
+				continue
+			}
+			if mapping.Mapped {
+				attemptBody = h.gatewayService.ReplaceModelInBody(body, mapping.MappedModel)
+			}
+		}
 		if rejectSelectedAccountIfModerated(c, account.ID, nil, h.openAISecurityAuditError) {
 			return
 		}
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-		attemptBody := forwardBody
 		forwardCtx := c.Request.Context()
-		if compositePoolAttemptPolicyApplies(c, apiKey) {
+		if isPool {
 			forwardCtx = compositePoolAttemptContext(forwardCtx, account)
-			attemptMapping := h.gatewayService.CompositePoolAttemptChannelMapping(forwardCtx, apiKey.GroupID, reqModel)
-			if attemptMapping.Mapped {
-				attemptBody = h.gatewayService.ReplaceModelInBody(body, attemptMapping.MappedModel)
-			}
 		}
 		forwardErr := h.gatewayService.ForwardResponsesInputTokens(forwardCtx, c, account, attemptBody)
 		if forwardErr == nil {
@@ -305,9 +365,13 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, false)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(false, false)))
 
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
-	if compositePoolAttemptPolicyApplies(c, apiKey) {
-		channelMapping = service.ChannelMappingResult{MappedModel: reqModel}
+	isPool := compositePoolAttemptPolicyApplies(c, apiKey)
+	var pool tokenCountPool
+	channelMapping := service.ChannelMappingResult{MappedModel: reqModel}
+	if isPool {
+		c.Request = c.Request.WithContext(service.WithTokenCountChannel(c.Request.Context(), reqModel, true, preferredMappedModel))
+	} else {
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 	}
 	mappedBodyForMessages := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
 
@@ -340,10 +404,16 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
+		selectionCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), &pool.platforms)
+		if !ok {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+			h.anthropicErrorResponse(c, http.StatusNotFound, "model_not_found", "Model is not enabled in this channel")
+			return
+		}
 		requestStart := time.Now()
 		selection, _, selectErr := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(), apiKey.GroupID, "", sessionHash, currentRoutingModel,
-			failedAccountIDs, service.OpenAIUpstreamTransportAny,
+			selectionCtx, apiKey.GroupID, "", sessionHash, currentRoutingModel,
+			pool.excluded(failedAccountIDs), service.OpenAIUpstreamTransportAny,
 			service.OpenAIEndpointCapabilityChatCompletions, false, false, false, requestPlatform,
 		)
 		service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
@@ -370,6 +440,28 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		}
 
 		account := selection.Account
+		// Avoid waiting on a denied platform. A wait plan can outlive the
+		// channel snapshot, so repeat the check after materializing it.
+		waiting := !selection.Acquired
+		attemptMapping := channelMapping
+		checkChannel := func(release func()) (allowed bool, err error) {
+			attemptMapping, allowed, err = pool.check(selectionCtx, h.gatewayService, apiKey.GroupID, account)
+			if !allowed && release != nil {
+				release()
+			}
+			if err != nil {
+				h.anthropicErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Channel policy unavailable")
+			}
+			return allowed, err
+		}
+		if isPool {
+			if allowed, err := checkChannel(selection.ReleaseFunc); err != nil {
+				return
+			} else if !allowed {
+				attempt--
+				continue
+			}
+		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		accountRelease, acquireErr := h.acquireCountTokensAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqLog)
@@ -391,15 +483,21 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 			return
 		}
 		account = selection.Account
+		if isPool && waiting {
+			if allowed, err := checkChannel(accountRelease); err != nil {
+				return
+			} else if !allowed {
+				attempt--
+				continue
+			}
+		}
 		if rejectSelectedAccountIfModerated(c, account.ID, accountRelease, h.anthropicSecurityAuditError) {
 			return
 		}
 		c.Set(openAIDeferredSelectionKey, nil)
-		attemptMapping := channelMapping
 		forwardCtx := c.Request.Context()
-		if compositePoolAttemptPolicyApplies(c, apiKey) {
+		if isPool {
 			forwardCtx = compositePoolAttemptContext(forwardCtx, account)
-			attemptMapping = h.gatewayService.CompositePoolAttemptChannelMapping(forwardCtx, apiKey.GroupID, reqModel)
 		}
 		forwardBody := mappedBodyForMessages(attemptMapping.Mapped, attemptMapping.MappedModel)
 		forwardErr := h.gatewayService.ForwardCountTokensAsAnthropic(forwardCtx, c, account, forwardBody, preferredMappedModel)

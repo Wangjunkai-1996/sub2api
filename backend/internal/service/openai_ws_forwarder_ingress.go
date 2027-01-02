@@ -424,7 +424,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		requestModel := originalModel
 		if hooks != nil && hooks.MapRequestModel != nil {
-			mappedModel, mapErr := hooks.MapRequestModel(turn, originalModel)
+			mappedModel, mapErr := hooks.MapRequestModel(turn, originalModel, false)
 			if mapErr != nil {
 				return openAIWSClientPayload{}, mapErr
 			}
