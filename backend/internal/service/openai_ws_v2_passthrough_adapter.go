@@ -814,7 +814,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		initialRequestModel = openAIWSPassthroughRequestModelForFrame(firstClientMessage)
 	}
 	if hooks != nil && hooks.MapRequestModel != nil {
-		mappedModel, mapErr := hooks.MapRequestModel(1, initialRequestModel)
+		mappedModel, mapErr := hooks.MapRequestModel(1, initialRequestModel, true)
 		if mapErr != nil {
 			return mapErr
 		}
@@ -1162,16 +1162,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						return payload, nil, err
 					}
 				}
-				if hooks != nil && hooks.BeforeTurn != nil {
-					if err := hooks.BeforeTurn(turnNo); err != nil {
-						return payload, nil, err
-					}
-				}
 				if err := s.checkUnmanagedWSAccount(account); err != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "session routing unavailable; please retry later", ErrOpenAIWSReconnectRejected)
 				}
 				if hooks != nil && hooks.MapRequestModel != nil {
-					upstreamModel, err := hooks.MapRequestModel(turnNo, requestModelForThisFrame)
+					upstreamModel, err := hooks.MapRequestModel(turnNo, requestModelForThisFrame, true)
 					if err != nil {
 						return payload, nil, err
 					}
@@ -1229,6 +1224,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			//     覆盖（Store(nil)），因为 OpenAI 上游对该帧实际不传
 			//     service_tier 时按 default 处理，billing 应如实反映。
 			if policyErr == nil && blocked == nil && isResponseCreate {
+				// Admit once, after policy checks and before forwarding the frame.
 				usageMeta.captureRequestedReasoningEffort(originalResponseCreate, model, requestModelForThisFrame)
 				if hooks != nil && hooks.BeforeTurn != nil {
 					if err := hooks.BeforeTurn(turnNo); err != nil {

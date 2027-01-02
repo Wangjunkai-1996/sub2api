@@ -4240,6 +4240,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
 			return
 		}
+		recheckAccount := func(checkCtx context.Context) error {
+			if err := h.gatewayService.RecheckOpenAIAccountSchedulable(checkCtx, account); err != nil {
+				return err
+			}
+			return h.gatewayService.RecheckOpenAICyberAccountCooldown(checkCtx, account)
+		}
 		hooks := &service.OpenAIWSIngressHooks{
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         reqModel,
@@ -4302,7 +4308,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				return nil
 			},
-			MapRequestModel: func(turn int, originalModel string) (string, error) {
+			MapRequestModel: func(turn int, originalModel string, passthrough bool) (string, error) {
 				model := strings.TrimSpace(originalModel)
 				if model == "" {
 					model = reqModel
@@ -4317,7 +4323,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					}
 					routeModel = wsRouteModel
 				}
-				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(wsAttemptCtx, apiKey.GroupID, routeModel)
+				decision, err := h.gatewayService.ResolveWSTurnChannel(wsAttemptCtx, apiKey.GroupID, account, routeModel, passthrough)
+				if err != nil {
+					return "", service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "channel policy unavailable, please reconnect", err)
+				}
+				if decision.PlatformRestricted || decision.AccountRestricted {
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+					return "", service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "model is not enabled in this channel (channel pricing restriction)", nil)
+				}
+				mapping := decision.Mapping
 				mappedModelUnchanged := false
 				if previous := turnChannelMapping.Load(); previous != nil && previous.turn < turn {
 					mappedModelUnchanged = strings.TrimSpace(previous.mapping.MappedModel) == strings.TrimSpace(mapping.MappedModel)
@@ -4362,20 +4376,26 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 				if poolLease != nil {
 					if leaseErr := context.Cause(poolLease.Context()); leaseErr != nil {
+						releaseTurnSlots()
 						return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account egress lease was lost, please reconnect", leaseErr)
 					}
-					return checkSimpleModeTurnBilling(ctx)
+				} else {
+					accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
+					if err != nil {
+						releaseTurnSlots()
+						return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire account concurrency slot", err)
+					}
+					if !accountAcquired {
+						releaseTurnSlots()
+						return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
+					}
+					currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
 				}
-				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
-				if err != nil {
+				// A slot or a long-lived egress lease is not evidence of current eligibility.
+				if err := recheckAccount(turnCtx); err != nil {
 					releaseTurnSlots()
-					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire account concurrency slot", err)
+					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account unavailable, please reconnect", err)
 				}
-				if !accountAcquired {
-					releaseTurnSlots()
-					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
-				}
-				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
 				return checkSimpleModeTurnBilling(wsAttemptCtx)
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
@@ -4587,6 +4607,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 							return
 						}
 						currentAccountRelease = wrapReleaseOnDone(ctx, accountRelease)
+					}
+					// A retry restarts at turn 1 and otherwise skips the later-turn gate.
+					if err := recheckAccount(wsAttemptCtx); err != nil {
+						closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account unavailable, please reconnect")
+						return
 					}
 					if sameAccDecision := checkSelectedAccountModeration(c, account.ID); sameAccDecision != nil && !sameAccDecision.AllowNextStage {
 						writeSecurityAuditWSError(ctx, wsConn, sameAccDecision)

@@ -1852,7 +1852,7 @@ func TestProxyResponsesWebSocketFromClientForGrokUsesXAIHTTPBridgeAndPreservesMa
 		ginCtx.Set("api_key", &APIKey{ID: 7101})
 
 		errCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "access-token", firstMessage, &OpenAIWSIngressHooks{
-			MapRequestModel: func(_ int, originalModel string) (string, error) {
+			MapRequestModel: func(_ int, originalModel string, _ bool) (string, error) {
 				if originalModel == "channel-alias" {
 					return "grok-4.3", nil
 				}

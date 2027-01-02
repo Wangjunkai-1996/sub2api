@@ -2390,6 +2390,8 @@ func TestOpenAIWSNativeCompactionPreservedAcrossFailover(t *testing.T) {
 }
 
 type openAIResponsesWSUsageLogCase struct {
+	restrictTo             []string
+	disableAfterFirst      bool
 	simpleModeRejectAtRead int64
 	compositeResolver      *service.CompositeRouteResolver
 	accountPlatform        string
@@ -2431,6 +2433,7 @@ type openAIResponsesWSUsageLogResult struct {
 }
 
 type openAIWSUsageHandlerAccountRepoStub struct {
+	disabled atomic.Bool
 	service.AccountRepository
 	account service.Account
 }
@@ -2451,6 +2454,9 @@ func (s *openAIWSUsageHandlerAccountRepoStub) GetByID(ctx context.Context, id in
 		return nil, nil
 	}
 	account := s.account
+	if s.disabled.Load() {
+		account.Status = service.StatusDisabled
+	}
 	return &account, nil
 }
 
@@ -3540,11 +3546,17 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: account}
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, turnCount)}
 
-	if len(tc.channelMapping) > 0 {
+	if len(tc.channelMapping) > 0 || len(tc.restrictTo) > 0 {
+		var pricing []service.ChannelModelPricing
+		if len(tc.restrictTo) > 0 {
+			pricing = []service.ChannelModelPricing{{Platform: service.PlatformOpenAI, Models: tc.restrictTo}}
+		}
 		channelSvc = service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
 			channels: []service.Channel{{
 				ID:                 7701,
 				Name:               "openai-ws-e2e-channel",
+				RestrictModels:     len(tc.restrictTo) > 0,
+				ModelPricing:       pricing,
 				Status:             service.StatusActive,
 				GroupIDs:           []int64{groupID},
 				ModelMapping:       map[string]map[string]string{service.PlatformOpenAI: tc.channelMapping},
@@ -3692,6 +3704,9 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		clientEvents = append(clientEvents, append([]byte(nil), event...))
 	}
 	readCompleted()
+	if tc.disableAfterFirst {
+		accountRepo.disabled.Store(true)
+	}
 	if tc.midPayload != "" {
 		writeCtx, cancelWrite = context.WithTimeout(context.Background(), 3*time.Second)
 		err = clientConn.Write(writeCtx, coderws.MessageText, []byte(tc.midPayload))
