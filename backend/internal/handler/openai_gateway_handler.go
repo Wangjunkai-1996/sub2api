@@ -6022,6 +6022,8 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 			Code: mark.Code, UpstreamStatus: mark.UpstreamStatus, UpstreamBody: mark.Body, ObservedAt: mark.ObservedAt,
 		})
 	}
+	// Gin can reuse the request context while moderation or mail is pending.
+	durationMs := getOpsRequestDurationMs(c)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -6077,7 +6079,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 		}
 		if opsSvc != nil {
 			entry := buildCyberPolicyOpsErrorEntry(opsMeta, mark)
-			entry.DurationMs = getOpsRequestDurationMs(c)
+			entry.DurationMs = durationMs
 			enqueueOpsErrorLog(opsSvc, entry)
 		}
 	}()
