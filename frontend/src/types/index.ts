@@ -1432,7 +1432,23 @@ export interface CandyCheck {
   answer?: string
 }
 
+export interface SkydiveQuota {
+  status?: 'ok' | 'denied' | 'exhausted' | 'unknown' | 'expired' | 'rate_limited' | 'forbidden' | 'unavailable' | 'failed'
+  checked_at?: number
+  expires_at?: number
+  retry_at?: number
+  remaining_percent?: number
+  is_trial?: boolean
+  allowed?: boolean
+  limit_reached?: boolean
+  will_reset?: boolean
+  reset_at?: number
+  trial_minutes?: number
+  trial_ends_at?: number
+}
+
 export interface Account {
+  skydive_quota?: SkydiveQuota & { binding: string }
   candy_checks?: CandyCheck[]
   candy_state?: CandyState
   id: number

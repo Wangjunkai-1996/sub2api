@@ -105,6 +105,10 @@ func (s *OpenAIOAuthService) ResolveOpenAIAccountControlProxyURL(ctx context.Con
 	if !s.accountUsesEnforcedEgressPool(ctx, account) {
 		return s.ResolveOpenAIOAuthProxyURL(ctx, account.ProxyID)
 	}
+	return s.resolveOpenAIPrimaryControlProxyURL(ctx, account)
+}
+
+func (s *OpenAIOAuthService) resolveOpenAIPrimaryControlProxyURL(ctx context.Context, account *Account) (string, error) {
 	if s == nil || s.egressService == nil {
 		return "", infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_EGRESS_ROUTE_UNAVAILABLE", "egress route resolver is unavailable")
 	}

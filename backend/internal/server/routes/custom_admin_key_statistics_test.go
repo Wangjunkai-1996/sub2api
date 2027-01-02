@@ -31,6 +31,7 @@ func (s *scopedRouteStatisticsAccounts) GetAccount(ctx context.Context, id int64
 	a.Credentials["access_token"] = "PRIVATE_TOKEN"
 	a.Credentials["chatgpt_account_id"] = "PRIVATE_ACCOUNT"
 	a.Credentials["plan_type"] = "plus"
+	a.Credentials["email"] = "PRIVATE_EMAIL"
 	return a, err
 }
 func (*scopedRouteStatisticsAccounts) GetGroup(_ context.Context, id int64) (*service.Group, error) {
@@ -114,6 +115,10 @@ func TestScopedAdminRegisteredStatisticsAndOpenAIRoutes(t *testing.T) {
 		{"accounts.stats.read", "POST", "/accounts/today-stats/batch", `{"account_ids":[1,1]}`, 200},
 		{"accounts.usage.read", "GET", "/accounts/1/usage", "", 200},
 		{"accounts.usage.read", "POST", "/accounts/usage/batch", `{"account_ids":[1,1]}`, 200},
+		{"openai.quota.read", "POST", "/openai/accounts/1/skydive-quota/refresh", "", 200},
+		{"openai.quota.read", "POST", "/openai/accounts/1/skydive-quota/refresh", `{"binding":"stale"}`, 409},
+		{"openai.quota.read", "POST", "/openai/accounts/3/skydive-quota/refresh", "", 404},
+		{"accounts.usage.read", "POST", "/openai/accounts/1/skydive-quota/refresh", "", 403},
 		{"openai.quota.read", "GET", "/openai/accounts/1/quota", "", 200},
 		{"openai.quota.read", "POST", "/openai/accounts/1/quota/refresh", "", 200},
 		{"openai.quota.reset", "POST", "/openai/accounts/1/reset-quota", "", 200},
@@ -185,6 +190,14 @@ func TestScopedAdminRegisteredStatisticsAndOpenAIRoutes(t *testing.T) {
 				}
 				require.Equal(t, want, recorder.Code, recorder.Body.String())
 				require.NotContains(t, recorder.Body.String(), "PRIVATE_")
+				if strings.Contains(tc.path, "/skydive-quota/") {
+					if want == 200 {
+						require.EqualValues(t, 1, calls.Load())
+						require.Contains(t, recorder.Body.String(), `"remaining_percent":75`)
+					} else {
+						require.Zero(t, calls.Load())
+					}
+				}
 				if !allowed {
 					require.Zero(t, calls.Load())
 					require.Zero(t, logs.reads.Load())

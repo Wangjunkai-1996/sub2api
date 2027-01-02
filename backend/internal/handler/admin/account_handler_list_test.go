@@ -504,3 +504,35 @@ func TestAccountHandlerListConcurrencyStatsETag(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountHandlerListSkydiveQuotaNoUpstream(t *testing.T) {
+	admin := newStubAdminService()
+	a := service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "workspace", "email": "example@example.invalid"}}
+	shadow := a
+	shadow.ID = 2
+	shadow.ParentAccountID = &a.ID
+	admin.accounts = []service.Account{a, shadow}
+	// No repositories, client or token provider: a list read must be entirely local.
+	quota := service.NewOpenAIQuotaService(nil, nil, nil, nil)
+	usage := service.NewAccountUsageService(nil, nil, nil, nil, nil, nil, nil, quota, service.NewUsageCache(), nil, nil)
+	handler := NewAccountHandler(admin, nil, nil, nil, nil, nil, nil, usage, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.GET("/accounts", handler.List)
+	for _, lite := range []string{"1", "0"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts?lite="+lite, nil))
+		require.Equal(t, 200, rec.Code)
+		var result struct {
+			Data struct {
+				Items []AccountWithConcurrency `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+		require.Len(t, result.Data.Items, 2)
+		require.NotNil(t, result.Data.Items[0].SkydiveQuota)
+		require.NotEmpty(t, result.Data.Items[0].SkydiveQuota.Binding)
+		require.Nil(t, result.Data.Items[0].SkydiveQuota.SkydiveQuota)
+		require.Nil(t, result.Data.Items[1].SkydiveQuota)
+	}
+}

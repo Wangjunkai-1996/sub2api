@@ -256,6 +256,7 @@ type AccountWithConcurrency struct {
 	CurrentConcurrency int                             `json:"current_concurrency"`
 	CandyState         *service.CandyState             `json:"candy_state,omitempty"`
 	CandyChecks        []service.CandyCheck            `json:"candy_checks,omitzero"`
+	SkydiveQuota       *service.SkydiveQuotaRow        `json:"skydive_quota,omitempty"`
 	OpenAI429          *service.OpenAI429Status        `json:"openai_429,omitempty"`
 	OpenAIConcurrency  *service.OpenAIConcurrencyStats `json:"openai_concurrency,omitempty"`
 	SchedulerScore     *AccountSchedulerScore          `json:"scheduler_score,omitempty"`
@@ -274,6 +275,7 @@ type AccountListItemWithConcurrency struct {
 	CurrentConcurrency int                             `json:"current_concurrency"`
 	CandyState         *service.CandyState             `json:"candy_state,omitempty"`
 	CandyChecks        []service.CandyCheck            `json:"candy_checks,omitzero"`
+	SkydiveQuota       *service.SkydiveQuotaRow        `json:"skydive_quota,omitempty"`
 	OpenAI429          *service.OpenAI429Status        `json:"openai_429,omitempty"`
 	OpenAIConcurrency  *service.OpenAIConcurrencyStats `json:"openai_concurrency,omitempty"`
 	SchedulerScore     *AccountSchedulerScore          `json:"scheduler_score,omitempty"`
@@ -429,6 +431,7 @@ func (h *AccountHandler) isSimpleMode() bool {
 func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, account *service.Account) AccountWithConcurrency {
 	item := AccountWithConcurrency{
 		Account:            h.accountResponseFromService(account),
+		SkydiveQuota:       h.accountUsageService.CachedSkydiveQuota(ctx, account),
 		simpleMode:         h.isSimpleMode(),
 		CurrentConcurrency: 0,
 	}
@@ -898,6 +901,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			CandyChecks:        candyChecks[acc.ID],
 			CandyState:         candyStates[acc.ID],
 			OpenAI429:          openAI429[acc.ID],
+			SkydiveQuota:       h.accountUsageService.CachedSkydiveQuota(c.Request.Context(), acc),
 			OpenAIConcurrency:  stats[acc.ID],
 			SchedulerScore:     schedulerScores[acc.ID],
 			SchedulerScores:    schedulerGroupScores[acc.ID],
@@ -944,6 +948,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 				CandyChecks:        item.CandyChecks,
 				CandyState:         item.CandyState,
 				OpenAI429:          item.OpenAI429,
+				SkydiveQuota:       item.SkydiveQuota,
 				OpenAIConcurrency:  item.OpenAIConcurrency,
 				SchedulerScore:     item.SchedulerScore,
 				SchedulerScores:    item.SchedulerScores,

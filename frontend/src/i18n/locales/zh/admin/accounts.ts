@@ -762,6 +762,17 @@ export default {
         snapshotPending: '暂无用量快照，可刷新',
         snapshotPendingShort: '暂无快照'
       },
+      skydiveQuota: {
+        trial: '试用', shared: '共享', unspecified: '类型未知',
+        remaining: '剩余 {value}', minutes: '默认速度约 {n} 分钟',
+        refresh: '刷新 Skydive 额度', loading: '查询中', empty: '未查询',
+        denied: '上游不允许', exhausted: '已耗尽', unknown: '额度未知',
+        expired: '已过期，请刷新', rate_limited: '查询限频，额度未知',
+        forbidden: '查询被拒，额度未知', unavailable: '查询不可用，额度未知',
+        failed: '查询失败，额度未知', retry: '{time} 后重试',
+        progress: 'Skydive 剩余额度', checked: '上次查询', resetIn: '{time}后重置', noReset: '不再重置',
+        day: '{n}天', hour: '{n}小时', minute: '{n}分', second: '{n}秒'
+      },
       openaiReferral: {
         available: '可邀请',
         invite: '邀请用户',

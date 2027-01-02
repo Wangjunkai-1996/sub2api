@@ -134,6 +134,7 @@ type OpenAIQuotaResetResult struct {
 // for OpenAI OAuth accounts. It reuses the privacy client factory so all calls
 // flow through the impersonated HTTP client (Cloudflare-friendly TLS fingerprint).
 type OpenAIQuotaService struct {
+	skydive              skydiveQuotaCache
 	accountRepo          AccountRepository
 	proxyRepo            ProxyRepository
 	tokenProvider        *OpenAITokenProvider
@@ -159,6 +160,7 @@ func NewOpenAIQuotaService(
 		referralClient = referralClients[0]
 	}
 	return &OpenAIQuotaService{
+		skydive:              newSkydiveQuotaCache(),
 		accountRepo:          accountRepo,
 		proxyRepo:            proxyRepo,
 		tokenProvider:        tokenProvider,

@@ -1645,6 +1645,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.candy_checks?.length !== next.candy_checks?.length ||
     current.current_concurrency !== next.current_concurrency ||
     JSON.stringify(current.openai_concurrency) !== JSON.stringify(next.openai_concurrency) ||
+    JSON.stringify(current.skydive_quota) !== JSON.stringify(next.skydive_quota) ||
     current.openai_429?.phase !== next.openai_429?.phase ||
     current.openai_429?.until_ms !== next.openai_429?.until_ms ||
     current.egress_summary?.current_concurrency !== next.egress_summary?.current_concurrency ||

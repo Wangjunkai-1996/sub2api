@@ -28,6 +28,7 @@ type OpenAIOAuthHandler struct {
 }
 
 type openAIQuotaService interface {
+	RefreshSkydiveQuota(ctx context.Context, accountID int64, binding string) (*service.SkydiveQuota, error)
 	QueryUsage(ctx context.Context, accountID int64) (*service.OpenAIQuotaUsage, error)
 	RefreshUsage(ctx context.Context, accountID int64) (*service.OpenAIQuotaUsage, error)
 	CacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *service.OpenAIRateLimitResetCredits) error
@@ -577,6 +578,37 @@ func buildOpenAICodexPATAccountName(name string, tokenInfo *service.OpenAITokenI
 		}
 	}
 	return "Codex PAT Account"
+}
+
+// RefreshSkydiveQuota only reads the source-specific allowance. It has no
+// reset-credit, token recovery or account-state post-processing.
+func (h *OpenAIOAuthHandler) RefreshSkydiveQuota(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "invalid account ID")
+		return
+	}
+	if !h.scopedOpenAIAllowed(c, id, "openai.quota.read", false) {
+		return
+	}
+	if h.quotaService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Skydive quota unavailable")
+		return
+	}
+	var input struct {
+		Binding string `json:"binding"`
+	}
+	if c.Request.ContentLength != 0 && c.ShouldBindJSON(&input) != nil {
+		response.BadRequest(c, "invalid quota request")
+		return
+	}
+	q, err := h.quotaService.RefreshSkydiveQuota(c.Request.Context(), id, input.Binding)
+	if err != nil {
+		scopedOpenAIError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	response.Success(c, q)
 }
 
 // QueryQuota queries the rate-limit / quota usage for an OpenAI account.
