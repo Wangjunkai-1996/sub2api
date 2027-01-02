@@ -39,11 +39,22 @@ func TestClaudeInvalidPromptNeedsSafetyEvidence(t *testing.T) {
 }
 
 func TestClaudeRelayInvalidPromptKeepsOpenAIWarningLogOnly(t *testing.T) {
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
-	payload := []byte(`{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}`)
-	require.False(t, MarkClaudeSafeguardErrorForAccount(c, account, 400, payload, nil, "claude-opus-4-6"))
-	require.True(t, MarkOpenAIUpstreamSafetyEvent(c, 400, payload, "relay"))
-	require.Nil(t, GetOpsCyberPolicy(c))
-	require.NotNil(t, GetOpsOpenAISafety(c))
+	for name, body := range map[string]string{
+		"explicit":      `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}`,
+		"missing_code":  `{"error":{"type":"invalid_request_error","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}`,
+		"relay_wrapped": `{"error":{"type":"new_api_error","code":"bad_request","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt."}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			payload := []byte(body)
+			require.False(t, MarkClaudeSafeguardErrorForAccount(c, account, 400, payload, nil, "claude-opus-4-6"))
+			require.True(t, MarkOpenAIUpstreamSafetyEvent(c, 400, payload, "relay"))
+			require.Nil(t, GetOpsCyberPolicy(c))
+			require.NotNil(t, GetOpsOpenAISafety(c))
+		})
+	}
+	hit, category, _ := DetectClaudeSafeguardError(400, []byte(`{"error":{"code":"invalid_prompt","message":"Your prompt was flagged as potentially violating our usage policy.","details":{"category":"frontier_llm"}}}`))
+	require.True(t, hit)
+	require.Equal(t, ContentModerationActionClaudeSafeguard+":frontier_llm", category)
 }
