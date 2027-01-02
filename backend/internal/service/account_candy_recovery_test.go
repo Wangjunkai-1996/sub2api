@@ -34,15 +34,13 @@ func runDueReview(t *testing.T, s *AccountTestService, p CandySettings) {
 	require.NoError(t, s.doCandy(ctx, 1, p, "auto"))
 }
 
-func TestCandyReviewAfterQuotaNeedsThreeFreshAnswers(t *testing.T) {
+func TestCandyReviewAfterQuotaSeparatesGroupRecovery(t *testing.T) {
 	s, a, up := candyReviewFixture(t, "21", "21", "21")
 	ctx := t.Context()
 	p := defaultCandySettings()
 	p.GroupRouting.Normal = []int64{42}
 	require.NoError(t, s.UpdateCandySettings(ctx, p))
-	for range 3 {
-		candyRecord(t, s, CandyCheck{Status: "passed", Answer: "21", At: time.Now().Unix(), Model: candyModel})
-	}
+	candyRecord(t, s, CandyCheck{Status: "calculation", Answer: "29", At: time.Now().Unix(), Model: candyModel})
 	g := s.openaiGatewayService
 	g.BlockAccountScheduling(a, time.Now().Add(-time.Second), "429")
 	require.Error(t, g.checkCandyReview(ctx, a))
@@ -56,9 +54,10 @@ func TestCandyReviewAfterQuotaNeedsThreeFreshAnswers(t *testing.T) {
 		d, err := s.CandyDetail(ctx, 1)
 		require.NoError(t, err)
 		require.Equal(t, i, d.State.Passed)
-		require.Equal(t, i < 3, d.State.ReviewPending)
+		require.False(t, d.State.ReviewPending)
+		require.NoError(t, g.checkCandyReview(ctx, a))
 		if i < 3 {
-			require.Error(t, g.checkCandyReview(ctx, a))
+			require.Equal(t, "recovering", d.State.Status)
 			require.Empty(t, s.accountRepo.(*candyRepo).assignments)
 		}
 	}
@@ -83,11 +82,11 @@ func TestCandyReviewTransientLeaseAndWrongAnswer(t *testing.T) {
 			require.Equal(t, 1, cache.accepted, "transport recovered")
 			st, err := s.candyState(ctx, 1)
 			require.NoError(t, err)
+			require.NoError(t, g.checkCandyReview(ctx, a))
+			require.False(t, st.ReviewPending)
 			if answer == "21" {
-				require.NoError(t, g.checkCandyReview(ctx, a))
 				require.Equal(t, "normal", st.Status)
 			} else {
-				require.Error(t, g.checkCandyReview(ctx, a))
 				require.Zero(t, st.Passed)
 				require.Equal(t, answer == "29", st.Since != 0)
 			}
@@ -203,11 +202,11 @@ func TestCandyReviewExplicitResetAndStaleProbe(t *testing.T) {
 	st, err := s.candyState(ctx, 1)
 	require.NoError(t, err)
 	require.Equal(t, 1, st.Passed)
-	require.Error(t, g.checkCandyReview(ctx, a))
+	require.NoError(t, g.checkCandyReview(ctx, a))
 	g.scheduleCandyReview(a, time.Now(), false)
 	d, err := s.CandyDetail(ctx, a.ID)
 	require.NoError(t, err)
-	require.Zero(t, d.State.Passed)
+	require.Equal(t, 1, d.State.Passed, "a new transport incident preserves the quality streak")
 	require.True(t, d.State.ReviewPending)
 	require.Empty(t, d.State.ReviewID)
 }

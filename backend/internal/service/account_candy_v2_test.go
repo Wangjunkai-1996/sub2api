@@ -352,7 +352,7 @@ func TestCandyLegacyRoundHandoff(t *testing.T) {
 		require.False(t, owned)
 		require.Equal(t, claim, s.candyRedis.Get(ctx, key).Val())
 		require.ErrorIs(t, s.CandyAction(ctx, 1, "manual"), errCandyBusy)
-		require.Equal(t, "v5", s.candyRedis.Get(ctx, next).Val())
+		require.Equal(t, "v6", s.candyRedis.Get(ctx, next).Val())
 		owned, err = s.ownsCandyRound(ctx, now.Add(time.Minute))
 		require.NoError(t, err)
 		require.True(t, owned)
@@ -365,14 +365,14 @@ func TestCandyMixedVersionRound(t *testing.T) {
 	now := time.Now().Truncate(3 * time.Minute).Add(170 * time.Second)
 	r := s.candyRedis
 	round := now.Unix() / 180
-	for _, id := range []int64{round, round + 1} {
-		require.NoError(t, r.Set(ctx, candyKey("round", id), "v2", 6*time.Minute).Err())
-	}
+	require.NoError(t, r.Set(ctx, candyKey("round", round), "v5", 6*time.Minute).Err())
+	require.NoError(t, r.Set(ctx, candyKey("round", round+1), "v2", 6*time.Minute).Err())
+	require.NoError(t, r.Set(ctx, candyKey("tick:v5", now.Unix()/10), 1, 20*time.Second).Err())
 	require.NoError(t, r.Set(ctx, candyKey("tick", now.Unix()/10), 1, 20*time.Second).Err())
 	require.NoError(t, s.dispatchCandy(ctx, now))
 	for _, id := range []int64{round, round + 1} {
 		key := candyKey("round", id)
-		require.Equal(t, "v5", r.Get(ctx, key).Val())
+		require.Equal(t, "v6", r.Get(ctx, key).Val())
 		require.Positive(t, r.TTL(ctx, key).Val())
 		require.LessOrEqual(t, r.TTL(ctx, key).Val(), 40*time.Second)
 	}

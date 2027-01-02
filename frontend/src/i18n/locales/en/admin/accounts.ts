@@ -79,7 +79,7 @@ export default {
         clear: "Clear egress filter",
         all: "All candy states",
         settings: "GPT candy checks",
-        scope: "Checks gpt-6.3-astra using account model mappings. A 29 marks the account degraded immediately. Checks repeat every minute, then back off to 30 minutes for persistent errors. With automatic checks on, new text requests for this model wait for verification after a rate limit. Stable accounts need one pass after a transient limit. Other accounts need consecutive passes. Single-slot Plus accounts give due checks priority. After a wrong answer, new text requests for this model in regular groups wait for the required consecutive passes.",
+        scope: "Checks gpt-6.3-astra using account model mappings. A 29 marks the account degraded immediately. Checks repeat every minute, then back off to 30 minutes for persistent errors. With automatic checks on, one complete, nonempty reply after the cooldown clears the rate-limit hold. A wrong answer still counts toward quality checks. The account can serve traffic in the degraded group. Single-slot Plus accounts give due checks priority. After a wrong answer, new text requests for this model in regular groups wait for the required consecutive passes.",
         enabled: "Enable automatic checks",
         mode_monitor: "Monitor only",
         mode_demote: "Prefer healthy accounts",

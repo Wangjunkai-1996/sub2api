@@ -94,15 +94,14 @@ return 0`)
 // Older replicas claim a whole three-minute round and drain before its end.
 // Never overwrite a live v1 claim. Reserve the next round before the boundary
 // even while waiting for a v1 round to finish or when monitoring is disabled.
-// Rollback replicas still run cron. Fence v2/v3 so their scheduled checks cannot
-// bypass the new recovery rules. Fence v4 writers as well so a busy
-// retry cannot discard a Plus reservation. A rollback without v5
-// workers can take over again within 40 seconds.
+// Rollback replicas still run cron. Fence previous workers, including v5 which
+// kept transport incidents open until the answer streak recovered.
+// A rollback without v6 workers can take over again within 40 seconds.
 var fenceCandyRound = redis.NewScript(`
 local function reserve(key)
  local v=redis.call("GET",key)
- if v and v~="reserved" and v~="v2" and v~="v3" and v~="v4" and v~="v5" then return 0 end
- redis.call("SET",key,"v5","EX",40)
+ if v and v~="reserved" and v~="v2" and v~="v3" and v~="v4" and v~="v5" and v~="v6" then return 0 end
+ redis.call("SET",key,"v6","EX",40)
  return 1
 end
 if KEYS[2] then reserve(KEYS[2]) end
@@ -135,7 +134,7 @@ func (s *AccountTestService) legacyCandyRoundActive(ctx context.Context, now tim
 		if err != nil {
 			return false, err
 		}
-		if value != "" && value != "v2" && value != "v3" && value != "v4" && value != "v5" && value != "reserved" {
+		if value != "" && value != "v2" && value != "v3" && value != "v4" && value != "v5" && value != "v6" && value != "reserved" {
 			return true, nil
 		}
 	}
@@ -211,7 +210,7 @@ func (s *AccountTestService) doCandy(parent context.Context, id int64, p CandySe
 		return err
 	}
 	now := time.Now()
-	st.prepareReview(p)
+	st.prepareReview()
 	if op == "auto" && st.review == "" && st.LastResult == "degraded" && st.NextAt > now.Unix() {
 		return s.saveCandyState(ctx, id, token, st, st.review, nil)
 	}
@@ -312,7 +311,9 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 	st.advance(*c, p, now)
 	st.advancePlus(*c, before, p, now)
 	st.review = before.review
-	st.ReviewPending = st.review != "" && !(c.Status == "passed" && st.Status == "normal")
+	// Only a completed, nonempty answer after this incident's deadline
+	// proves availability. Failed, skipped and release events cannot clear it.
+	st.ReviewPending = st.review != "" && !(c.valid() && c.At >= st.reviewDeadline())
 	if c.newReview {
 		kind := "T"
 		if c.quotaReset {
@@ -320,7 +321,7 @@ func (s *AccountTestService) commitCandy(ctx context.Context, id int64, token st
 		}
 		st.review = kind + strconv.FormatInt(st.NextAt, 10) + ":" + uuid.NewString()
 		st.ReviewPending = true
-		st.prepareReview(p)
+		st.prepareReview()
 	}
 	if !st.ReviewPending {
 		st.ReviewID = ""
@@ -529,7 +530,7 @@ func (s *AccountTestService) tickCandy(now time.Time) {
 func (s *AccountTestService) dispatchCandy(ctx context.Context, now time.Time) error {
 	r := s.candyRedis
 	// A v2 replica can still win its own tick before seeing the round fence.
-	won, err := r.SetNX(ctx, candyKey("tick:v5", now.Unix()/10), 1, 20*time.Second).Result()
+	won, err := r.SetNX(ctx, candyKey("tick:v6", now.Unix()/10), 1, 20*time.Second).Result()
 	if err != nil || !won {
 		s.refreshCandyPolicy(ctx)
 		return err

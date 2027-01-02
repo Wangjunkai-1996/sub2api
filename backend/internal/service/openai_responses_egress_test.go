@@ -125,3 +125,33 @@ func TestResponsesEgressFeedback(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesTrialOnlyReservesSupplementalBinding(t *testing.T) {
+	account := legacyEgressTestAccount()
+	account.Concurrency = 1
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIResponsesTrialRouteID = account.EgressBindings[0].RouteID
+	settings := NewSettingService(accountEgressSettingRepoStub{value: string(AccountEgressPoolRolloutEnforce)}, cfg)
+	pool, err := settings.schedulingPool(account)
+	require.NoError(t, err)
+	require.Zero(t, pool.TrialRouteID)
+	require.Equal(t, 1, pool.EffectiveCapacity())
+
+	account.EgressBindings[0].Status = AccountEgressBindingStatusDraining
+	draining, err := settings.schedulingPool(account)
+	require.NoError(t, err)
+	require.Zero(t, draining.EffectiveCapacity())
+
+	primary := openAISchedulerEgressOverflowAccount(account.ID, 13)
+	supplement := account.EgressBindings[0]
+	supplement.IsPrimary, supplement.Position, supplement.Status = false, 1, AccountEgressBindingStatusActive
+	primary.EgressBindings = append(primary.EgressBindings, supplement)
+	withTrial, err := settings.schedulingPool(&primary)
+	require.NoError(t, err)
+	require.Equal(t, supplement.RouteID, withTrial.TrialRouteID)
+	require.Equal(t, primary.Concurrency, withTrial.EffectiveCapacity())
+	primary.EgressBindings[0].Status = AccountEgressBindingStatusDraining
+	noBase, err := settings.schedulingPool(&primary)
+	require.NoError(t, err)
+	require.Zero(t, noBase.EffectiveCapacity(), "a supplemental trial cannot replace an unavailable primary")
+}

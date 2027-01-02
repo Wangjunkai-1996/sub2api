@@ -138,7 +138,7 @@ func TestCandyPlusQuotaSupersedesTurn(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		runDueReview(t, s, p)
 		require.Len(t, up.requests, i)
-		require.Equal(t, i < 3, g.checkCandyGroupReview(ctx, a, 13) != nil)
+		require.NoError(t, g.checkCandyGroupReview(ctx, a, 13))
 	}
 }
 
@@ -271,4 +271,34 @@ func TestCandyPlusHeldWaitAndRelease(t *testing.T) {
 	}
 	require.NoError(t, s.CandyAction(ctx, 1, "release"))
 	require.NoError(t, g.checkCandyReview(ctx, a))
+}
+
+func TestCandyPlusRecoveryAcceptsOnlyCompletedResponses(t *testing.T) {
+	for _, answer := range []string{"29", "31", "other text"} {
+		t.Run(answer, func(t *testing.T) {
+			s, a, up, cache := candyPlusFixture(t, "", answer)
+			ctx, g, r := t.Context(), s.openaiGatewayService, s.candyRedis
+			cache.acquireResult = true
+			p := defaultCandySettings()
+			g.scheduleCandyReview(a, time.Now().Add(-time.Minute), true)
+			runDueReview(t, s, p)
+			require.Error(t, g.checkCandyGroupReview(ctx, a, 13), "an empty completed response must not reopen traffic")
+			runDueReview(t, s, p)
+			require.Len(t, up.requests, 2)
+			require.NoError(t, g.checkCandyGroupReview(ctx, a, 13))
+			require.Error(t, g.checkCandyGroupReview(ctx, a, 12), "ordinary groups retain Plus quality protection")
+			require.Zero(t, r.ZCard(ctx, candyReviews).Val())
+			st, err := s.candyState(ctx, a.ID)
+			require.NoError(t, err)
+			require.False(t, st.ReviewPending)
+			require.Empty(t, st.ReviewID)
+			require.NotZero(t, st.PlusHeldAt)
+			require.Equal(t, 1, st.Wrong)
+			require.EqualValues(t, st.NextAt, r.ZScore(ctx, candyDue, "1").Val())
+			g.scheduleCandyReview(a, time.Now().Add(time.Hour), true)
+			require.Error(t, g.checkCandyGroupReview(ctx, a, 13))
+			require.NoError(t, s.CandyAction(ctx, a.ID, "release"))
+			require.Error(t, g.checkCandyGroupReview(ctx, a, 13), "releasing quality protection must not release a new limit")
+		})
+	}
 }
